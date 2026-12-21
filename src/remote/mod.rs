@@ -13,24 +13,40 @@ pub mod transfer;
 
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::model::{DirectoryListing, EntryKind, FileEntry};
+use crate::portable::{OsStrExt, OsStringExt};
 use crate::sys::DiskSpace;
 
 pub const SCHEME: &str = "sftp://";
 
+/// Remote path as the server expects it. Joining paths on Windows inserts backslashes, which
+/// cannot be a part of a remote name there (see `DirEntry::is_safe_name`).
+pub fn wire_path(path: &Path) -> Vec<u8> {
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    if cfg!(windows) {
+        bytes.iter_mut().filter(|byte| **byte == b'\\').for_each(|byte| *byte = b'/');
+    }
+    bytes
+}
+
+/// Remote path as text for people, logs and shell commands.
+pub fn path_text(path: &Path) -> String {
+    String::from_utf8_lossy(&wire_path(path)).into_owned()
+}
+
 pub fn virtual_path(id: &str, remote: &Path) -> PathBuf {
     let mut bytes = format!("{SCHEME}{id}").into_bytes();
-    bytes.extend_from_slice(normalize(remote).as_os_str().as_bytes());
+    bytes.extend_from_slice(&wire_path(&normalize(remote)));
     PathBuf::from(OsString::from_vec(bytes))
 }
 
 /// Splits `sftp://<id>/path` into the server id and the absolute remote path.
 pub fn split_virtual(path: &Path) -> Option<(String, PathBuf)> {
-    let rest = path.as_os_str().as_bytes().strip_prefix(SCHEME.as_bytes())?;
+    let bytes = wire_path(path);
+    let rest = bytes.strip_prefix(SCHEME.as_bytes())?;
     let slash = rest.iter().position(|byte| *byte == b'/').unwrap_or(rest.len());
     let id = String::from_utf8(rest[..slash].to_vec()).ok()?;
     if id.is_empty() {
@@ -58,7 +74,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 /// Human readable location, e.g. `sftp://me@host/var/www`.
 pub fn pretty(id: &str, remote: &Path) -> String {
     let label = conn::get(id).map(|connection| connection.label()).unwrap_or_else(|| id.to_owned());
-    format!("{SCHEME}{label}{}", remote.to_string_lossy())
+    format!("{SCHEME}{label}{}", path_text(remote))
 }
 
 /// Finds the connected server for a typed `sftp://user@host[:port]/path` or id.
@@ -82,7 +98,7 @@ pub fn read_directory(id: &str, dir: &Path, show_hidden: bool) -> io::Result<Dir
     let connection = conn::get(id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "server není připojen"))?;
     let entries = connection.browse(|sftp| sftp.read_dir(dir)).map_err(io::Error::other)?;
-    log::log(&connection.label(), "LIST", &dir.to_string_lossy());
+    log::log(&connection.label(), "LIST", &path_text(dir));
     let space = connection.browse(|sftp| sftp.statvfs(dir)).ok().flatten();
     let time = |seconds: Option<u32>| seconds.map(|seconds| UNIX_EPOCH + Duration::from_secs(u64::from(seconds)));
     let mut files = Vec::new();
@@ -139,6 +155,7 @@ pub fn read_directory(id: &str, dir: &Path, show_hidden: bool) -> io::Result<Dir
             link_target,
             target_is_dir,
             has_acl: false,
+            attributes: None,
         });
     }
     Ok(DirectoryListing {

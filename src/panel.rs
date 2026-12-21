@@ -1,10 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicBool;
@@ -20,6 +18,7 @@ use crate::model::{
     CompareItem, DirectoryListing, EntryKind, EntryObject, FileEntry, Mask,
 };
 use crate::ops;
+use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
 
 const HISTORY_LIMIT: usize = 64;
@@ -38,6 +37,9 @@ pub enum OptionalColumn {
     Permissions,
     Owner,
 }
+
+/// Title of the column with permissions, which shows file attributes on Windows.
+pub const PERMISSIONS_TITLE: &str = if cfg!(windows) { "Atributy" } else { "Práva" };
 
 /// What a panel shows: a real directory, or a directory inside an archive file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,11 +86,9 @@ impl Location {
             Location::Archive { archive, .. } => archive
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("/")),
+                .unwrap_or_else(portable::root_dir),
             // Remote panels have no local directory; callers must check for them first.
-            Location::Remote { .. } => env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/")),
+            Location::Remote { .. } => portable::home_dir().unwrap_or_else(portable::root_dir),
         }
     }
 }
@@ -292,11 +292,11 @@ impl Panel {
             }),
         );
         let permissions = column(
-            "Práva",
+            PERMISSIONS_TITLE,
             CellKind::Permissions,
             entry_sorter(|left, _, right, _| {
-                (left.mode & 0o7777)
-                    .cmp(&(right.mode & 0o7777))
+                (left.attributes, left.mode & 0o7777)
+                    .cmp(&(right.attributes, right.mode & 0o7777))
                     .then_with(|| compare_name_entries(left, right))
             }),
         );
@@ -466,7 +466,11 @@ impl Panel {
     }
 
     pub fn resolve_path(&self, requested: &Path) -> PathBuf {
-        let expanded = expand_tilde(requested);
+        let mut expanded = expand_tilde(requested);
+        // On Windows "D:" alone means the current directory of the drive, not its root.
+        if cfg!(windows) && matches!(expanded.as_os_str().as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            expanded.as_mut_os_string().push("\\");
+        }
         // A full `sftp://` path is relative for std, but must not be joined to the location.
         let is_remote = expanded.as_os_str().as_encoded_bytes().starts_with(crate::remote::SCHEME.as_bytes());
         if expanded.is_absolute() || is_remote {
@@ -502,7 +506,7 @@ impl Panel {
             OptionalColumn::Permissions => &self.columns.permissions,
             OptionalColumn::Owner => &self.columns.owner,
         };
-        column.set_visible(visible);
+        column.set_visible(visible && !(cfg!(windows) && std::ptr::eq(column, &self.columns.owner)));
     }
 
     /// Sorts by the given key; repeating the same key reverses the order.
@@ -544,8 +548,8 @@ impl Panel {
     }
 
     pub fn navigate_home(&self) {
-        if let Some(home) = env::var_os("HOME") {
-            self.navigate(Path::new(&home));
+        if let Some(home) = portable::home_dir() {
+            self.navigate(&home);
         }
     }
 
@@ -664,7 +668,7 @@ impl Panel {
             return;
         }
         let candidate = self.resolve_path(requested);
-        let location = match fs::canonicalize(&candidate) {
+        let location = match portable::canonicalize(&candidate) {
             Ok(path) if path.is_dir() => Location::Dir(path),
             Ok(path) if path.is_file() && archive::looks_like_archive(&path) => Location::Archive {
                 archive: path,
@@ -680,7 +684,7 @@ impl Panel {
             Err(error) => match archive::split_virtual(&candidate) {
                 // A path inside an archive, e.g. typed into the path entry or from history.
                 Some((file, inner)) => Location::Archive {
-                    archive: fs::canonicalize(&file).unwrap_or(file),
+                    archive: portable::canonicalize(&file).unwrap_or(file),
                     inner: normalize_inner(&inner),
                 },
                 None => {
@@ -1257,13 +1261,12 @@ impl Panel {
                         text.push_str(" → ");
                         text.push_str(&target.to_string_lossy());
                     }
-                    format!(
-                        "{text}   {size}   {}   {}   {}:{}",
-                        format_modified(item.modified),
-                        item.mode_text(),
-                        item.owner,
-                        item.group
-                    )
+                    text.push_str(&format!("   {size}   {}   {}", format_modified(item.modified), item.mode_text()));
+                    // Local files on Windows have attributes instead of an owner and a group.
+                    if item.attributes.is_none() {
+                        text.push_str(&format!("   {}:{}", item.owner, item.group));
+                    }
+                    text
                 })
             })
             .unwrap_or_default();
@@ -1358,7 +1361,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
     let Ok(rest) = path.strip_prefix("~") else {
         return path.to_path_buf();
     };
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = portable::home_dir() else {
         return path.to_path_buf();
     };
     home.join(rest)

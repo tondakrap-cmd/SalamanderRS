@@ -795,7 +795,7 @@ pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
         let mut text = format!(
             "Název: {}\nCesta: {}\nServer: {} ({})\nVelikost: {size}\nZměněno: {}\nOprávnění: {}  ({})\nVlastník: {}:{}",
             item.name.to_string_lossy(),
-            remote_path.to_string_lossy(),
+            remote::path_text(&remote_path),
             connection.server.display_name(),
             connection.label(),
             crate::model::format_time(item.modified, "%Y-%m-%d %H:%M:%S"),
@@ -805,7 +805,7 @@ pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
             item.group
         );
         if let Some(target) = &item.link_target {
-            text.push_str(&format!("\nCíl odkazu: {}", target.to_string_lossy()));
+            text.push_str(&format!("\nCíl odkazu: {}", remote::path_text(target)));
         }
         text
     });
@@ -816,9 +816,9 @@ pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
 pub(super) fn remote_terminal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     let Some((connection, dir)) = panel_connection(window, state.active_panel()) else { return };
     let command = connection.terminal_command(&dir);
-    log::log(&connection.label(), "TERMINAL", &dir.to_string_lossy());
+    log::log(&connection.label(), "TERMINAL", &remote::path_text(&dir));
     // The local working directory does not matter for ssh; HOME always exists.
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let home = crate::portable::home_dir().unwrap_or_else(crate::portable::root_dir);
     if let Err(message) = crate::terminal::launch(&home, Some(&command)) {
         show_error(window, &message);
     }

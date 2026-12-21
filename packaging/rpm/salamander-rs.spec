@@ -51,5 +51,8 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Mon Dec 21 2026 Salamander RS contributors - 0.6.0-1
+- Common code base for Linux, Windows and Android
+
 * Sun Oct 25 2026 Salamander RS contributors - 0.5.1-1
 - First RPM build for AlmaLinux 9 and 10

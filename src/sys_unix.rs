@@ -203,6 +203,19 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     })
 }
 
+/// Windows file attributes; other systems have none.
+pub fn attributes_of(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+pub fn is_hidden_attribute(_attributes: Option<u32>) -> bool {
+    false
+}
+
+pub fn format_attributes(_attributes: u32) -> String {
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

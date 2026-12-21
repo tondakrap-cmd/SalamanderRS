@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,11 +39,60 @@ pub fn all() -> Vec<Arc<Connection>> {
     registry().lock().unwrap().values().cloned().collect()
 }
 
+/// `ssh` without a console: it must neither open a window (Windows) nor read secrets from a
+/// terminal behind our back.
+fn ssh_command() -> Command {
+    let mut command = Command::new("ssh");
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// OpenSSH for Windows cannot share one connection between sessions (ControlMaster), so
+/// every transfer logs in anew. Answers that led to a successful login are kept in memory
+/// until the disconnect, so the user is not asked again for each of them.
+struct RememberedAnswers {
+    handler: PromptHandler,
+    answers: Mutex<HashMap<String, Secret>>,
+    connected: AtomicBool,
+    /// Elsewhere ControlMaster makes this unnecessary and nothing is kept.
+    enabled: bool,
+}
+
+impl RememberedAnswers {
+    fn answer(&self, kind: PromptKind, prompt: &str) -> Option<Secret> {
+        if !self.enabled || !matches!(kind, PromptKind::Password | PromptKind::Passphrase) {
+            return (self.handler)(kind, prompt);
+        }
+        if self.connected.load(Ordering::Relaxed) {
+            if let Some(answer) = self.answers.lock().unwrap().get(prompt) {
+                return Some(answer.clone_secret());
+            }
+        }
+        let answer = (self.handler)(kind, prompt)?;
+        self.answers.lock().unwrap().insert(prompt.to_owned(), answer.clone_secret());
+        Some(answer)
+    }
+}
+
 fn ssh_args(server: &Server, control_path: &Path) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-o", "ControlMaster=auto",
-        "-o", &format!("ControlPath={}", control_path.to_string_lossy()),
-        "-o", "ControlPersist=300",
+    let mut args: Vec<String> = Vec::new();
+    if !cfg!(windows) {
+        let control_path = format!("ControlPath={}", control_path.to_string_lossy());
+        args.extend(["-o", "ControlMaster=auto", "-o", &control_path, "-o", "ControlPersist=300"].map(String::from));
+    }
+    args.extend([
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "ConnectTimeout=20",
@@ -52,9 +101,7 @@ fn ssh_args(server: &Server, control_path: &Path) -> Vec<String> {
         "-o", "NumberOfPasswordPrompts=3",
         "-p", &server.port.to_string(),
     ]
-    .iter()
-    .map(|arg| arg.to_string())
-    .collect();
+    .map(String::from));
     if !server.user.is_empty() {
         args.extend(["-l".to_owned(), server.user.clone()]);
     }
@@ -91,7 +138,7 @@ fn describe_failure(error: &SftpError, stderr: &str) -> String {
 }
 
 fn spawn_sftp(server: &Server, control_path: &Path, askpass: &AskpassServer) -> Result<Sftp, String> {
-    let mut command = Command::new("ssh");
+    let mut command = ssh_command();
     command
         .args(ssh_args(server, control_path))
         .arg("-s")
@@ -103,13 +150,6 @@ fn spawn_sftp(server: &Server, control_path: &Path, askpass: &AskpassServer) -> 
         .stderr(Stdio::piped());
     for (key, value) in askpass.environment() {
         command.env(key, value);
-    }
-    // Without a controlling terminal ssh never reads secrets from a tty behind our back.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
     }
     let mut child = command.spawn().map_err(|error| format!("Nelze spustit ssh: {error}"))?;
     let stderr_text = Arc::new(Mutex::new(String::new()));
@@ -152,7 +192,14 @@ impl Connection {
         server.validate()?;
         let label = server.label();
         let dir = askpass::runtime_dir().map_err(|error| format!("Nelze vytvořit runtime adresář: {error}"))?;
-        let askpass = AskpassServer::start(handler).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
+        let remembered = Arc::new(RememberedAnswers {
+            handler,
+            answers: Mutex::default(),
+            connected: AtomicBool::new(false),
+            enabled: cfg!(windows),
+        });
+        let answering = Arc::clone(&remembered);
+        let askpass = AskpassServer::start(Box::new(move |kind, prompt| answering.answer(kind, prompt))).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
         let control_path = dir.join(format!("cm-{}", server.id));
         log::log(&label, "CONNECT", &format!("ověření: {}", server.auth.label()));
         let result = spawn_sftp(&server, &control_path, &askpass).and_then(|mut sftp| {
@@ -169,7 +216,8 @@ impl Connection {
                 return Err(error);
             }
         };
-        log::log(&label, "CONNECTED", &format!("SFTP v{}, domov {}", sftp.version, home.to_string_lossy()));
+        remembered.connected.store(true, Ordering::Relaxed);
+        log::log(&label, "CONNECTED", &format!("SFTP v{}, domov {}", sftp.version, super::path_text(&home)));
         let connection = Arc::new(Connection {
             server,
             home,
@@ -213,7 +261,7 @@ impl Connection {
     pub fn terminal_command(&self, dir: &Path) -> Vec<String> {
         let mut command = vec!["ssh".to_owned()];
         command.extend(ssh_args(&self.server, &self.control_path));
-        let quoted = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
+        let quoted = format!("'{}'", super::path_text(dir).replace('\'', "'\\''"));
         command.extend([
             "-t".to_owned(),
             "--".to_owned(),
@@ -226,7 +274,12 @@ impl Connection {
     /// Closes the sessions and the ControlMaster.
     pub fn disconnect(&self) {
         *self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        let _ = Command::new("ssh")
+        if cfg!(windows) {
+            registry().lock().unwrap().remove(&self.server.id);
+            log::log(&self.label(), "DISCONNECT", "");
+            return;
+        }
+        let _ = ssh_command()
             .args([
                 "-o".to_owned(),
                 format!("ControlPath={}", self.control_path.to_string_lossy()),
@@ -276,7 +329,7 @@ pub mod tests {
         server.user = "me".to_owned();
         server.auth = AuthMethod::Password;
         let args = ssh_args(&server, Path::new("/run/x/cm-1"));
-        assert!(args.contains(&"ControlPath=/run/x/cm-1".to_owned()));
+        assert_eq!(args.contains(&"ControlPath=/run/x/cm-1".to_owned()), cfg!(unix));
         assert!(args.contains(&"PubkeyAuthentication=no".to_owned()));
         assert!(!args.contains(&"example.com".to_owned()));
     }

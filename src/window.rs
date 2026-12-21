@@ -21,7 +21,7 @@ use crate::dialogs;
 use crate::find;
 use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind};
-use crate::panel::{OptionalColumn, Panel, SortKey};
+use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
 use crate::props;
 use crate::settings;
@@ -100,8 +100,8 @@ fn start_dir(saved: Option<&Path>) -> PathBuf {
     saved
         .filter(|path| path.is_dir())
         .map(Path::to_path_buf)
-        .or_else(|| env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_dir()))
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .or_else(|| crate::portable::home_dir().filter(|path| path.is_dir()))
+        .unwrap_or_else(crate::portable::root_dir)
 }
 
 pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
@@ -358,10 +358,12 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         Some("Sloupce"),
         &section(&[
             ("Přípona", "win.column-ext", None),
-            ("Práva", "win.column-permissions", None),
-            ("Vlastník", "win.column-owner", None),
+            (PERMISSIONS_TITLE, "win.column-permissions", None),
         ]),
     );
+    if !cfg!(windows) {
+        menu_item(&view_menu, "Vlastník", "win.column-owner", None);
+    }
 
     let tools_menu = gio::Menu::new();
     tools_menu.append_section(
@@ -467,6 +469,16 @@ fn activate(window: &gtk::ApplicationWindow, action: &str) {
     gio::prelude::ActionGroupExt::activate_action(window, action, None);
 }
 
+/// The digit on a key of the row above letters: X11/evdev codes, on Windows virtual keys.
+fn digit_of_keycode(keycode: u32) -> Option<usize> {
+    let digit = if cfg!(windows) {
+        keycode.checked_sub(0x30).filter(|digit| *digit <= 9)
+    } else {
+        (10..=19).contains(&keycode).then(|| (keycode - 9) % 10)
+    };
+    digit.map(|digit| digit as usize)
+}
+
 /// Character typed without Ctrl/Alt/Super, used for quick search.
 fn typed_char(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> Option<char> {
     use gtk::gdk::ModifierType;
@@ -555,8 +567,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
 
         // Hot paths use hardware keycodes of the digit row, so they also work on layouts
         // such as Czech where the unshifted row produces accented letters.
-        if ctrl && !alt && (10..=19).contains(&keycode) {
-            let index = ((keycode - 9) % 10) as usize;
+        if let Some(index) = digit_of_keycode(keycode).filter(|_| ctrl && !alt) {
             if shift {
                 set_hotpath(&state, index);
             } else {
@@ -1674,7 +1685,10 @@ fn clipboard_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, cut:
     if paths.is_empty() {
         return;
     }
-    clipboard::copy_files(&window.clipboard(), &paths, cut);
+    if let Err(error) = clipboard::copy_files(&window.clipboard(), &paths, cut) {
+        state.flash(&error);
+        return;
+    }
     state.flash(&format!(
         "{} do schránky: {} položek",
         if cut { "Vyjmuto" } else { "Zkopírováno" },
@@ -1702,7 +1716,7 @@ fn clipboard_paste(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                 let panel = state.active_panel().clone();
                 if pasted.cut {
                     // A cut can only be pasted once.
-                    clip.set_content(None::<&gtk::gdk::ContentProvider>).ok();
+                    clipboard::clear(&clip);
                 }
                 run_copy_move(
                     &window,
@@ -1760,13 +1774,7 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             // On case-insensitive filesystems (FAT, exFAT, NTFS) a case-only rename finds the
             // "target" already existing as the very same inode; that is allowed. Any other
             // existing target is refused so rename never silently replaces a file.
-            let same_entry = match (fs::symlink_metadata(&old_path), fs::symlink_metadata(&new_path)) {
-                (Ok(old), Ok(new)) => {
-                    use std::os::unix::fs::MetadataExt;
-                    old.dev() == new.dev() && old.ino() == new.ino()
-                }
-                _ => false,
-            };
+            let same_entry = crate::portable::same_file(&old_path, &new_path);
             if (!same_entry && !check_new_path(&window, &new_path)) || !try_begin_busy(&state) {
                 return;
             }
@@ -1812,11 +1820,11 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         let valid = if file {
             validate_name(&name)
         } else {
-            name.split('/')
+            name.split(NAME_SEPARATORS)
                 .filter(|part| !part.is_empty())
                 .try_for_each(validate_name)
                 .and_then(|()| {
-                    if name.trim_matches('/').is_empty() {
+                    if name.trim_matches(NAME_SEPARATORS).is_empty() {
                         Err("Jméno nesmí být prázdné".to_owned())
                     } else {
                         Ok(())
@@ -1827,7 +1835,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             show_error(&window, &message);
             return;
         }
-        let new_path = panel.dir().join(name.trim_matches('/'));
+        let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         if !check_new_path(&window, &new_path) {
             return;
         }
@@ -1853,7 +1861,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         // Focus the first created component in the current directory.
         let focus = panel
             .dir()
-            .join(Path::new(name.trim_matches('/')).components().next().map_or_else(
+            .join(Path::new(name.trim_matches(NAME_SEPARATORS)).components().next().map_or_else(
                 || PathBuf::from(&name),
                 |component| PathBuf::from(component.as_os_str()),
             ));
@@ -1885,7 +1893,7 @@ fn begin_symlink(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
         };
         let mut errors = Vec::new();
         for (target, link) in links {
-            if let Err(error) = std::os::unix::fs::symlink(&target, &link) {
+            if let Err(error) = crate::portable::symlink(&target, &link) {
                 errors.push(crate::model::OpError {
                     source: target,
                     target: Some(link),
@@ -1933,7 +1941,15 @@ fn begin_symlink(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     }
 }
 
+/// Separators of nested folders typed into "New folder".
+const NAME_SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
 fn validate_name(name: &str) -> Result<(), String> {
+    if cfg!(windows) && !crate::portable::is_valid_name(name) {
+        return Err("Jméno nesmí být prázdné, obsahovat znaky < > : \" / \\ | ? *, končit tečkou \
+                    nebo mezerou ani být jménem zařízení (NUL, COM1, …)"
+            .to_owned());
+    }
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         Err("Jméno nesmí být prázdné, . ani .. a nesmí obsahovat / nebo NUL".to_owned())
     } else {
@@ -2491,7 +2507,30 @@ fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {
     }
 }
 
+/// F4 on Windows: the program registered for editing the type, otherwise Notepad.
+#[cfg(windows)]
+fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
+    if crate::sys::shell_execute("edit", path).is_ok() {
+        return;
+    }
+    if let Err(error) = std::process::Command::new("notepad.exe").arg(path).spawn() {
+        show_error(window, &format!("Nelze spustit Poznámkový blok: {error}"));
+    }
+}
+
+/// Opens a file like a double click in Explorer; an unknown type offers a choice of programs.
+#[cfg(windows)]
+fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
+    if crate::sys::shell_execute("open", &path).is_ok() {
+        return;
+    }
+    if let Err(error) = crate::sys::shell_execute("openas", &path) {
+        show_error(window, &format!("Nelze otevřít {}: {error}", path.to_string_lossy()));
+    }
+}
+
 /// Opens a file in the desktop's default text editor (F4), falling back to its own type.
+#[cfg(not(windows))]
 fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
     let Some(app) = gio::AppInfo::default_for_type("text/plain", false) else {
         open_file(window, path.to_path_buf());
@@ -2511,6 +2550,7 @@ fn open_terminal(window: &gtk::ApplicationWindow, dir: &Path) {
 
 /// Opens a file in its default application (mimeapps.list via GIO). xdg-open is not used:
 /// on some desktops (e.g. LXQt without qtxdg-tools) it fails with exit status 3.
+#[cfg(not(windows))]
 fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
     let file = gio::File::for_path(&path);
     let content_type = file
@@ -2528,6 +2568,7 @@ fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
     }
 }
 
+#[cfg(not(windows))]
 fn launch_app(window: &gtk::ApplicationWindow, app: &gio::AppInfo, file: &gio::File) {
     let context = WidgetExt::display(window).app_launch_context();
     if let Err(error) = app.launch(std::slice::from_ref(file), Some(&context)) {
@@ -2536,6 +2577,7 @@ fn launch_app(window: &gtk::ApplicationWindow, app: &gio::AppInfo, file: &gio::F
 }
 
 /// No default application for the type: lets the user pick one (remembered as last used).
+#[cfg(not(windows))]
 #[allow(deprecated)]
 fn choose_app(window: &gtk::ApplicationWindow, file: &gio::File, content_type: &str) {
     let dialog = gtk::AppChooserDialog::new(Some(window), gtk::DialogFlags::MODAL, file);

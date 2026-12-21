@@ -2,16 +2,16 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::conn::Connection;
-use super::log;
+use super::{log, path_text};
 use super::sftp::{self, Attrs, Sftp, SftpError};
 use crate::archive::JobResult;
 use crate::model::format_bytes;
+use crate::portable::{self, MetadataExt, OpenOptionsExt};
 
 struct Job<'a> {
     sftp: &'a mut Sftp,
@@ -53,6 +53,10 @@ impl Job<'_> {
             return;
         }
         (self.progress)(remote);
+        // Windows would open a device or an alternate stream instead of creating the file.
+        if !local.file_name().and_then(|name| name.to_str()).is_none_or(portable::is_valid_name) {
+            return self.fail(remote, Some(local), "jméno není v tomto systému povolené");
+        }
         let attrs = match self.sftp.lstat(remote) {
             Ok(attrs) => attrs,
             Err(error) => return self.fail(remote, Some(local), error),
@@ -82,7 +86,7 @@ impl Job<'_> {
                 }
             }
             if let Some(permissions) = attrs.permissions {
-                let _ = fs::set_permissions(local, fs::Permissions::from_mode((permissions & 0o1777) | 0o700));
+                let _ = portable::set_mode(local, (permissions & 0o1777) | 0o700);
             }
             set_local_times(local, &attrs);
             self.result.done += 1;
@@ -94,10 +98,10 @@ impl Job<'_> {
             if let Err(error) = prepare_local_target(local, self.overwrite) {
                 return self.fail(remote, Some(local), error);
             }
-            match std::os::unix::fs::symlink(&target, local) {
+            match portable::symlink(&target, local) {
                 Ok(()) => {
                     self.result.done += 1;
-                    log::log(&self.label, "DOWNLOAD", &format!("{} -> {} (symlink)", remote.to_string_lossy(), local.to_string_lossy()));
+                    log::log(&self.label, "DOWNLOAD", &format!("{} -> {} (symlink)", path_text(remote), local.to_string_lossy()));
                 }
                 Err(error) => self.fail(remote, Some(local), error),
             }
@@ -127,20 +131,20 @@ impl Job<'_> {
             let outcome = outcome.and_then(|bytes| {
                 // Never recreate setuid/setgid bits from a remote server.
                 let mode = attrs.permissions.unwrap_or(0o644) & 0o1777;
-                let _ = fs::set_permissions(&part, fs::Permissions::from_mode(mode));
+                let _ = portable::set_mode(&part, mode);
                 set_local_times(&part, &attrs);
                 fs::rename(&part, local).map(|()| bytes).map_err(|error| SftpError::Io(error.to_string()))
             });
             match outcome {
                 Ok(bytes) => {
                     self.result.done += 1;
-                    log::log(&self.label, "DOWNLOAD", &format!("{} -> {} ({})", remote.to_string_lossy(), local.to_string_lossy(), format_bytes(bytes)));
+                    log::log(&self.label, "DOWNLOAD", &format!("{} -> {} ({})", path_text(remote), local.to_string_lossy(), format_bytes(bytes)));
                 }
                 Err(error) => {
                     let _ = fs::remove_file(&part);
                     if matches!(error, SftpError::Cancelled) {
                         self.result.cancelled = true;
-                        log::log(&self.label, "CANCEL", &format!("stahování {}", remote.to_string_lossy()));
+                        log::log(&self.label, "CANCEL", &format!("stahování {}", path_text(remote)));
                     } else {
                         self.fail(remote, Some(local), error);
                     }
@@ -187,7 +191,7 @@ impl Job<'_> {
             }
             let _ = self.sftp.setstat(remote, &times_of(&metadata));
             self.result.done += 1;
-            log::log(&self.label, "MKDIR", &remote.to_string_lossy());
+            log::log(&self.label, "MKDIR", &path_text(remote));
         } else if metadata.file_type().is_symlink() {
             if existing.is_some() {
                 if !self.overwrite {
@@ -204,7 +208,7 @@ impl Job<'_> {
             match self.sftp.symlink(&target, remote) {
                 Ok(()) => {
                     self.result.done += 1;
-                    log::log(&self.label, "UPLOAD", &format!("{} -> {} (symlink)", local.to_string_lossy(), remote.to_string_lossy()));
+                    log::log(&self.label, "UPLOAD", &format!("{} -> {} (symlink)", local.to_string_lossy(), path_text(remote)));
                 }
                 Err(error) => self.fail(local, Some(remote), error),
             }
@@ -255,7 +259,7 @@ impl Job<'_> {
             match outcome {
                 Ok(bytes) => {
                     self.result.done += 1;
-                    log::log(&self.label, "UPLOAD", &format!("{} -> {} ({})", local.to_string_lossy(), remote.to_string_lossy(), format_bytes(bytes)));
+                    log::log(&self.label, "UPLOAD", &format!("{} -> {} ({})", local.to_string_lossy(), path_text(remote), format_bytes(bytes)));
                 }
                 Err(error) => {
                     if let Some(part) = &staged {
@@ -327,7 +331,7 @@ impl Job<'_> {
             match self.sftp.rmdir(remote) {
                 Ok(()) => {
                     self.result.done += 1;
-                    log::log(&self.label, "DELETE", &format!("{}/", remote.to_string_lossy()));
+                    log::log(&self.label, "DELETE", &format!("{}/", path_text(remote)));
                 }
                 Err(error) => self.fail(remote, None, error),
             }
@@ -335,7 +339,7 @@ impl Job<'_> {
             match self.sftp.remove(remote) {
                 Ok(()) => {
                     self.result.done += 1;
-                    log::log(&self.label, "DELETE", &remote.to_string_lossy());
+                    log::log(&self.label, "DELETE", &path_text(remote));
                 }
                 Err(error) => self.fail(remote, None, error),
             }
@@ -349,7 +353,7 @@ fn prepare_local_target(local: &Path, overwrite: bool) -> Result<(), String> {
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => fs::remove_file(local).map_err(|error| error.to_string()),
+        Ok(_) => portable::remove_file(local).map_err(|error| error.to_string()),
     }
 }
 
@@ -481,7 +485,7 @@ pub fn delete_with(sftp: &mut Sftp, label: String, items: &[PathBuf], cancel: &A
 pub fn download_to_temp(connection: &Connection, remote: &Path) -> Result<PathBuf, String> {
     let root = std::env::temp_dir().join(format!("salamander-rs-{}", crate::sys::effective_uid()));
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|error| error.to_string())?;
+    portable::set_mode(&root, 0o700).map_err(|error| error.to_string())?;
     let dest = root.join(format!("{}-remote-{}", std::process::id(), crate::sodium::random_hex(4)));
     fs::create_dir(&dest).map_err(|error| error.to_string())?;
     let result = download(connection, &[remote.to_path_buf()], &dest, true, &AtomicBool::new(false), &mut |_| {});
@@ -494,7 +498,7 @@ pub fn download_to_temp(connection: &Connection, remote: &Path) -> Result<PathBu
 /// Single quick operations on the browsing session, each logged.
 pub fn mkdir(connection: &Connection, path: &Path) -> Result<(), String> {
     let result = connection.browse(|sftp| sftp.mkdir(path, 0o755));
-    log_result(connection, "MKDIR", &path.to_string_lossy(), &result);
+    log_result(connection, "MKDIR", &path_text(path), &result);
     result
 }
 
@@ -508,7 +512,7 @@ pub fn rename(connection: &Connection, from: &Path, to: &Path) -> Result<(), Str
         }
         sftp.rename(from, to)
     });
-    log_result(connection, "RENAME", &format!("{} -> {}", from.to_string_lossy(), to.to_string_lossy()), &result);
+    log_result(connection, "RENAME", &format!("{} -> {}", path_text(from), path_text(to)), &result);
     result
 }
 
@@ -518,7 +522,7 @@ pub fn chmod(connection: &Connection, path: &Path, mode: u32) -> Result<(), Stri
         ..Attrs::default()
     };
     let result = connection.browse(|sftp| sftp.setstat(path, &attrs));
-    log_result(connection, "CHMOD", &format!("{:04o} {}", mode & 0o7777, path.to_string_lossy()), &result);
+    log_result(connection, "CHMOD", &format!("{:04o} {}", mode & 0o7777, path_text(path)), &result);
     result
 }
 
@@ -527,7 +531,7 @@ pub fn create_file(connection: &Connection, path: &Path) -> Result<(), String> {
         let handle = sftp.open(path, sftp::OPEN_WRITE | sftp::OPEN_CREATE | sftp::OPEN_EXCLUSIVE, &Attrs { permissions: Some(0o644), ..Attrs::default() })?;
         sftp.close(&handle)
     });
-    log_result(connection, "CREATE", &path.to_string_lossy(), &result);
+    log_result(connection, "CREATE", &path_text(path), &result);
     result
 }
 
@@ -547,7 +551,7 @@ mod tests {
         fs::create_dir_all(root.join("dir/sub")).unwrap();
         fs::write(root.join("dir/a.txt"), "alpha").unwrap();
         fs::write(root.join("dir/sub/b.bin"), vec![7u8; 100_000]).unwrap();
-        std::os::unix::fs::symlink("a.txt", root.join("dir/link")).unwrap();
+        crate::portable::symlink("a.txt", root.join("dir/link")).unwrap();
         crate::sys::set_times(&root.join("dir/a.txt"), None, Some(UNIX_EPOCH + Duration::from_secs(1_100_000_000))).unwrap();
     }
 
@@ -581,7 +585,7 @@ mod tests {
 
         // Overwriting goes through a temporary file: the replaced file keeps its permissions
         // and nothing is left behind on either side.
-        fs::set_permissions(remote.join("dir/a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        portable::set_mode(&remote.join("dir/a.txt"), 0o640).unwrap();
         fs::write(local.join("dir/a.txt"), "third").unwrap();
         let staged = upload_with(&mut sftp, "test".to_owned(), &[local.join("dir/a.txt")], &remote.join("dir"), true, &no, &mut |_| {});
         assert!(staged.errors.is_empty(), "{:?}", staged.errors);

@@ -3,9 +3,10 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+use crate::portable::OpenOptionsExt;
 
 const MAX_SIZE: u64 = 5 * 1024 * 1024;
 
@@ -20,9 +21,11 @@ pub fn log_path() -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local")
-                .join("state")
+            if cfg!(windows) {
+                gtk::glib::user_data_dir()
+            } else {
+                crate::portable::home_dir().unwrap_or_default().join(".local").join("state")
+            }
         });
     state.join("salamander-rs").join("remote.log")
 }
@@ -66,7 +69,6 @@ fn write_line(path: &std::path::Path, server: &str, action: &str, detail: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn writes_sanitized_lines_with_private_permissions() {
@@ -78,6 +80,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("me@host") && lines[0].contains("UPLOAD") && lines[0].contains("/a /b -> /c"));
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(crate::portable::MetadataExt::mode(&fs::metadata(&path).unwrap()) & 0o777, 0o600);
     }
 }

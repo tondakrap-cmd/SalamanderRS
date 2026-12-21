@@ -10,7 +10,9 @@ mod archive;
 mod model;
 mod ops;
 mod portable;
+mod rename;
 mod search;
+mod treemap;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]
 mod sys;
@@ -48,11 +50,19 @@ mod remote;
 #[cfg(feature = "gui")]
 mod remote_ui;
 #[cfg(feature = "gui")]
+mod rename_ui;
+#[cfg(feature = "gui")]
 mod settings;
 #[cfg(feature = "gui")]
 mod sodium;
 #[cfg(feature = "gui")]
+mod sync;
+#[cfg(feature = "gui")]
+mod sync_ui;
+#[cfg(feature = "gui")]
 mod terminal;
+#[cfg(feature = "gui")]
+mod treemap_ui;
 #[cfg(feature = "gui")]
 mod vault;
 #[cfg(feature = "gui")]

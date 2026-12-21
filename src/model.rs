@@ -76,6 +76,18 @@ impl FileEntry {
         }
     }
 
+    /// An entry known only by its kind and size, as in the size map of an archive or server.
+    pub fn simple(path: PathBuf, kind: EntryKind, size: u64) -> FileEntry {
+        let name = path.file_name().unwrap_or_default().to_os_string();
+        FileEntry {
+            folded_name: name.to_string_lossy().to_lowercase(),
+            name,
+            kind,
+            size,
+            ..FileEntry::parent_link(path)
+        }
+    }
+
     pub fn is_parent(&self) -> bool {
         self.kind == EntryKind::Parent
     }

@@ -6,7 +6,7 @@ use gtk::prelude::*;
 use crate::model::OpError;
 
 pub(crate) fn dialog_window(
-    parent: &gtk::ApplicationWindow,
+    parent: &impl IsA<gtk::Window>,
     title: &str,
     width: i32,
 ) -> (gtk::Window, gtk::Box) {
@@ -56,7 +56,7 @@ fn dialog_buttons(window: &gtk::Window, confirm_label: &str) -> (gtk::Box, gtk::
 }
 
 pub fn confirm(
-    parent: &gtk::ApplicationWindow,
+    parent: &impl IsA<gtk::Window>,
     title: &str,
     message: &str,
     confirm_label: &str,

@@ -50,7 +50,26 @@ popisuje kapitola [Sestavení](#sestavení).
 - výpočet obsazeného místa (Alt+Shift+Enter)
 - hledání souborů podle masky a obsahu (Alt+F7)
 - porovnání adresářů (Shift+F2) označí chybějící, novější a jinak velké soubory
+- **hromadné přejmenování** (Ctrl+M): maska jména a přípony s poli jako `[N]` jméno,
+  `[C]` počítadlo nebo `[D]` datum, najít a nahradit, změna velikosti písmen; náhled předem
+  ukáže výsledek i kolize a poslední přejmenování se dá vrátit (Ctrl+Z); funguje i na serveru
 - výběr skupiny maskou (`*.rs;*.toml|target*`), invertování výběru
+
+**Synchronizace složek** (Ctrl+S) mezi levým a pravým panelem, i se serverem SFTP
+- oběma směry (vyhrává novější verze), doplnění jedním směrem, nebo zrcadlení, které na cílové
+  straně i maže přebytečné; výchozí režim nic nemaže
+- nejdřív ukáže seznam rozdílů, u každého jde směr změnit nebo ho vynechat; provede se až po
+  potvrzení se součty
+- porovnává velikost a čas, u místních složek na přání i obsah; časy souborů se zachovají
+- smazané místní soubory jdou do koše, **na serveru se mažou trvale**; soubory změněné od
+  porovnání se nepřepíšou a když se nezkopíruje vše, nic se nesmaže
+- symbolické odkazy a nečitelné složky se vynechají a v seznamu je to vidět
+
+**Mapa velikostí** (Ctrl+G) místo seznamu v panelu: čím větší soubor nebo složka, tím větší plocha
+- barvy podle druhu souborů s legendou, po najetí myší jméno, velikost a podíl
+- dvojklik nebo Enter otevře složku, Backspace jde ven, šipky vybírají, F3, F5, F6 a F8
+  pracují s vybranou položkou, Esc vrátí seznam
+- velikosti se počítají na pozadí a mapa se průběžně doplňuje; funguje i v archivech a na serveru
 
 **Vlastnosti a oprávnění (Alt+Enter, Ctrl+F2)**
 - typ souboru (MIME), velikost včetně obsahu adresáře, i-uzel, počet odkazů,
@@ -136,6 +155,7 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; nemá
   přístup k internetu
 - chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé
+- chybí také hromadné přejmenování, synchronizace složek a mapa velikostí
 
 ## Sestavení
 

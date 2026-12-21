@@ -51,6 +51,11 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Mon Dec 21 2026 Salamander RS contributors - 0.7.0-1
+- Batch rename with preview and undo
+- Synchronization of directories, also with SFTP servers
+- Size map of a directory in the panel
+
 * Mon Dec 21 2026 Salamander RS contributors - 0.6.0-1
 - Common code base for Linux, Windows and Android
 

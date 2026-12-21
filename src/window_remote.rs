@@ -303,7 +303,7 @@ fn open_remote_dir(state: &Rc<WindowState>, which: WhichPanel, connection: &Conn
     let panel = state.panel(which);
     panel.navigate(&remote::virtual_path(&connection.server.id, &dir));
     set_active_panel(state, which);
-    panel.view().grab_focus();
+    panel.focus();
 }
 
 fn start_connection(

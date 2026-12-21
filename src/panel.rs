@@ -5,8 +5,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::glib;
@@ -20,6 +21,8 @@ use crate::model::{
 use crate::ops;
 use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
+use crate::treemap::{self, Counts, Listed, Node, Scanner};
+use crate::treemap_ui::{SizeMap, Step};
 
 const HISTORY_LIMIT: usize = 64;
 
@@ -126,6 +129,18 @@ struct PanelState {
     monitored_dir: Option<PathBuf>,
     refresh_pending: bool,
     disk_space: Option<DiskSpace>,
+    map: MapState,
+}
+
+/// The size map shown instead of the list.
+#[derive(Default)]
+struct MapState {
+    active: bool,
+    /// Directory at the root of the tree; the panel may show one of its subdirectories.
+    root: Option<Location>,
+    /// Stops the running scan.
+    cancel: Option<Arc<AtomicBool>>,
+    counts: Counts,
 }
 
 struct Columns {
@@ -141,6 +156,8 @@ struct Columns {
 pub struct Panel {
     pub root: gtk::Box,
     pub path_entry: gtk::Entry,
+    stack: gtk::Stack,
+    map: SizeMap,
     view: gtk::ColumnView,
     store: gio::ListStore,
     sorted: gtk::SortListModel,
@@ -154,6 +171,8 @@ pub struct Panel {
 struct WeakPanel {
     root: glib::WeakRef<gtk::Box>,
     path_entry: glib::WeakRef<gtk::Entry>,
+    stack: glib::WeakRef<gtk::Stack>,
+    map: glib::WeakRef<SizeMap>,
     view: glib::WeakRef<gtk::ColumnView>,
     store: glib::WeakRef<gio::ListStore>,
     sorted: glib::WeakRef<gtk::SortListModel>,
@@ -169,6 +188,8 @@ impl WeakPanel {
         Some(Panel {
             root: self.root.upgrade()?,
             path_entry: self.path_entry.upgrade()?,
+            stack: self.stack.upgrade()?,
+            map: self.map.upgrade()?,
             view: self.view.upgrade()?,
             store: self.store.upgrade()?,
             sorted: self.sorted.upgrade()?,
@@ -326,7 +347,11 @@ impl Panel {
         scrolled.set_vexpand(true);
         scrolled.set_hexpand(true);
         scrolled.set_child(Some(&view));
-        root.append(&scrolled);
+        let map = SizeMap::new();
+        let stack = gtk::Stack::new();
+        stack.add_child(&scrolled);
+        stack.add_child(&map);
+        root.append(&stack);
 
         let info_label = gtk::Label::new(None);
         info_label.set_xalign(0.0);
@@ -343,6 +368,8 @@ impl Panel {
         let panel = Panel {
             root,
             path_entry,
+            stack,
+            map,
             view,
             store,
             sorted,
@@ -373,6 +400,7 @@ impl Panel {
                 monitored_dir: None,
                 refresh_pending: false,
                 disk_space: None,
+                map: MapState::default(),
             })),
         };
 
@@ -381,7 +409,7 @@ impl Panel {
             if let Some(panel) = weak.upgrade() {
                 let requested = PathBuf::from(panel.path_entry.text());
                 panel.navigate(&requested);
-                panel.view.grab_focus();
+                panel.focus();
             }
         });
 
@@ -398,6 +426,12 @@ impl Panel {
             }
         });
 
+        let weak = panel.downgrade();
+        panel.map.connect_select(move || {
+            if let Some(panel) = weak.upgrade() {
+                panel.update_info();
+            }
+        });
         let view_sorter = panel.view.sorter();
         panel.sorted.set_sorter(view_sorter.as_ref());
         panel
@@ -410,6 +444,15 @@ impl Panel {
 
     pub fn view(&self) -> &gtk::ColumnView {
         &self.view
+    }
+
+    /// Gives keyboard focus to the list or the size map.
+    pub fn focus(&self) {
+        if self.map_active() {
+            self.map.grab_focus();
+        } else {
+            self.view.grab_focus();
+        }
     }
 
     /// The real directory shown, or the directory containing the open archive.
@@ -527,7 +570,7 @@ impl Panel {
                 _ => gtk::SortType::Ascending,
             })
             .unwrap_or(gtk::SortType::Ascending);
-        let cursor = self.cursor_path();
+        let cursor = self.list_cursor_path();
         self.view.sort_by_column(Some(column), order);
         if let Some(position) = cursor.and_then(|path| self.find_sorted_path(&path)) {
             self.move_cursor(position);
@@ -596,6 +639,19 @@ impl Panel {
     }
 
     fn cursor_row(&self) -> Option<EntryObject> {
+        if self.map_active() {
+            return self.map_entry();
+        }
+        self.list_row()
+    }
+
+    /// Path under the cursor of the list, also while the list is hidden by the size map.
+    fn list_cursor_path(&self) -> Option<PathBuf> {
+        self.list_row()
+            .map(|entry| entry.with_entry(|item| item.path.clone()))
+    }
+
+    fn list_row(&self) -> Option<EntryObject> {
         self.selection
             .selected_item()
             .and_then(|item| item.downcast::<EntryObject>().ok())
@@ -608,11 +664,15 @@ impl Panel {
             .collect()
     }
 
+    /// Marked entries, or the one under the cursor. With the size map shown it is always the
+    /// item selected there: marks in the hidden list must not be acted upon.
     pub fn selected_entries(&self) -> Vec<EntryObject> {
-        let marked: Vec<EntryObject> = self
-            .store
-            .iter::<EntryObject>()
-            .flatten()
+        if self.map_active() {
+            return self.map_entry().into_iter().collect();
+        }
+        // In the displayed order: a batch rename numbers the files by it.
+        let marked: Vec<EntryObject> = (0..self.sorted.n_items())
+            .filter_map(|position| self.sorted.item(position).and_downcast::<EntryObject>())
             .filter(EntryObject::is_marked)
             .collect();
         if marked.is_empty() {
@@ -634,6 +694,11 @@ impl Panel {
         {
             let mut state = self.state.borrow_mut();
             state.pending_cursor = Some((state.location.display(), path.to_path_buf()));
+        }
+        if self.map_active() {
+            if let Ok(relative) = path.strip_prefix(self.location().display()) {
+                self.map.select(Some(relative.to_path_buf()));
+            }
         }
         self.reload();
     }
@@ -779,6 +844,9 @@ impl Panel {
 
     /// Toggles the mark under the cursor and moves the cursor by `delta` rows.
     pub fn mark_and_move(&self, delta: i32) {
+        if self.map_active() {
+            return;
+        }
         // On the `..` row only the cursor moves.
         if let Some(entry) = self.cursor_entry() {
             entry.set_marked(!entry.is_marked());
@@ -859,6 +927,207 @@ impl Panel {
             .iter::<EntryObject>()
             .flatten()
             .find(|entry| entry.with_entry(|item| item.path == path))
+    }
+
+    // ---- Size map ----
+
+    pub fn map_active(&self) -> bool {
+        self.state.borrow().map.active
+    }
+
+    pub fn map(&self) -> &SizeMap {
+        &self.map
+    }
+
+    pub fn map_step(&self, step: Step) {
+        self.map.step(step);
+    }
+
+    /// Switches between the list and the size map.
+    pub fn toggle_map(&self) {
+        let had_focus = self.has_focus();
+        self.quick_search_end();
+        let show = !self.map_active();
+        if show {
+            let cursor = self.cursor_entry().map(|entry| PathBuf::from(entry.with_entry(|item| item.name.clone())));
+            self.state.borrow_mut().map.active = true;
+            self.stack.set_visible_child(&self.map);
+            self.map.select(cursor);
+            self.update_map(false);
+        } else {
+            let selected = self.map.selected().and_then(|item| item.path.iter().next().map(PathBuf::from));
+            self.stop_scan();
+            {
+                // The tree may be large; it is read again next time.
+                let map = &mut self.state.borrow_mut().map;
+                *map = MapState::default();
+            }
+            self.map.set_tree(Node::directory(OsString::new()));
+            self.stack.set_visible_child(&self.stack.first_child().expect("list"));
+            let path = selected.map(|name| self.location().display().join(name));
+            if let Some(position) = path.and_then(|path| self.find_sorted_path(&path)) {
+                self.move_cursor_focus(position, had_focus);
+            }
+        }
+        if had_focus {
+            self.focus();
+        }
+        self.update_info();
+        self.update_status();
+    }
+
+    fn map_entry(&self) -> Option<EntryObject> {
+        let selected = self.map.selected()?;
+        let location = self.location();
+        let path = location.display().join(&selected.path);
+        let entry = match location {
+            Location::Dir(_) => crate::model::stat_entry(&path).ok()?,
+            _ => {
+                let kind = if selected.is_dir { EntryKind::Directory } else { EntryKind::File };
+                FileEntry::simple(path, kind, selected.size)
+            }
+        };
+        Some(EntryObject::new(entry))
+    }
+
+    fn map_info(&self) -> String {
+        let Some(selected) = self.map.selected() else {
+            return String::new();
+        };
+        let mut text = format!(
+            "{}   {}   {}",
+            selected.path.to_string_lossy(),
+            format_bytes(selected.size),
+            self.map.share(selected.size)
+        );
+        if selected.is_dir {
+            text.push_str(&format!("   souborů: {}", selected.files));
+        }
+        text
+    }
+
+    fn map_status(&self) -> String {
+        let state = self.state.borrow();
+        let (size, files) = self.map.totals();
+        let mut text = if state.map.cancel.is_some() {
+            format!(
+                "Počítám velikosti… {} v {} souborech",
+                format_bytes(state.map.counts.bytes),
+                state.map.counts.files
+            )
+        } else {
+            format!("Mapa velikostí: {} v {files} souborech", format_bytes(size))
+        };
+        if state.map.counts.errors > 0 {
+            text.push_str(&format!(", nečitelných složek: {}", state.map.counts.errors));
+        }
+        if let Some(space) = state.disk_space {
+            text.push_str(&format!(
+                "   |   Volno {} z {}",
+                format_bytes(space.available),
+                format_bytes(space.total)
+            ));
+        }
+        text
+    }
+
+    /// Shows the current directory in the map. It is read only when the tree does not have it
+    /// yet, or when `again` is set.
+    fn update_map(&self, again: bool) {
+        let location = self.location();
+        let relative = {
+            let state = self.state.borrow();
+            state
+                .map
+                .root
+                .as_ref()
+                .and_then(|root| location.display().strip_prefix(root.display()).map(Path::to_path_buf).ok())
+        };
+        if !again && relative.is_some_and(|relative| self.map.show_directory(&relative)) {
+            return;
+        }
+        self.scan(location, again);
+    }
+
+    fn stop_scan(&self) {
+        if let Some(cancel) = self.state.borrow_mut().map.cancel.take() {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Reads the tree in the background. A new directory appears gradually; a directory read
+    /// again (`keep`) stays as it was until the new tree is complete.
+    fn scan(&self, location: Location, keep: bool) {
+        self.stop_scan();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let map = &mut self.state.borrow_mut().map;
+            map.cancel = Some(Arc::clone(&cancel));
+            map.counts = Counts::default();
+            if !keep {
+                map.root = Some(location.clone());
+            }
+        }
+        if !keep {
+            self.map.set_placeholder("Počítám velikosti…");
+            self.map.set_tree(Node::directory(OsString::new()));
+        }
+
+        type Batch = (Vec<Node>, Counts);
+        let (sender, receiver) = async_channel::unbounded::<Result<Batch, Option<String>>>();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_location = location.clone();
+        std::thread::spawn(move || {
+            let result = scan_location(&worker_location, &worker_cancel, &mut |nodes, counts| {
+                sender.send_blocking(Ok((nodes, counts))).is_ok()
+            });
+            let _ = sender.send_blocking(Err(result.err()));
+        });
+
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let mut fresh = keep.then(|| Node::directory(OsString::new()));
+            while let Ok(message) = receiver.recv().await {
+                let Some(panel) = weak.upgrade() else {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                    return;
+                };
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    return;
+                }
+                match message {
+                    Ok((nodes, counts)) => {
+                        panel.state.borrow_mut().map.counts = counts;
+                        match &mut fresh {
+                            Some(tree) => nodes.into_iter().for_each(|node| tree.insert(node)),
+                            None if nodes.is_empty() => {}
+                            None => {
+                                panel.map.insert(nodes);
+                                panel.map.refresh();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        {
+                            let map = &mut panel.state.borrow_mut().map;
+                            map.cancel = None;
+                            map.root = Some(location.clone());
+                        }
+                        panel.map.set_placeholder(&match error {
+                            Some(error) => format!("Nelze spočítat velikosti: {error}"),
+                            None => "Žádné soubory s nenulovou velikostí".to_owned(),
+                        });
+                        if let Some(tree) = fresh.take() {
+                            panel.map.set_tree(tree);
+                            // The panel may show another directory by now.
+                            panel.update_map(false);
+                        }
+                    }
+                }
+                panel.update_info();
+                panel.update_status();
+            }
+        });
     }
 
     // ---- Quick search (typing a name jumps to it) ----
@@ -956,17 +1225,17 @@ impl Panel {
 
     // ---- Cursor and focus ----
 
+    /// The list or the size map has keyboard focus (also in a window that is not active).
     fn has_focus(&self) -> bool {
-        let view: &gtk::Widget = self.view.upcast_ref();
-        self.view
+        self.stack
             .root()
             .and_then(|root| root.focus())
-            .is_some_and(|focus| &focus == view || focus.is_ancestor(view))
+            .is_some_and(|focus| focus.is_ancestor(&self.stack))
     }
 
     /// Moves the cursor (selection and keyboard focus) to `position` and scrolls to it.
     pub fn move_cursor(&self, position: u32) {
-        self.move_cursor_focus(position, self.has_focus());
+        self.move_cursor_focus(position, self.has_focus() && !self.map_active());
     }
 
     fn move_cursor_focus(&self, position: u32, focus: bool) {
@@ -995,6 +1264,8 @@ impl Panel {
         WeakPanel {
             root: self.root.downgrade(),
             path_entry: self.path_entry.downgrade(),
+            stack: self.stack.downgrade(),
+            map: self.map.downgrade(),
             view: self.view.downgrade(),
             store: self.store.downgrade(),
             sorted: self.sorted.downgrade(),
@@ -1069,7 +1340,7 @@ impl Panel {
         // Replacing the rows destroys the focused row widget, so remember whether the list
         // had keyboard focus and give it back afterwards.
         let had_focus = self.has_focus();
-        let previous_cursor = same_directory.then(|| self.cursor_path()).flatten();
+        let previous_cursor = same_directory.then(|| self.list_cursor_path()).flatten();
         let previous_position = self.selection.selected();
         let mut marked_paths = HashSet::new();
         let mut dir_sizes = HashMap::new();
@@ -1159,10 +1430,18 @@ impl Panel {
             })
             .or_else(|| (count > 0).then_some(0));
         if let Some(position) = position {
-            self.move_cursor_focus(position, had_focus);
+            self.move_cursor_focus(position, had_focus && !self.map_active());
         }
         if had_focus && !self.has_focus() {
-            self.view.grab_focus();
+            self.focus();
+        }
+        if self.map_active() {
+            // The directory the user came from stays selected, as in the list.
+            if !same_directory {
+                let cursor = self.list_cursor_path();
+                self.map.select(cursor.and_then(|path| path.file_name().map(PathBuf::from)));
+            }
+            self.update_map(same_directory && !quiet);
         }
         self.update_info();
         self.update_status();
@@ -1247,6 +1526,10 @@ impl Panel {
                 .set_markup(&format!("Rychlé hledání: <b>{}</b>", glib::markup_escape_text(&query)));
             return;
         }
+        if self.map_active() {
+            self.info_label.set_text(&self.map_info());
+            return;
+        }
         if self.cursor_is_parent() {
             self.info_label.set_text("..   (nadřazená složka)");
             return;
@@ -1274,6 +1557,10 @@ impl Panel {
     }
 
     fn update_status(&self) {
+        if self.map_active() {
+            self.status_label.set_text(&self.map_status());
+            return;
+        }
         let mut totals = Totals::default();
         for entry in self.store.iter::<EntryObject>().flatten() {
             if entry.with_entry(FileEntry::is_parent) {
@@ -1355,6 +1642,96 @@ impl Panel {
             .build();
         dialog.show(parent.as_ref());
     }
+}
+
+/// Reads the sizes under a location, passing on finished parts about ten times a second.
+fn scan_location(
+    location: &Location,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(Vec<Node>, Counts) -> bool,
+) -> Result<(), String> {
+    let mut index = None;
+    let mut session = None;
+    let mut list = |dir: &Path| -> Result<Vec<Listed>, String> {
+        match location {
+            Location::Dir(_) => treemap::list_local(dir),
+            Location::Archive { archive, .. } => {
+                let index = match &index {
+                    Some(index) => index,
+                    None => index.insert(archive::index(archive)?),
+                };
+                let children = index.children(dir).ok_or("složka v archivu neexistuje")?;
+                Ok(children
+                    .into_iter()
+                    .filter_map(|entry| {
+                        Some(Listed {
+                            name: entry.path.file_name()?.to_os_string(),
+                            kind: entry.kind,
+                            size: entry.size,
+                        })
+                    })
+                    .collect())
+            }
+            Location::Remote { id, .. } => {
+                let session = match &mut session {
+                    Some(session) => session,
+                    // Separate from browsing, which would wait for the scan otherwise.
+                    None => session.insert(crate::remote::conn::get(id).ok_or("server není připojen")?.session()?),
+                };
+                let entries = session.read_dir(dir).map_err(|error| error.to_string())?;
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| entry.is_safe_name())
+                    .map(|entry| Listed {
+                        kind: if entry.attrs.is_dir() {
+                            EntryKind::Directory
+                        } else if entry.attrs.is_file() {
+                            EntryKind::File
+                        } else {
+                            EntryKind::Other
+                        },
+                        size: entry.attrs.size.unwrap_or(0),
+                        name: entry.name,
+                    })
+                    .collect())
+            }
+        }
+    };
+    let start = match location {
+        Location::Dir(dir) => dir,
+        Location::Archive { inner, .. } => inner,
+        Location::Remote { path, .. } => path,
+    };
+
+    const INTERVAL: Duration = Duration::from_millis(120);
+    let batch = RefCell::new((Vec::new(), Counts::default(), Instant::now()));
+    let report = RefCell::new(report);
+    let flush = |force: bool| {
+        let (nodes, counts, last) = &mut *batch.borrow_mut();
+        if !force && last.elapsed() < INTERVAL {
+            return true;
+        }
+        *last = Instant::now();
+        (report.borrow_mut())(std::mem::take(nodes), *counts)
+    };
+    let mut progress = |counts: Counts| {
+        batch.borrow_mut().1 = counts;
+        flush(false);
+    };
+    let mut scanner = Scanner {
+        list: &mut list,
+        cancel,
+        counts: Counts::default(),
+        progress: &mut progress,
+    };
+    let result = scanner.run(start, &mut |node| {
+        batch.borrow_mut().0.push(node);
+        flush(false)
+    });
+    let counts = scanner.counts;
+    batch.borrow_mut().1 = counts;
+    flush(true);
+    result
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {

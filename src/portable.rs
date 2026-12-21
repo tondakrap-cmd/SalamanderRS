@@ -354,12 +354,32 @@ mod tests {
 }
 
 /// Creates a symlink in a test. False where the system does not allow it: Windows without
-/// developer mode, or Wine, which only pretends to have created it.
+/// developer mode, Wine, which only pretends to have created it, and Android's shared storage.
+/// Makes C libraries treat names as UTF-8 in this thread even when the user's locale is not
+/// UTF-8 (`LANG=C`); libarchive would lose names with other than ASCII characters.
+/// Android sets the locale when the library is loaded, Windows uses UTF-16 names.
+pub fn ensure_utf8_locale() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let codeset = std::ffi::CStr::from_ptr(libc::nl_langinfo(libc::CODESET));
+        if codeset.to_bytes() == b"UTF-8" {
+            return;
+        }
+        // One object for the whole process; it is never freed.
+        static LOCALE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let locale = *LOCALE
+            .get_or_init(|| libc::newlocale(libc::LC_CTYPE_MASK, c"C.UTF-8".as_ptr(), std::ptr::null_mut()) as usize);
+        if locale != 0 {
+            libc::uselocale(locale as libc::locale_t);
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn test_symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std::path::Path>) -> bool {
     let link = link.as_ref();
     let created = symlink(target, link).is_ok()
         && std::fs::symlink_metadata(link).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    assert!(created || cfg!(windows));
+    assert!(created || cfg!(not(target_os = "linux")));
     created
 }

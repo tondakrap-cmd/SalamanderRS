@@ -45,6 +45,10 @@ windows-sys = { version = "0.61", features = [
 tempfile = "3"
 
 [package.metadata.deb]
+extended-description = """\
+Dvoupanelový správce souborů ovládaný hlavně z klávesnice: kopírování a přesun
+s řešením konfliktů, archivy jako adresáře, hledání, práva, ACL a rozšířené
+atributy, vzdálené servery přes SSH/SFTP."""
 depends = "$auto, openssh-client"
 section = "utils"
 priority = "optional"

@@ -20,6 +20,8 @@ mod xattr;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod mobile;
 
 #[cfg(feature = "gui")]
 mod app;

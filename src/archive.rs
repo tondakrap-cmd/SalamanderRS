@@ -69,6 +69,18 @@ extern "C" {
 
     fn archive_write_new() -> *mut RawArchive;
     fn archive_write_set_format(archive: *mut RawArchive, code: c_int) -> c_int;
+    fn archive_read_set_format_option(
+        archive: *mut RawArchive,
+        module: *const c_char,
+        option: *const c_char,
+        value: *const c_char,
+    ) -> c_int;
+    fn archive_write_set_format_option(
+        archive: *mut RawArchive,
+        module: *const c_char,
+        option: *const c_char,
+        value: *const c_char,
+    ) -> c_int;
     fn archive_write_add_filter(archive: *mut RawArchive, code: c_int) -> c_int;
     fn archive_write_header(archive: *mut RawArchive, entry: *mut RawEntry) -> c_int;
     fn archive_write_data(archive: *mut RawArchive, buffer: *const c_void, size: usize) -> isize;
@@ -98,8 +110,6 @@ extern "C" {
     fn archive_entry_set_mtime(entry: *mut RawEntry, seconds: Seconds, nanos: c_long);
     fn archive_entry_set_uid(entry: *mut RawEntry, uid: i64);
     fn archive_entry_set_gid(entry: *mut RawEntry, gid: i64);
-    fn archive_entry_set_uname(entry: *mut RawEntry, name: *const c_char);
-    fn archive_entry_set_gname(entry: *mut RawEntry, name: *const c_char);
 }
 
 /// `mode_t` in the libarchive ABI.
@@ -119,7 +129,6 @@ type Seconds = i64;
 mod names {
     pub(super) use super::{
         archive_entry_gname as gname, archive_entry_hardlink as hardlink, archive_entry_pathname as pathname,
-        archive_entry_set_gname as set_gname, archive_entry_set_uname as set_uname,
         archive_entry_symlink as symlink, archive_entry_uname as uname,
     };
     use super::*;
@@ -131,6 +140,15 @@ mod names {
         pub fn set_pathname(entry: *mut RawEntry, path: *const c_char);
         #[link_name = "archive_entry_set_symlink"]
         pub fn set_symlink(entry: *mut RawEntry, target: *const c_char);
+        #[link_name = "archive_entry_set_uname"]
+        pub fn set_uname(entry: *mut RawEntry, name: *const c_char);
+        #[link_name = "archive_entry_set_gname"]
+        pub fn set_gname(entry: *mut RawEntry, name: *const c_char);
+    }
+
+    /// Names read from an archive can be written as they are.
+    pub unsafe fn prepare_copy(_entry: *mut RawEntry) -> Result<(), String> {
+        Ok(())
     }
 
     pub unsafe fn open_reader(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
@@ -156,13 +174,60 @@ mod names {
         fn archive_entry_hardlink_utf8(entry: *mut RawEntry) -> *const c_char;
         fn archive_entry_uname_utf8(entry: *mut RawEntry) -> *const c_char;
         fn archive_entry_gname_utf8(entry: *mut RawEntry) -> *const c_char;
-        #[link_name = "archive_entry_set_pathname_utf8"]
-        pub fn set_pathname(entry: *mut RawEntry, path: *const c_char);
-        #[link_name = "archive_entry_set_symlink_utf8"]
-        pub fn set_symlink(entry: *mut RawEntry, target: *const c_char);
+        fn archive_entry_copy_pathname_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_symlink_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_hardlink_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_uname_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_gname_w(entry: *mut RawEntry, name: *const u16);
     }
 
-    pub(super) use super::{archive_entry_set_gname as set_gname, archive_entry_set_uname as set_uname};
+    type Get = unsafe extern "C" fn(*mut RawEntry) -> *const c_char;
+    type Set = unsafe extern "C" fn(*mut RawEntry, *const u16);
+
+    /// Names are always set as UTF-16. libarchive converts any other form through the local
+    /// code page and silently stores an empty name when that is not possible.
+    unsafe fn set(entry: *mut RawEntry, name: *const c_char, setter: Set) {
+        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+        setter(entry, portable::wide(OsStr::new(&name)).as_ptr());
+    }
+
+    pub unsafe fn set_pathname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_pathname_w);
+    }
+
+    pub unsafe fn set_symlink(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_symlink_w);
+    }
+
+    pub unsafe fn set_uname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_uname_w);
+    }
+
+    pub unsafe fn set_gname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_gname_w);
+    }
+
+    /// Makes the names of an entry read from an archive writable, see [`set`].
+    pub unsafe fn prepare_copy(entry: *mut RawEntry) -> Result<(), String> {
+        let names: [(Get, Get, Set); 5] = [
+            (archive_entry_pathname_utf8, archive_entry_pathname, archive_entry_copy_pathname_w),
+            (archive_entry_symlink_utf8, archive_entry_symlink, archive_entry_copy_symlink_w),
+            (archive_entry_hardlink_utf8, archive_entry_hardlink, archive_entry_copy_hardlink_w),
+            (archive_entry_uname_utf8, archive_entry_uname, archive_entry_copy_uname_w),
+            (archive_entry_gname_utf8, archive_entry_gname, archive_entry_copy_gname_w),
+        ];
+        for (index, (utf8, raw, setter)) in names.into_iter().enumerate() {
+            let name = utf8(entry);
+            if !name.is_null() {
+                if *name != 0 {
+                    set(entry, name, setter);
+                }
+            } else if index == 0 || !raw(entry).is_null() {
+                return Err("archiv obsahuje jména, která nelze převést; nebyl změněn".to_owned());
+            }
+        }
+        Ok(())
+    }
 
     /// Names without a UTF-8 form (old archives in a local code page) are shown as they are.
     unsafe fn or(utf8: *const c_char, raw: impl FnOnce() -> *const c_char) -> *const c_char {
@@ -226,6 +291,7 @@ struct Reader(*mut RawArchive);
 
 impl Reader {
     fn open(path: &Path) -> Result<Reader, String> {
+        portable::ensure_utf8_locale();
         let reader = Reader(unsafe { archive_read_new() });
         if reader.0.is_null() {
             return Err("libarchive: nedostatek paměti".to_owned());
@@ -233,6 +299,12 @@ impl Reader {
         unsafe {
             archive_read_support_filter_all(reader.0);
             archive_read_support_format_all(reader.0);
+            if cfg!(windows) {
+                // These formats do not say how names are encoded; they mostly come from Unix.
+                for module in [c"tar", c"cpio"] {
+                    archive_read_set_format_option(reader.0, module.as_ptr(), c"hdrcharset".as_ptr(), c"UTF-8".as_ptr());
+                }
+            }
             if names::open_reader(reader.0, path)? != ARCHIVE_OK {
                 return Err(error_of(reader.0));
             }
@@ -278,7 +350,10 @@ impl Reader {
     fn write_format(&self) -> Option<WriteFormat> {
         let format = unsafe { archive_format(self.0) };
         let format = match format & FORMAT_FAMILY_MASK {
-            FORMAT_TAR | FORMAT_CPIO => format,
+            // libarchive reports the variant of the last member only. This one equals the old
+            // ustar where that is enough and adds headers for other names and large files.
+            FORMAT_TAR => FORMAT_TAR_PAX_RESTRICTED,
+            FORMAT_CPIO => format,
             FORMAT_ZIP => FORMAT_ZIP,
             FORMAT_7ZIP => FORMAT_7ZIP,
             _ => return None,
@@ -317,6 +392,7 @@ struct Writer {
 
 impl Writer {
     fn create(path: &Path, format: &WriteFormat) -> Result<Writer, String> {
+        portable::ensure_utf8_locale();
         let writer = Writer {
             raw: unsafe { archive_write_new() },
             closed: false,
@@ -327,6 +403,10 @@ impl Writer {
         unsafe {
             if archive_write_set_format(writer.raw, format.format) != ARCHIVE_OK {
                 return Err(error_of(writer.raw));
+            }
+            if cfg!(windows) {
+                // Not the local code page. Formats without the option (7z) are always Unicode.
+                archive_write_set_format_option(writer.raw, std::ptr::null(), c"hdrcharset".as_ptr(), c"UTF-8".as_ptr());
             }
             for filter in &format.filters {
                 if archive_write_add_filter(writer.raw, *filter) != ARCHIVE_OK {
@@ -451,7 +531,7 @@ fn entry_info(entry: *mut RawEntry) -> ArchEntry {
             if seconds >= 0 {
                 UNIX_EPOCH + Duration::new(seconds as u64, nanos)
             } else {
-                UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
+                UNIX_EPOCH - Duration::from_secs((seconds as i64).unsigned_abs())
             }
         });
         let name = |pointer: *const c_char, id: i64| {
@@ -813,12 +893,16 @@ pub fn extract_to_temp(archive: &Path, inner: &Path) -> Result<PathBuf, String> 
     let root = temp_root();
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     portable::set_mode(&root, 0o700).map_err(|error| error.to_string())?;
-    let dest = root.join(format!(
-        "{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir(&dest).map_err(|error| error.to_string())?;
+    let dest = loop {
+        let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dest = root.join(format!("{}-{number}", std::process::id()));
+        match fs::create_dir(&dest) {
+            Ok(()) => break dest,
+            // Left by an earlier process with the same id.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     let base = inner.parent().unwrap_or(Path::new(""));
     let result = extract(
         &ExtractRequest {
@@ -1181,7 +1265,7 @@ pub fn modify(
             continue;
         }
         progress(&info.path);
-        if let Err(error) = writer.header(entry) {
+        if let Err(error) = unsafe { names::prepare_copy(entry) }.and_then(|()| writer.header(entry)) {
             abort(writer, &mut result, error);
             return result;
         }
@@ -1289,7 +1373,7 @@ mod tests {
             }
             let metadata = fs::metadata(dest.join("dir/a.txt")).unwrap();
             assert_eq!(metadata.mtime(), 1_000_000_000, "{format:?}");
-            if cfg!(unix) && format != PackFormat::SevenZip {
+            if cfg!(target_os = "linux") && format != PackFormat::SevenZip {
                 assert_eq!(metadata.mode() & 0o777, 0o640, "{format:?}");
             }
         }
@@ -1376,10 +1460,72 @@ mod tests {
         );
         // Without symlinks `link` cannot come from the archive and stays a plain directory.
         let linked = portable::test_symlink("x", temp.path().join("probe"));
-        assert_eq!(result.errors.len(), if linked { 2 } else { 1 }, "{:?}", result.errors);
+        assert_eq!(result.errors.len(), if linked || cfg!(target_os = "android") { 2 } else { 1 }, "{:?}", result.errors);
         assert!(!temp.path().join("escape.txt").exists());
         assert!(!outside.join("planted.txt").exists());
         assert_eq!(fs::read_to_string(dest.join("ok.txt")).unwrap(), "fine");
+    }
+
+    #[test]
+    fn modify_keeps_names_of_other_members() {
+        for format in PackFormat::ALL {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("dir");
+            fs::create_dir(&source).unwrap();
+            // Czech and Japanese together fit no single-byte code page.
+            fs::write(source.join("žluťoučký 日本.txt"), "kůň").unwrap();
+            let linked = portable::test_symlink("žluťoučký 日本.txt", source.join("odkaz ř"));
+            // The last member needs no extension of the tar format, the added one does.
+            let plain = temp.path().join("plain.txt");
+            fs::write(&plain, "p").unwrap();
+            let long = format!("nový č {}.txt", "x".repeat(180));
+            let added = temp.path().join(&long);
+            fs::write(&added, "n").unwrap();
+            let archive = temp.path().join(format!("test{}", format.extension()));
+            let idle = AtomicBool::new(false);
+            assert!(create(&archive, format, &[source, plain], &idle, &mut |_| {}).errors.is_empty());
+
+            let result = modify(&archive, &[], &[added], Path::new("dir"), &idle, &mut |_| {});
+            assert!(result.errors.is_empty(), "{format:?}: {:?}", result.errors);
+            let index = index(&archive).unwrap();
+            let children = index.children(Path::new("dir")).unwrap();
+            let mut names: Vec<_> = children.iter().map(|entry| entry.path.file_name().unwrap().to_str().unwrap()).collect();
+            names.sort_unstable();
+            let mut expected = vec![long.as_str(), "žluťoučký 日本.txt"];
+            if linked {
+                expected.insert(1, "odkaz ř");
+                let link = children.iter().find(|entry| entry.kind == EntryKind::Symlink).unwrap();
+                assert_eq!(link.link_target.as_deref(), Some(Path::new("žluťoučký 日本.txt")), "{format:?}");
+            }
+            assert_eq!(names, expected, "{format:?}");
+            let path = extract_to_temp(&archive, Path::new("dir/žluťoučký 日本.txt")).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), "kůň", "{format:?}");
+        }
+    }
+
+    #[test]
+    fn unlabelled_names_are_read_as_utf8() {
+        // GNU tar and cpio (newc), as commonly made on Linux.
+        for format in [0x30004, 0x10004] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("linux");
+            let mut writer = Writer::create(&archive, &WriteFormat { format, filters: Vec::new() }).unwrap();
+            let entry = NewEntry::new();
+            unsafe {
+                names::set_pathname(entry.0, c"žluťoučký.txt".as_ptr());
+                archive_entry_set_filetype(entry.0, AE_IFREG);
+                archive_entry_set_perm(entry.0, 0o644);
+                archive_entry_set_size(entry.0, 0);
+            }
+            writer.header(entry.0).unwrap();
+            writer.finish_entry().unwrap();
+            writer.close().unwrap();
+            let raw = fs::read(&archive).unwrap();
+            let name = "žluťoučký.txt".as_bytes();
+            assert!(raw.windows(name.len()).any(|window| window == name), "{format:x}");
+            let index = index(&archive).unwrap();
+            assert_eq!(index.children(Path::new("")).unwrap()[0].path, Path::new("žluťoučký.txt"), "{format:x}");
+        }
     }
 
     #[test]

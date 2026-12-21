@@ -1,11 +1,12 @@
 # Salamander RS
 
-Dvoupanelový správce souborů pro Linux (GTK 4, Rust) inspirovaný
+Dvoupanelový správce souborů pro Linux, Windows a Android (Rust) inspirovaný
 [Open Salamanderem](https://github.com/OpenSalamander/salamander). Ovládá se hlavně
 z klávesnice. Jde o nezávislou implementaci, kód Open Salamandera nepřebírá.
 
-Cílí na Ubuntu 24.04 a novější, včetně LXQt (X11 i Wayland), a na AlmaLinux / RHEL 9 a 10
-s GNOME.
+Verze pro Linux a Windows je jedna aplikace nad GTK 4. Cílí na Ubuntu 24.04 a novější,
+včetně LXQt (X11 i Wayland), na AlmaLinux / RHEL 9 a 10 s GNOME a na Windows 10 a 11.
+Android má vlastní dotykové rozhraní nad stejným jádrem (kopírování, archivy, hledání).
 
 ## Instalace
 
@@ -15,8 +16,12 @@ Hotové balíčky jsou ke stažení v **[Releases](https://github.com/tondakrap-
 |---|---|---|
 | Ubuntu 24.04+ / Debian | `salamander-rs_<verze>-1_amd64.deb` | `sudo apt install ./salamander-rs_*_amd64.deb` |
 | AlmaLinux / RHEL 9 a 10 | `salamander-rs-<verze>-1.x86_64.rpm` | `sudo dnf install ./salamander-rs-*.x86_64.rpm` |
+| Windows 10 / 11 (64bit) | `salamander-rs-<verze>-setup.exe` | spustit; instaluje se jen pro aktuálního uživatele, bez práv správce |
+| Android 8.0+ | `salamander-rs-<verze>.apk` | otevřít v telefonu a povolit instalaci z tohoto zdroje |
 
-Závislosti se doinstalují automaticky; RPM nepotřebuje EPEL. Sestavení ze zdrojáků
+Na Linuxu se závislosti doinstalují automaticky; RPM nepotřebuje EPEL. Instalátor pro
+Windows obsahuje vše potřebné včetně GTK, ale není digitálně podepsaný, takže SmartScreen
+může před spuštěním varovat. Sestavení ze zdrojáků
 popisuje kapitola [Sestavení](#sestavení).
 
 ## Funkce
@@ -109,6 +114,29 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
 
 Úplný přehled kláves je v aplikaci pod F1.
 
+### Odlišnosti na Windows
+
+- místo práv a vlastníka se zobrazují atributy (R jen pro čtení, H skrytý, S systémový,
+  A archivovat) a dají se měnit ve Vlastnostech; ACL, příznaky a xattr nejsou k dispozici
+- Alt+F1 / Alt+F2 nabízí jednotky; Ctrl+T otevře Windows Terminal, jinak příkazový řádek
+- schránka se soubory spolupracuje s Průzkumníkem, mazání používá Koš Windows
+- symbolické odkazy lze vytvářet jen v režimu pro vývojáře nebo jako správce
+- vzdálené servery potřebují „Klienta OpenSSH“ (volitelná součást Windows); ten neumí
+  sdílet spojení, takže se pro každý přenos navazuje nové a zadané heslo si aplikace
+  do odpojení pamatuje v paměti
+- nastavení, servery a trezor jsou v `%LOCALAPPDATA%\salamander-rs`
+
+### Android
+
+- na výšku je vidět jeden panel (přepíná se kartou nebo přejetím prstem), na šířku a na
+  tabletu oba; klepnutí na ikonu nebo podržení řádku soubor označí
+- kopírování, přesun, mazání, přejmenování, nové složky a soubory, řešení konfliktů, hledání
+  podle masky a obsahu, vlastnosti, sdílení a otevírání v jiných aplikacích
+- archivy se procházejí jako složky; lze je vytvářet, rozbalovat, doplňovat i z nich mazat
+- aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; nemá
+  přístup k internetu
+- chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé
+
 ## Sestavení
 
 Na Ubuntu 24.04+ (nebo ve WSL2 s WSLg):
@@ -144,6 +172,33 @@ symboly používá Rust jen jako volitelné).
 Nastavení (okno Nástroje → Nastavení…, poslední adresáře, velikost okna, sloupce,
 klávesové cesty) se ukládá
 do `~/.config/salamander-rs/config`.
+
+### Windows
+
+Instalátor se sestavuje na Linuxu křížovým překladem:
+
+```bash
+sudo apt install mingw-w64 nsis librsvg2-bin imagemagick libglib2.0-dev-bin zip
+rustup target add x86_64-pc-windows-gnu
+packaging/windows/build-windows.sh     # → target/windows/salamander-rs-<verze>-setup.exe a .zip
+```
+
+Knihovny (GTK 4, libarchive, libsodium) si skript stáhne hotové z conda-forge. Zip obsahuje
+totéž co instalátor; stačí ho rozbalit a spustit `bin\salamander-rs.exe`.
+
+### Android
+
+```bash
+sudo apt install cmake ninja-build     # dále JDK 17+, Gradle 8.13+ a Android SDK s NDK r27+
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+export ANDROID_HOME=~/Android/Sdk
+android/build-android.sh               # → target/android/salamander-rs-<verze>.apk
+```
+
+Skript stáhne a sestaví libarchive, xz, zstd a bzip2, přeloží jádro v Rustu (`src/mobile.rs`,
+`src/android.rs`) a zabalí ho s rozhraním v Kotlinu (`android/app`). Bez vlastního klíče
+(`SALAMANDER_KEYSTORE`, viz začátek skriptu) je APK podepsané místním ladicím klíčem: jde
+nainstalovat, ale aktualizace musí být podepsaná stejným klíčem.
 
 ### Testy vzdálených funkcí
 

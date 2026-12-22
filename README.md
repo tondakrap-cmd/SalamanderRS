@@ -168,6 +168,9 @@ cargo test
 cargo run -- ~/Dokumenty        # volitelně adresář pro levý panel
 ```
 
+Vývojové balíčky libarchive a libsodium nejsou potřeba. Pokud jsou nainstalované (na Archu
+vždy), použije se jejich verze knihovny, jinak `libarchive.so.13` a `libsodium.so.23`.
+
 Balíček `.deb`:
 
 ```bash

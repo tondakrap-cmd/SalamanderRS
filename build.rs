@@ -9,6 +9,7 @@
 //!   the compiled icon and version information.
 
 use std::env;
+use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -25,10 +26,18 @@ fn variable(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// Links system libraries by their stable sonames so only the runtime packages
-/// (libarchive13, libsodium23) are needed, not the -dev packages with unversioned symlinks.
 fn link_linux(gui: bool) {
-    println!("cargo:rustc-link-lib=dylib:+verbatim=libarchive.so.13");
+    for name in ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"] {
+        variable(name);
+    }
+    // Installing, upgrading or removing a development package changes one of these directories,
+    // so the libraries are looked up again.
+    for dir in pkg_config::get_variable("pkg-config", "pc_path").iter().flat_map(env::split_paths) {
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
+    }
+    link_shared("libarchive", "archive", "libarchive.so.13");
     if !gui {
         return;
     }
@@ -37,7 +46,26 @@ fn link_linux(gui: bool) {
             println!("cargo:rustc-link-search=native={dir}");
             println!("cargo:rustc-link-lib=static=sodium");
         }
-        None => println!("cargo:rustc-link-lib=dylib:+verbatim=libsodium.so.23"),
+        None => link_shared("libsodium", "sodium", "libsodium.so.23"),
+    }
+}
+
+/// Links the library of the development package `package`, whatever its soname is (Arch has
+/// libsodium.so.26); the linker reads it from the library. Without the development package
+/// `soname` is linked, so the runtime packages (libarchive13, libsodium23) are enough.
+fn link_shared(package: &str, name: &str, soname: &str) {
+    let library = pkg_config::get_variable(package, "libdir")
+        .ok()
+        .map(|dir| Path::new(&dir).join(format!("lib{name}.so")))
+        .and_then(|link| Some((link.parent()?.to_owned(), link.canonicalize().ok()?)));
+    match library {
+        Some((dir, file)) => {
+            // The file has the version in its name, so an upgrade replaces it with another one.
+            println!("cargo:rerun-if-changed={}", file.display());
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            println!("cargo:rustc-link-lib=dylib={name}");
+        }
+        None => println!("cargo:rustc-link-lib=dylib:+verbatim={soname}"),
     }
 }
 

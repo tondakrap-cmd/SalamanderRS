@@ -51,6 +51,9 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Tue Dec 22 2026 Salamander RS contributors - 0.7.2-1
+- Fix changes of 7z archives containing symbolic links with libarchive 3.8
+
 * Tue Dec 22 2026 Salamander RS contributors - 0.7.1-1
 - Fixes of the Windows version: file clipboard, types of symbolic links
 

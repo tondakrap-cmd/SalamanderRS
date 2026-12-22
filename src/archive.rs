@@ -1276,7 +1276,9 @@ pub fn modify(
             abort(writer, &mut result, error);
             return result;
         }
-        loop {
+        // The target of a link is a part of the header; libarchive 3.8 still returns zeros as the
+        // data of a link in 7z, which cannot be written.
+        while info.kind != EntryKind::Symlink {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {

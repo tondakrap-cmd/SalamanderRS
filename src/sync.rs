@@ -646,6 +646,38 @@ struct Run<'a> {
 }
 
 const CHANGED: &str = "soubor se od porovnání změnil, porovnejte složky znovu";
+const CHANGED_INSIDE: &str = "položka se od porovnání změnila, složka proto nebyla smazána; porovnejte složky znovu";
+
+/// The first entry in the local directory `root/dir` which differs from the compared state
+/// `known` or is missing there. Entries deleted meanwhile do not matter.
+fn changed_inside(
+    root: &Path,
+    dir: &Path,
+    known: &HashMap<&Path, Meta>,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>, String> {
+    let mut waiting = vec![dir.to_path_buf()];
+    while let Some(dir) = waiting.pop() {
+        for entry in fs::read_dir(root.join(&dir)).map_err(|error| error.to_string())? {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = dir.join(entry.file_name());
+            let now = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => Meta::of_metadata(&metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            match known.get(path.as_path()) {
+                Some(meta) if meta.is_dir() && now.is_dir() => waiting.push(path),
+                Some(meta) if !meta.is_dir() && meta.unchanged(&now) => {}
+                _ => return Ok(Some(path)),
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// Current state of a path; `None` when it does not exist.
 fn current(access: &mut Access, relative: &Path) -> Result<Option<Meta>, String> {
@@ -850,6 +882,8 @@ impl Run<'_> {
             }
             remove.push(item);
         }
+        let known: HashMap<&Path, Meta> =
+            items.iter().filter_map(|item| Some((item.path.as_path(), on_side(item)?))).collect();
         for item in remove {
             if self.stopped() {
                 return;
@@ -877,7 +911,24 @@ impl Run<'_> {
                 }
             }
             match side {
-                Access::Local(_) => {
+                Access::Local(root) => {
+                    // The directory goes to the trash at once, with whatever is in it now.
+                    if item.is_dir() {
+                        match changed_inside(root, &item.path, &known, self.cancel) {
+                            Ok(None) => {}
+                            Ok(Some(changed)) => {
+                                self.fail(root.join(changed), None, CHANGED_INSIDE);
+                                continue;
+                            }
+                            Err(error) => {
+                                self.fail(path, None, error);
+                                continue;
+                            }
+                        }
+                        if self.stopped() {
+                            return;
+                        }
+                    }
                     let errors = trash(vec![path]);
                     self.result.done += u64::from(errors.is_empty());
                     self.result.errors.extend(errors);
@@ -1135,6 +1186,25 @@ mod tests {
         assert_eq!(result.errors.len(), 2, "{:?}", result.errors);
         assert_eq!(fs::read_to_string(pair.right.join("přepsat")).unwrap(), "mezitím upravený");
         assert_eq!(fs::read_to_string(pair.right.join("vznikl")).unwrap(), "cizí");
+    }
+
+    #[test]
+    fn directory_changed_after_comparison_is_not_deleted() {
+        for name in ["nadbytek/hloub/c.txt", "nadbytek/hloub/nový.txt", "nadbytek/nová/x"] {
+            let pair = pair();
+            sample(&pair);
+            put(&pair.right, "další/d.txt", "d", OLD);
+            let (mut left, mut right) = (Access::Local(&pair.left), Access::Local(&pair.right));
+            let items = compared(&mut left, &mut right, &ALL, Mode::MirrorRight);
+            put(&pair.right, name, "mezitím upravený", NEW);
+            fs::remove_file(pair.right.join("další/d.txt")).unwrap();
+            let result = run(&pair, &mut left, &mut right, &items);
+            assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+            assert_eq!(fs::read_to_string(pair.right.join(name)).unwrap(), "mezitím upravený");
+            assert!(pair.right.join("nadbytek/b.txt").exists());
+            // Others are deleted, also when a part of them is already gone.
+            assert!(!pair.right.join("další").exists());
+        }
     }
 
     #[test]

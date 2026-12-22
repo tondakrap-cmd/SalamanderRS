@@ -322,6 +322,14 @@ pub fn root_dir() -> std::path::PathBuf {
     }
 }
 
+/// Whether joining `name` to a directory leads to an entry right in it. On Windows this also
+/// excludes backslashes and drives: joining `C:name` would replace the whole path.
+pub fn is_single_name(name: &std::ffi::OsStr) -> bool {
+    use std::path::Component;
+    let mut components = std::path::Path::new(name).components();
+    matches!((components.next(), components.next()), (Some(Component::Normal(only)), None) if only == name)
+}
+
 /// Creates `link` with the text `target` and the type of the link described by `source`, whose
 /// target need not exist (yet) next to the new link.
 pub fn symlink_like(

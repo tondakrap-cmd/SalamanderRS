@@ -1963,7 +1963,7 @@ fn run_batch_rename(
         clear_marks,
         Box::new(move |cancel, progress| {
             let connection = batch.server.as_ref().map(|id| crate::remote::conn::get(id));
-            let renamed = rename::execute(&batch.pairs, cancel, progress, &mut |from, to| match &connection {
+            let renamed = rename::execute(&batch.pairs, connection.is_some(), cancel, progress, &mut |from, to| match &connection {
                 None => rename::rename_local(from, to),
                 Some(None) => Err("server není připojen".to_owned()),
                 Some(Some(connection)) => {

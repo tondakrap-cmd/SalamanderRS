@@ -2,7 +2,6 @@
 //! home and XDG folders, mounted and mountable volumes, GTK bookmarks, hot paths and history.
 
 use std::cell::RefCell;
-use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -12,6 +11,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::format_bytes;
+use crate::portable;
 use crate::remote::servers::Server;
 use crate::sys;
 
@@ -63,34 +63,8 @@ fn gtk_bookmarks() -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Vec<Server>) -> Vec<(String, Vec<Place>)> {
-    let mut sections = Vec::new();
-
-    let mut basic = Vec::new();
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        basic.push(path_place("user-home-symbolic", "Domovská složka", home));
-    }
-    for (directory, icon) in [
-        (glib::UserDirectory::Desktop, "user-desktop-symbolic"),
-        (glib::UserDirectory::Documents, "folder-documents-symbolic"),
-        (glib::UserDirectory::Downloads, "folder-download-symbolic"),
-        (glib::UserDirectory::Pictures, "folder-pictures-symbolic"),
-    ] {
-        if let Some(path) = glib::user_special_dir(directory).filter(|path| path.is_dir()) {
-            let label = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            basic.push(path_place(icon, label, path));
-        }
-    }
-    basic.push(path_place("drive-harddisk-symbolic", "Kořen systému /", PathBuf::from("/")));
-    let trash = glib::user_data_dir().join("Trash").join("files");
-    if trash.is_dir() {
-        basic.push(path_place("user-trash-symbolic", "Koš", trash));
-    }
-    sections.push(("Místa".to_owned(), basic));
-
+/// Mounted and mountable volumes, and the paths of the mounted ones.
+fn mounted_volumes() -> (Vec<Place>, Vec<PathBuf>) {
     let monitor = gio::VolumeMonitor::get();
     let mut volumes = Vec::new();
     let mut seen = Vec::new();
@@ -115,6 +89,46 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
             target: Target::Volume(volume),
         });
     }
+    (volumes, seen)
+}
+
+fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Vec<Server>) -> Vec<(String, Vec<Place>)> {
+    let mut sections = Vec::new();
+
+    let mut basic = Vec::new();
+    if let Some(home) = portable::home_dir() {
+        basic.push(path_place("user-home-symbolic", "Domovská složka", home));
+    }
+    for (directory, icon) in [
+        (glib::UserDirectory::Desktop, "user-desktop-symbolic"),
+        (glib::UserDirectory::Documents, "folder-documents-symbolic"),
+        (glib::UserDirectory::Downloads, "folder-download-symbolic"),
+        (glib::UserDirectory::Pictures, "folder-pictures-symbolic"),
+    ] {
+        if let Some(path) = glib::user_special_dir(directory).filter(|path| path.is_dir()) {
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            basic.push(path_place(icon, label, path));
+        }
+    }
+    if !cfg!(windows) {
+        basic.push(path_place("drive-harddisk-symbolic", "Kořen systému /", PathBuf::from("/")));
+        let trash = glib::user_data_dir().join("Trash").join("files");
+        if trash.is_dir() {
+            basic.push(path_place("user-trash-symbolic", "Koš", trash));
+        }
+    }
+    // Drives come first on Windows, as in Salamander's own drive menu.
+    #[cfg(windows)]
+    sections.push((
+        "Disky".to_owned(),
+        sys::drives().into_iter().map(|drive| path_place(drive.icon, drive.label, drive.root)).collect(),
+    ));
+    sections.push(("Místa".to_owned(), basic));
+
+    let (volumes, seen) = if cfg!(windows) { Default::default() } else { mounted_volumes() };
     if !volumes.is_empty() {
         sections.push(("Svazky".to_owned(), volumes));
     }

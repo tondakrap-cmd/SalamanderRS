@@ -1,0 +1,153 @@
+package cz.k4.salamander
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.text.TextUtils
+import android.text.format.Formatter
+import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import java.io.File
+import java.util.concurrent.SynchronousQueue
+import kotlin.concurrent.thread
+
+/** Runs one job of the core in a thread, with a progress dialog and conflict questions. */
+class JobRunner(private val activity: Activity) {
+    private val replies = SynchronousQueue<Int>()
+    private var closed = false
+
+    /** The answer for all further directories; "all" for them must not cover files too. */
+    private var directories: Int? = null
+
+    var running = false
+        private set
+
+    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
+
+    /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
+    fun start(title: String, job: (Core.Callback) -> String, done: (List<String>) -> Unit) {
+        check(!running) { "operace již běží" }
+        running = true
+        directories = null
+        val current = TextView(activity).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            text = "Připravuji…"
+        }
+        val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            isIndeterminate = true
+        }
+        val amount = TextView(activity)
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+            addView(current)
+            addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)))
+            addView(amount)
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setView(content)
+            .setCancelable(false)
+            .setNegativeButton("Zrušit", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            Core.cancel()
+            it.isEnabled = false
+            current.text = "Ruším…"
+        }
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        OperationService.start(activity)
+
+        val callback = object : Core.Callback {
+            override fun progress(path: String, done: Long, total: Long): Int {
+                activity.runOnUiThread {
+                    if (closed) return@runOnUiThread
+                    current.text = nameOf(path)
+                    bar.isIndeterminate = total <= 0
+                    if (total > 0) {
+                        bar.progress = (done * 1000.0 / total).toInt()
+                        amount.text = "${Formatter.formatFileSize(activity, done)} z ${Formatter.formatFileSize(activity, total)}"
+                    }
+                }
+                return 0
+            }
+
+            override fun conflict(source: String, target: String): Int {
+                activity.runOnUiThread { askConflict(source, target) }
+                return replies.take()
+            }
+        }
+        thread(name = "job") {
+            val answer = try {
+                job(callback).split('\u0000')
+            } catch (error: RuntimeException) {
+                listOf("0", error.message ?: error.toString())
+            }
+            activity.runOnUiThread {
+                running = false
+                OperationService.stop(activity)
+                if (closed) return@runOnUiThread
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                dialog.dismiss()
+                done(answer)
+            }
+        }
+    }
+
+    private fun askConflict(source: String, target: String) {
+        if (closed) {
+            reply(Core.ABORT)
+            return
+        }
+        val merge = File(source).isDirectory && File(target).isDirectory
+        directories?.takeIf { merge }?.let { return reply(it) }
+        val all = CheckBox(activity).apply { text = if (merge) "Použít pro všechny další složky" else "Použít pro všechny další" }
+        val content = LinearLayout(activity).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(all)
+        }
+        fun answer(one: Int, every: Int) {
+            if (merge && all.isChecked) directories = one
+            reply(if (all.isChecked && !merge) every else one)
+        }
+        val details = if (merge) {
+            "Obsah složek se sloučí; na stejnojmenné soubory se aplikace zeptá."
+        } else {
+            "Zdroj: ${describe(source)}\nCíl: ${describe(target)}"
+        }
+        AlertDialog.Builder(activity)
+            .setTitle(if (merge) "Složka již existuje" else "Soubor již existuje")
+            .setMessage("${nameOf(target)}\n\n$details")
+            .setView(content)
+            .setCancelable(false)
+            .setPositiveButton(if (merge) "Sloučit" else "Přepsat") { _, _ -> answer(Core.OVERWRITE, Core.OVERWRITE_ALL) }
+            .setNegativeButton("Přeskočit") { _, _ -> answer(Core.SKIP, Core.SKIP_ALL) }
+            .setNeutralButton("Ukončit") { _, _ -> reply(Core.ABORT) }
+            .show()
+    }
+
+    private fun describe(path: String): String {
+        val file = File(path)
+        val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        return "${Formatter.formatFileSize(activity, file.length())}, ${date.format(java.util.Date(file.lastModified()))}"
+    }
+
+    /** The job thread is already waiting in take() or is just about to. */
+    private fun reply(action: Int) {
+        thread(name = "reply") { replies.put(action) }
+    }
+
+    /** The activity is going away for good; the job must not wait for an answer. */
+    fun close() {
+        closed = true
+        if (running) {
+            Core.cancel()
+            thread(name = "reply", isDaemon = true) { replies.offer(Core.ABORT, 5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+    }
+}

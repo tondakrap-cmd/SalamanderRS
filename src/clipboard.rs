@@ -2,8 +2,15 @@
 //!
 //! Copy publishes `x-special/gnome-copied-files` (GNOME/LXQt), `text/uri-list` with the KDE
 //! cut marker, and plain text paths. Paste reads the first of those that is available.
+//! On Windows the files are exchanged with Explorer through the native clipboard instead.
 
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+#[path = "clipboard_windows.rs"]
+mod native;
+
+#[cfg(any(test, not(windows)))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use gtk::gdk;
 use gtk::gio;
@@ -14,6 +21,7 @@ const GNOME_MIME: &str = "x-special/gnome-copied-files";
 const URI_LIST_MIME: &str = "text/uri-list";
 const KDE_CUT_MIME: &str = "application/x-kde-cutselection";
 
+#[cfg(any(test, not(windows)))]
 fn path_to_uri(path: &Path) -> String {
     gio::File::for_path(path).uri().to_string()
 }
@@ -24,7 +32,29 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
         .flatten()
 }
 
-pub fn copy_files(clipboard: &gdk::Clipboard, paths: &[PathBuf], cut: bool) {
+pub fn copy_files(clipboard: &gdk::Clipboard, paths: &[PathBuf], cut: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = clipboard;
+        native::copy(paths, cut)
+    }
+    #[cfg(not(windows))]
+    publish_files(clipboard, paths, cut).map_err(|error| error.to_string())
+}
+
+/// Empties the clipboard after a cut was pasted, because it can be pasted only once.
+pub fn clear(clipboard: &gdk::Clipboard) {
+    #[cfg(windows)]
+    {
+        let _ = clipboard;
+        native::clear();
+    }
+    #[cfg(not(windows))]
+    clipboard.set_content(None::<&gdk::ContentProvider>).ok();
+}
+
+#[cfg(not(windows))]
+fn publish_files(clipboard: &gdk::Clipboard, paths: &[PathBuf], cut: bool) -> Result<(), glib::BoolError> {
     let uris: Vec<String> = paths.iter().map(|path| path_to_uri(path)).collect();
     let gnome = format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n"));
     let uri_list = format!("{}\r\n", uris.join("\r\n"));
@@ -48,7 +78,7 @@ pub fn copy_files(clipboard: &gdk::Clipboard, paths: &[PathBuf], cut: bool) {
             &glib::Bytes::from_static(b"1"),
         ));
     }
-    let _ = clipboard.set_content(Some(&gdk::ContentProvider::new_union(&providers)));
+    clipboard.set_content(Some(&gdk::ContentProvider::new_union(&providers)))
 }
 
 pub fn copy_text(clipboard: &gdk::Clipboard, text: &str) {
@@ -100,6 +130,10 @@ async fn read_mime(clipboard: &gdk::Clipboard, mime: &str) -> Result<Vec<u8>, gl
 }
 
 pub async fn paste_files(clipboard: &gdk::Clipboard) -> Result<Pasted, String> {
+    #[cfg(windows)]
+    if let Ok(pasted) = native::paste() {
+        return Ok(pasted);
+    }
     let formats = clipboard.formats();
     if formats.contain_mime_type(GNOME_MIME) {
         let data = read_mime(clipboard, GNOME_MIME)

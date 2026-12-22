@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#ffffff</color>
+    <color name="bar">#f2f2f2</color>
+    <color name="active">#d9e7fa</color>
+    <color name="text">#1c1c1c</color>
+    <color name="secondary">#666666</color>
+    <color name="marked">#c01c28</color>
+    <color name="folder">#3584e4</color>
+    <color name="accent">#1c71d8</color>
+
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@color/bar</item>
+        <item name="android:statusBarColor">@color/bar</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

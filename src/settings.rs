@@ -6,6 +6,7 @@
 use gtk::prelude::*;
 
 use crate::dialogs::dialog_window;
+use crate::panel::PERMISSIONS_TITLE;
 
 /// One section of the window: a title and its check buttons as `(label, action, hint)`.
 struct Section {
@@ -30,7 +31,8 @@ const SECTIONS: &[Section] = &[Section {
             "Sloupce",
             &[
                 ("Přípona", "win.column-ext", ""),
-                ("Práva", "win.column-permissions", ""),
+                (PERMISSIONS_TITLE, "win.column-permissions", ""),
+                #[cfg(not(windows))]
                 ("Vlastník a skupina", "win.column-owner", ""),
             ],
         ),

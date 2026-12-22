@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gtk::gio;
@@ -21,11 +21,16 @@ use crate::dialogs;
 use crate::find;
 use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind};
-use crate::panel::{OptionalColumn, Panel, SortKey};
+use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
 use crate::props;
+use crate::rename;
+use crate::rename_ui;
 use crate::settings;
+use crate::sync;
+use crate::sync_ui;
 use crate::terminal;
+use crate::treemap_ui::Step;
 use crate::viewer;
 
 #[path = "window_remote.rs"]
@@ -62,6 +67,14 @@ struct WindowState {
     vault_used: Cell<std::time::Instant>,
     /// Watches on remote files being edited (F4), uploading them on save.
     remote_edits: RefCell<Vec<gio::FileMonitor>>,
+    /// The last batch rename, for undoing it; written by the worker thread.
+    last_rename: Arc<Mutex<Option<BatchRename>>>,
+}
+
+/// Renamed files, old and new paths, on this computer or on a server.
+struct BatchRename {
+    server: Option<String>,
+    pairs: Vec<(PathBuf, PathBuf)>,
 }
 
 impl WindowState {
@@ -100,8 +113,8 @@ fn start_dir(saved: Option<&Path>) -> PathBuf {
     saved
         .filter(|path| path.is_dir())
         .map(Path::to_path_buf)
-        .or_else(|| env::var_os("HOME").map(PathBuf::from).filter(|path| path.is_dir()))
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .or_else(|| crate::portable::home_dir().filter(|path| path.is_dir()))
+        .unwrap_or_else(crate::portable::root_dir)
 }
 
 pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
@@ -164,6 +177,7 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
         vault_key: RefCell::new(None),
         vault_used: Cell::new(std::time::Instant::now()),
         remote_edits: RefCell::new(Vec::new()),
+        last_rename: Arc::default(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -202,13 +216,13 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
     window.connect_is_active_notify(move |window| {
         if window.is_active() && gtk::prelude::RootExt::focus(window).is_none() {
             if let Some(state) = weak_state.upgrade() {
-                state.active_panel().view().grab_focus();
+                state.active_panel().focus();
             }
         }
     });
 
     window.present();
-    state.left.view().grab_focus();
+    state.left.focus();
 }
 
 fn save_config(window: &gtk::ApplicationWindow, state: &WindowState) {
@@ -253,6 +267,8 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         None,
         &section(&[
             ("Přejmenovat…", "win.rename", None),
+            ("Hromadně přejmenovat…", "win.batch-rename", None),
+            ("Vrátit hromadné přejmenování…", "win.undo-rename", Some("<Control>z")),
             ("Zobrazit", "win.view", None),
             ("Upravit", "win.edit", None),
             ("Nový soubor…", "win.new-file", None),
@@ -306,6 +322,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
             ("Odznačit skupinu…", "win.unselect-group", Some("KP_Subtract")),
             ("Invertovat výběr", "win.invert-marks", Some("KP_Multiply")),
             ("Porovnat adresáře", "win.compare", None),
+            ("Synchronizovat složky…", "win.sync", None),
         ]),
     );
 
@@ -341,6 +358,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         None,
         &section(&[
             ("Přepnout panel", "win.switch-panel", Some("Tab")),
+            ("Mapa velikostí", "win.size-map", None),
             ("Zobrazit skryté položky", "win.toggle-hidden", None),
             ("Obnovit panel", "win.reload", None),
         ]),
@@ -358,10 +376,12 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         Some("Sloupce"),
         &section(&[
             ("Přípona", "win.column-ext", None),
-            ("Práva", "win.column-permissions", None),
-            ("Vlastník", "win.column-owner", None),
+            (PERMISSIONS_TITLE, "win.column-permissions", None),
         ]),
     );
+    if !cfg!(windows) {
+        menu_item(&view_menu, "Vlastník", "win.column-owner", None);
+    }
 
     let tools_menu = gio::Menu::new();
     tools_menu.append_section(
@@ -445,6 +465,8 @@ fn install_style() {
          .file-list .marked { color: #e01b24; font-weight: bold; }
          .symlink { font-style: italic; }
          .panel-info, .panel-status { font-size: smaller; }
+         .sync-list button { padding: 0 6px; min-height: 0; }
+         .sync-list button.error { color: @error_color; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -465,6 +487,16 @@ fn set_active_panel(state: &WindowState, active: WhichPanel) {
 
 fn activate(window: &gtk::ApplicationWindow, action: &str) {
     gio::prelude::ActionGroupExt::activate_action(window, action, None);
+}
+
+/// The digit on a key of the row above letters: X11/evdev codes, on Windows virtual keys.
+fn digit_of_keycode(keycode: u32) -> Option<usize> {
+    let digit = if cfg!(windows) {
+        keycode.checked_sub(0x30).filter(|digit| *digit <= 9)
+    } else {
+        (10..=19).contains(&keycode).then(|| (keycode - 9) % 10)
+    };
+    digit.map(|digit| digit as usize)
 }
 
 /// Character typed without Ctrl/Alt/Super, used for quick search.
@@ -498,6 +530,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
         }
     });
     panel.view().add_controller(click);
+    connect_map(window, state, which);
 
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -555,8 +588,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
 
         // Hot paths use hardware keycodes of the digit row, so they also work on layouts
         // such as Czech where the unshifted row produces accented letters.
-        if ctrl && !alt && (10..=19).contains(&keycode) {
-            let index = ((keycode - 9) % 10) as usize;
+        if let Some(index) = digit_of_keycode(keycode).filter(|_| ctrl && !alt) {
             if shift {
                 set_hotpath(&state, index);
             } else {
@@ -591,6 +623,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             Key::c | Key::C if ctrl => Some("clip-copy"),
             Key::x | Key::X if ctrl => Some("clip-cut"),
             Key::v | Key::V if ctrl => Some("clip-paste"),
+            Key::z | Key::Z if ctrl && !shift => Some("undo-rename"),
             Key::Page_Up if ctrl => Some("go-parent"),
             Key::Page_Down if ctrl => Some("activate-entry"),
             Key::Left if ctrl && !alt => {
@@ -616,6 +649,76 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
         glib::Propagation::Proceed
     });
     panel.view().add_controller(keys);
+}
+
+/// Mouse and keyboard in the size map. Keys that act on the selected item are the same as in
+/// the list; there are no marks and no quick search.
+fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: WhichPanel) {
+    let map = state.panel(which).map();
+    let weak_state = Rc::downgrade(state);
+    map.connect_has_focus_notify(move |map| {
+        if let Some(state) = weak_state.upgrade().filter(|_| map.has_focus()) {
+            set_active_panel(&state, which);
+        }
+    });
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    map.connect_activated(move || {
+        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+            set_active_panel(&state, which);
+            activate(&window, "activate-entry");
+        }
+    });
+
+    let keys = gtk::EventControllerKey::new();
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    keys.connect_key_pressed(move |_, key, keycode, modifiers| {
+        use gtk::gdk::{Key, ModifierType};
+        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
+            return glib::Propagation::Proceed;
+        };
+        let panel = state.panel(which).clone();
+        let ctrl = modifiers.contains(ModifierType::CONTROL_MASK);
+        let shift = modifiers.contains(ModifierType::SHIFT_MASK);
+        let alt = modifiers.contains(ModifierType::ALT_MASK);
+        let plain = !ctrl && !shift && !alt;
+        if let Some(index) = digit_of_keycode(keycode).filter(|_| ctrl && !alt && !shift) {
+            go_hotpath(&window, &state, index);
+            return glib::Propagation::Stop;
+        }
+        let step = match key {
+            Key::Up => Some(Step::Out),
+            Key::Down => Some(Step::In),
+            Key::Left => Some(Step::Larger),
+            Key::Right => Some(Step::Smaller),
+            _ => None,
+        };
+        if let Some(step) = step.filter(|_| plain) {
+            panel.map_step(step);
+            return glib::Propagation::Stop;
+        }
+        let action = match key {
+            Key::Tab | Key::ISO_Left_Tab => "switch-panel",
+            Key::Escape if plain => "size-map",
+            Key::Return | Key::KP_Enter if alt && !shift => "properties",
+            Key::Return | Key::KP_Enter if shift && !alt => "open-external",
+            Key::Return | Key::KP_Enter if plain => "activate-entry",
+            Key::BackSpace if plain => "go-parent",
+            Key::Page_Up if ctrl => "go-parent",
+            Key::Page_Down if ctrl => "activate-entry",
+            Key::c | Key::C if ctrl && shift => "copy-path",
+            Key::c | Key::C if ctrl => "clip-copy",
+            Key::x | Key::X if ctrl => "clip-cut",
+            Key::v | Key::V if ctrl => "clip-paste",
+            Key::Delete if shift => "delete",
+            Key::Delete | Key::KP_Delete => "trash",
+            _ => return glib::Propagation::Proceed,
+        };
+        activate(&window, action);
+        glib::Propagation::Stop
+    });
+    map.add_controller(keys);
 }
 
 fn add_window_action(
@@ -735,7 +838,7 @@ fn install_actions(
     action("switch-panel", &[], |_, state| {
         let next = state.active.get().other();
         set_active_panel(state, next);
-        state.panel(next).view().grab_focus();
+        state.panel(next).focus();
     });
     action("activate-entry", &[], |window, state| {
         activate_entry(state.active_panel(), window);
@@ -798,11 +901,13 @@ fn install_actions(
     action("select-group", &[], |window, state| begin_mark_group(window, state, true));
     action("unselect-group", &[], |window, state| begin_mark_group(window, state, false));
     action("compare", &["<Shift>F2"], compare_directories);
+    action("sync", &["<Control>s"], begin_sync);
 
     // View.
     action("toggle-hidden", &["<Control>h"], |_, state| {
         state.active_panel().toggle_hidden()
     });
+    action("size-map", &["<Control>g"], |_, state| state.active_panel().toggle_map());
     action("reload", &["<Control>r"], |_, state| state.active_panel().reload());
     action("sort-name", &["<Control>F3"], |_, state| {
         state.active_panel().sort_by(SortKey::Name)
@@ -833,6 +938,8 @@ fn install_actions(
 
     // File operations.
     routed("rename", &["F2"], begin_rename, remote_rename);
+    routed("batch-rename", &["<Control>m"], begin_batch_rename, begin_batch_rename);
+    action("undo-rename", &[], begin_undo_rename);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
         if panel.remote().is_some() {
@@ -928,7 +1035,7 @@ fn install_actions(
                     if let Some(parent) = path.parent() {
                         panel.navigate_and_focus(parent, Some(&path));
                     }
-                    panel.view().grab_focus();
+                    panel.focus();
                 }
             },
             move |path| {
@@ -965,7 +1072,7 @@ fn install_actions(
             .program_name("Salamander RS")
             .logo_icon_name("salamander-rs")
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("Dvoupanelový správce souborů pro Linux inspirovaný Open Salamanderem")
+            .comments("Dvoupanelový správce souborů inspirovaný Open Salamanderem")
             .website("https://github.com/tondakrap-cmd/SalamanderRS")
             .license_type(gtk::License::Gpl30)
             .build();
@@ -989,8 +1096,10 @@ Výběr
   Num + / Num − — vybrat / odznačit skupinu podle masky
   Num * — invertovat výběr   Ctrl+A / Ctrl+D — vše / nic
   Shift+F2 — porovnat adresáře (označí odlišné soubory)
+  Ctrl+S — synchronizovat složky v panelech (i se serverem), před spuštěním ukáže rozdíly
 
 Soubory
+  Ctrl+M — hromadně přejmenovat označené, Ctrl+Z — vrátit hromadné přejmenování
   F2 přejmenovat, F3 zobrazit, F4 upravit, Shift+F4 nový soubor
   F5 kopírovat, F6 přesunout, F7 nová složka, Ctrl+Shift+F5 symlink
   F8, Delete — do koše; Shift+F8, Shift+Delete — trvale smazat
@@ -1007,6 +1116,8 @@ Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
 
 Zobrazení a nástroje
   Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+F3…F6 řadit jméno/přípona/čas/velikost
+  Ctrl+G mapa velikostí: větší soubor = větší plocha; Esc zpět na seznam
+    ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
   Alt+F7 hledat soubory, Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
 
 Vzdálené servery (SSH/SFTP)
@@ -1491,7 +1602,7 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
             if let Some(state) = weak_state.upgrade() {
                 set_active_panel(&state, which);
             }
-            panel.view().grab_focus();
+            panel.focus();
         },
         move |server| {
             if let (Some(state), Some(window)) = (server_state.upgrade(), server_window.upgrade()) {
@@ -1674,7 +1785,10 @@ fn clipboard_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, cut:
     if paths.is_empty() {
         return;
     }
-    clipboard::copy_files(&window.clipboard(), &paths, cut);
+    if let Err(error) = clipboard::copy_files(&window.clipboard(), &paths, cut) {
+        state.flash(&error);
+        return;
+    }
     state.flash(&format!(
         "{} do schránky: {} položek",
         if cut { "Vyjmuto" } else { "Zkopírováno" },
@@ -1702,7 +1816,7 @@ fn clipboard_paste(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                 let panel = state.active_panel().clone();
                 if pasted.cut {
                     // A cut can only be pasted once.
-                    clip.set_content(None::<&gtk::gdk::ContentProvider>).ok();
+                    clipboard::clear(&clip);
                 }
                 run_copy_move(
                     &window,
@@ -1760,13 +1874,7 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             // On case-insensitive filesystems (FAT, exFAT, NTFS) a case-only rename finds the
             // "target" already existing as the very same inode; that is allowed. Any other
             // existing target is refused so rename never silently replaces a file.
-            let same_entry = match (fs::symlink_metadata(&old_path), fs::symlink_metadata(&new_path)) {
-                (Ok(old), Ok(new)) => {
-                    use std::os::unix::fs::MetadataExt;
-                    old.dev() == new.dev() && old.ino() == new.ino()
-                }
-                _ => false,
-            };
+            let same_entry = crate::portable::same_file(&old_path, &new_path);
             if (!same_entry && !check_new_path(&window, &new_path)) || !try_begin_busy(&state) {
                 return;
             }
@@ -1782,6 +1890,168 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             );
         },
     );
+}
+
+/// Renames all marked files (or the one under the cursor) by a mask, locally or on a server.
+fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.busy.get() {
+        return;
+    }
+    let panel = state.active_panel().clone();
+    let sources: Vec<_> = panel
+        .selected_entries()
+        .iter()
+        .map(|entry| {
+            entry.with_entry(|item| rename::Source {
+                path: item.path.clone(),
+                is_dir: item.is_dir_like(),
+                modified: item.modified,
+            })
+        })
+        .collect();
+    let Some(dir) = sources.first().and_then(|source| source.path.parent()).map(Path::to_path_buf) else {
+        state.flash("Označte soubory k přejmenování");
+        return;
+    };
+    let server = panel.remote().map(|(id, _)| id);
+    let remote = server.is_some();
+
+    let (sender, receiver) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let names = match crate::remote::split_virtual(&dir).filter(|_| remote) {
+            Some((id, path)) => crate::remote::conn::get(&id)
+                .ok_or_else(|| "server není připojen".to_owned())
+                .and_then(|connection| connection.browse(|sftp| sftp.read_dir(&path)))
+                .map(|entries| entries.into_iter().map(|entry| entry.name).collect()),
+            None => fs::read_dir(&dir)
+                .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())).collect())
+                .map_err(|error| error.to_string()),
+        };
+        let _ = sender.send_blocking(names);
+    });
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    glib::spawn_future_local(async move {
+        let Ok(names) = receiver.recv().await else { return };
+        let Some(window) = weak_window.upgrade() else { return };
+        let names = match names {
+            Ok(names) => names,
+            Err(error) => return show_error(&window, &format!("Nelze přečíst složku: {error}")),
+        };
+        let parent = window.clone();
+        rename_ui::open(&parent, sources, names, remote, move |pairs| {
+            if let Some(state) = weak_state.upgrade() {
+                run_batch_rename(&window, &state, Some(panel), "Přejmenovávám", BatchRename { server, pairs }, false);
+            }
+        });
+    });
+}
+
+fn run_batch_rename(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    clear_marks: Option<Panel>,
+    title: &str,
+    batch: BatchRename,
+    undo: bool,
+) {
+    let last = Arc::clone(&state.last_rename);
+    run_job(
+        window,
+        state,
+        title,
+        clear_marks,
+        Box::new(move |cancel, progress| {
+            let connection = batch.server.as_ref().map(|id| crate::remote::conn::get(id));
+            let renamed = rename::execute(&batch.pairs, cancel, progress, &mut |from, to| match &connection {
+                None => rename::rename_local(from, to),
+                Some(None) => Err("server není připojen".to_owned()),
+                Some(Some(connection)) => {
+                    let remote = |path| crate::remote::split_virtual(path).map(|(_, path)| path).ok_or("neplatná cesta");
+                    crate::remote::transfer::rename(connection, &remote(from)?, &remote(to)?)
+                }
+            });
+            let result = archive::JobResult {
+                done: renamed.done.len() as u64,
+                errors: renamed.errors,
+                cancelled: renamed.cancelled,
+            };
+            // What an interrupted undo did not return can be tried again.
+            let pairs = if undo {
+                let back = |(from, to): (PathBuf, PathBuf)| (to, from);
+                batch.pairs.into_iter().filter(|pair| !renamed.done.contains(pair)).map(back).collect()
+            } else {
+                renamed.done
+            };
+            if undo || !pairs.is_empty() {
+                *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    (!pairs.is_empty()).then_some(BatchRename { server: batch.server, pairs });
+            }
+            result
+        }),
+    );
+}
+
+fn begin_undo_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.busy.get() {
+        return;
+    }
+    let (server, pairs) = {
+        let last = state.last_rename.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(last) = last.as_ref() else {
+            return state.flash("Není co vrátit");
+        };
+        let back: Vec<_> = last.pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+        (last.server.clone(), back)
+    };
+    let dir = pairs[0].0.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
+    let message = format!("Vrátit původní jména poslednímu hromadnému přejmenování?\n\nPoložek: {}\n{dir}", pairs.len());
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    dialogs::confirm(window, "Vrátit hromadné přejmenování", &message, "Vrátit jména", move || {
+        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+            run_batch_rename(&window, &state, None, "Vracím původní jména", BatchRename { server, pairs }, true);
+        }
+    });
+}
+
+/// Synchronizes the directories shown in the two panels.
+fn begin_sync(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.busy.get() {
+        return;
+    }
+    let place = |panel: &Panel| {
+        if panel.archive().is_some() {
+            Err("Synchronizovat lze jen složky, ne archivy.".to_owned())
+        } else if let Some((id, path)) = panel.remote() {
+            let connection = crate::remote::conn::get(&id).ok_or("Server už není připojen; připojte se znovu (Ctrl+K)")?;
+            Ok(sync::Place::Remote { connection, path })
+        } else {
+            Ok(sync::Place::Local(panel.dir()))
+        }
+    };
+    let places = place(&state.left).and_then(|left| {
+        let right = place(&state.right)?;
+        sync::check(&left, &right)?;
+        Ok((left, right))
+    });
+    let (left, right) = match places {
+        Ok(places) => places,
+        Err(error) => return show_error(window, &error),
+    };
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    let (job_left, job_right) = (left.clone(), right.clone());
+    sync_ui::open(window, left, right, move |items| {
+        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+        run_job(
+            &window,
+            &state,
+            "Synchronizuji",
+            None,
+            Box::new(move |cancel, progress| sync::execute(&job_left, &job_right, &items, cancel, progress)),
+        );
+    });
 }
 
 fn begin_mkdir(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
@@ -1812,11 +2082,11 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         let valid = if file {
             validate_name(&name)
         } else {
-            name.split('/')
+            name.split(NAME_SEPARATORS)
                 .filter(|part| !part.is_empty())
                 .try_for_each(validate_name)
                 .and_then(|()| {
-                    if name.trim_matches('/').is_empty() {
+                    if name.trim_matches(NAME_SEPARATORS).is_empty() {
                         Err("Jméno nesmí být prázdné".to_owned())
                     } else {
                         Ok(())
@@ -1827,7 +2097,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             show_error(&window, &message);
             return;
         }
-        let new_path = panel.dir().join(name.trim_matches('/'));
+        let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         if !check_new_path(&window, &new_path) {
             return;
         }
@@ -1853,7 +2123,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         // Focus the first created component in the current directory.
         let focus = panel
             .dir()
-            .join(Path::new(name.trim_matches('/')).components().next().map_or_else(
+            .join(Path::new(name.trim_matches(NAME_SEPARATORS)).components().next().map_or_else(
                 || PathBuf::from(&name),
                 |component| PathBuf::from(component.as_os_str()),
             ));
@@ -1885,7 +2155,7 @@ fn begin_symlink(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
         };
         let mut errors = Vec::new();
         for (target, link) in links {
-            if let Err(error) = std::os::unix::fs::symlink(&target, &link) {
+            if let Err(error) = crate::portable::symlink(&target, &link) {
                 errors.push(crate::model::OpError {
                     source: target,
                     target: Some(link),
@@ -1933,7 +2203,15 @@ fn begin_symlink(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     }
 }
 
+/// Separators of nested folders typed into "New folder".
+const NAME_SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
 fn validate_name(name: &str) -> Result<(), String> {
+    if cfg!(windows) && !crate::portable::is_valid_name(name) {
+        return Err("Jméno nesmí být prázdné, obsahovat znaky < > : \" / \\ | ? *, končit tečkou \
+                    nebo mezerou ani být jménem zařízení (NUL, COM1, …)"
+            .to_owned());
+    }
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         Err("Jméno nesmí být prázdné, . ani .. a nesmí obsahovat / nebo NUL".to_owned())
     } else {
@@ -2491,7 +2769,30 @@ fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {
     }
 }
 
+/// F4 on Windows: the program registered for editing the type, otherwise Notepad.
+#[cfg(windows)]
+fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
+    if crate::sys::shell_execute("edit", path).is_ok() {
+        return;
+    }
+    if let Err(error) = std::process::Command::new("notepad.exe").arg(path).spawn() {
+        show_error(window, &format!("Nelze spustit Poznámkový blok: {error}"));
+    }
+}
+
+/// Opens a file like a double click in Explorer; an unknown type offers a choice of programs.
+#[cfg(windows)]
+fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
+    if crate::sys::shell_execute("open", &path).is_ok() {
+        return;
+    }
+    if let Err(error) = crate::sys::shell_execute("openas", &path) {
+        show_error(window, &format!("Nelze otevřít {}: {error}", path.to_string_lossy()));
+    }
+}
+
 /// Opens a file in the desktop's default text editor (F4), falling back to its own type.
+#[cfg(not(windows))]
 fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
     let Some(app) = gio::AppInfo::default_for_type("text/plain", false) else {
         open_file(window, path.to_path_buf());
@@ -2511,6 +2812,7 @@ fn open_terminal(window: &gtk::ApplicationWindow, dir: &Path) {
 
 /// Opens a file in its default application (mimeapps.list via GIO). xdg-open is not used:
 /// on some desktops (e.g. LXQt without qtxdg-tools) it fails with exit status 3.
+#[cfg(not(windows))]
 fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
     let file = gio::File::for_path(&path);
     let content_type = file
@@ -2528,6 +2830,7 @@ fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
     }
 }
 
+#[cfg(not(windows))]
 fn launch_app(window: &gtk::ApplicationWindow, app: &gio::AppInfo, file: &gio::File) {
     let context = WidgetExt::display(window).app_launch_context();
     if let Err(error) = app.launch(std::slice::from_ref(file), Some(&context)) {
@@ -2536,6 +2839,7 @@ fn launch_app(window: &gtk::ApplicationWindow, app: &gio::AppInfo, file: &gio::F
 }
 
 /// No default application for the type: lets the user pick one (remembered as last used).
+#[cfg(not(windows))]
 #[allow(deprecated)]
 fn choose_app(window: &gtk::ApplicationWindow, file: &gio::File, content_type: &str) {
     let dialog = gtk::AppChooserDialog::new(Some(window), gtk::DialogFlags::MODAL, file);

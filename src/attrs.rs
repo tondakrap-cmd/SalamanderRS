@@ -4,12 +4,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use crate::model::OpError;
+use crate::portable::{self, MetadataExt};
 use crate::sys;
 
 /// Permission bits to set and clear; bits in neither mask stay as they are.
@@ -88,6 +88,21 @@ pub fn apply(
     result
 }
 
+/// What [`ModeChange`] edits: permission bits, on Windows the file attributes.
+pub fn current_mode(metadata: &fs::Metadata) -> u32 {
+    sys::attributes_of(metadata).unwrap_or(metadata.mode() & 0o7777)
+}
+
+#[cfg(unix)]
+fn write_mode(path: &Path, mode: u32) -> io::Result<()> {
+    portable::set_mode(path, mode)
+}
+
+#[cfg(windows)]
+fn write_mode(path: &Path, attributes: u32) -> io::Result<()> {
+    sys::set_attributes(path, attributes)
+}
+
 fn in_scope(scope: Scope, recursive: bool, is_dir: bool) -> bool {
     !recursive
         || match scope {
@@ -125,15 +140,18 @@ fn apply_one(
     let selected = in_scope(change.scope, change.recursive, is_dir);
     let descend = change.recursive && is_dir && !is_symlink;
 
+    let old_mode = current_mode(&metadata);
     let new_mode = change
         .mode
         .filter(|_| selected && !is_symlink)
-        .map(|mode| mode.apply(metadata.mode(), is_dir))
-        .filter(|mode| *mode != metadata.mode() & 0o7777);
+        .map(|mode| mode.apply(old_mode, is_dir))
+        .filter(|mode| *mode != old_mode);
 
     // When a directory loses owner read/execute access, its children must be processed
     // before the directory itself or they become unreachable.
-    let keeps_access = new_mode.is_none_or(|mode| mode & 0o500 == 0o500) || sys::effective_uid() == 0;
+    let keeps_access = cfg!(windows)
+        || new_mode.is_none_or(|mode| mode & 0o500 == 0o500)
+        || sys::effective_uid() == 0;
     if descend && !keeps_access {
         apply_children(path, change, cancel, progress, result);
     }
@@ -144,7 +162,7 @@ fn apply_one(
             let uid = change.uid.filter(|uid| *uid != metadata.uid());
             let gid = change.gid.filter(|gid| *gid != metadata.gid());
             if uid.is_some() || gid.is_some() {
-                if let Err(error) = std::os::unix::fs::lchown(path, uid, gid) {
+                if let Err(error) = portable::lchown(path, uid, gid) {
                     record(result, path, error);
                     ok = false;
                 }
@@ -152,7 +170,7 @@ fn apply_one(
         }
         // chown clears setuid/setgid on files, so the mode is applied afterwards.
         if let Some(mode) = new_mode {
-            if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            if let Err(error) = write_mode(path, mode) {
                 record(result, path, error);
                 ok = false;
             }
@@ -243,14 +261,17 @@ pub fn parse_octal(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::{Duration, UNIX_EPOCH};
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        portable::set_mode(path, mode).unwrap();
     }
 
     #[test]
@@ -289,6 +310,7 @@ mod tests {
         assert_eq!(parse_octal(""), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn recursive_files_only_with_capital_x() {
         let temp = tempfile::tempdir().unwrap();
@@ -319,6 +341,7 @@ mod tests {
         assert_eq!(result.changed, 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn removing_directory_access_processes_children_first() {
         let temp = tempfile::tempdir().unwrap();
@@ -344,6 +367,7 @@ mod tests {
         assert_eq!(mode_of(&root.join("file")), 0o200);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_keep_mode_but_get_times_without_following() {
         let temp = tempfile::tempdir().unwrap();
@@ -371,6 +395,7 @@ mod tests {
         assert_eq!(fs::metadata(&target).unwrap().mtime(), target_mtime);
     }
 
+    #[cfg(unix)]
     #[test]
     fn chown_to_own_ids_is_a_noop_success() {
         let temp = tempfile::tempdir().unwrap();
@@ -387,6 +412,7 @@ mod tests {
         assert_eq!(result.changed, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_stops_before_first_item() {
         let temp = tempfile::tempdir().unwrap();

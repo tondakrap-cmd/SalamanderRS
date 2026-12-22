@@ -411,7 +411,7 @@ pub fn edit_server(
         let identity = identity.clone();
         browse.connect_clicked(move |_| {
             let chooser = gtk::FileDialog::builder().title("Soukromý klíč").modal(true).build();
-            if let Some(ssh) = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ssh")) {
+            if let Some(ssh) = crate::portable::home_dir().map(|home| home.join(".ssh")) {
                 chooser.set_initial_folder(Some(&gtk::gio::File::for_path(ssh)));
             }
             let identity = identity.clone();
@@ -438,7 +438,7 @@ pub fn edit_server(
         let identity_path = (!identity_text.is_empty()).then(|| {
             identity_text
                 .strip_prefix("~/")
-                .and_then(|rest| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)))
+                .and_then(|rest| crate::portable::home_dir().map(|home| home.join(rest)))
                 .unwrap_or_else(|| PathBuf::from(&identity_text))
         });
         let edited = Server {

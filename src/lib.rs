@@ -1,0 +1,74 @@
+//! Salamander RS: the file operations core and, with the `gui` feature, the GTK application.
+//!
+//! The Android application links only the core (see `android/`), so nothing outside the
+//! modules marked `gui` may depend on GTK.
+
+// The Android library uses a part of the core only.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
+
+mod archive;
+mod model;
+mod ops;
+mod portable;
+mod rename;
+mod search;
+mod treemap;
+#[cfg_attr(unix, path = "sys_unix.rs")]
+#[cfg_attr(windows, path = "sys_windows.rs")]
+mod sys;
+#[cfg_attr(unix, path = "xattr_unix.rs")]
+#[cfg_attr(windows, path = "xattr_windows.rs")]
+mod xattr;
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(any(target_os = "android", test))]
+mod mobile;
+
+#[cfg(feature = "gui")]
+mod app;
+#[cfg(feature = "gui")]
+mod archive_ui;
+#[cfg(feature = "gui")]
+mod attrs;
+#[cfg(feature = "gui")]
+mod clipboard;
+#[cfg(feature = "gui")]
+mod config;
+#[cfg(feature = "gui")]
+mod dialogs;
+#[cfg(feature = "gui")]
+mod find;
+#[cfg(feature = "gui")]
+mod panel;
+#[cfg(feature = "gui")]
+mod places;
+#[cfg(feature = "gui")]
+mod props;
+#[cfg(feature = "gui")]
+mod remote;
+#[cfg(feature = "gui")]
+mod remote_ui;
+#[cfg(feature = "gui")]
+mod rename_ui;
+#[cfg(feature = "gui")]
+mod settings;
+#[cfg(feature = "gui")]
+mod sodium;
+#[cfg(feature = "gui")]
+mod sync;
+#[cfg(feature = "gui")]
+mod sync_ui;
+#[cfg(feature = "gui")]
+mod terminal;
+#[cfg(feature = "gui")]
+mod treemap_ui;
+#[cfg(feature = "gui")]
+mod vault;
+#[cfg(feature = "gui")]
+mod viewer;
+#[cfg(feature = "gui")]
+mod window;
+
+#[cfg(feature = "gui")]
+pub use app::run;

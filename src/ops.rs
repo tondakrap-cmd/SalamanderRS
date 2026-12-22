@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::model::OpError;
+use crate::portable;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -169,7 +170,7 @@ where
     R: FnMut(Conflict) -> ConflictAction,
 {
     fn run_inner(&mut self, sources: Vec<PathBuf>, dest_dir: PathBuf) -> OpResult {
-        let dest_dir = match fs::canonicalize(&dest_dir) {
+        let dest_dir = match portable::canonicalize(&dest_dir) {
             Ok(path) if path.is_dir() => path,
             Ok(path) => {
                 self.errors.push(OpError {
@@ -446,15 +447,10 @@ where
                 .as_ref()
                 .is_some_and(|metadata| !metadata.is_dir());
         if !merge && (target_metadata.is_none() || rename_overwrite) {
-            if rename_overwrite
-                && same_file(
-                    &metadata,
-                    target_metadata.as_ref().expect("overwrite target"),
-                )
-            {
+            if rename_overwrite && portable::same_file(source, target) {
                 // POSIX rename is a successful no-op for two hard links to the
                 // same inode. Removing only the source name completes the Move.
-                if let Err(error) = fs::remove_file(source) {
+                if let Err(error) = portable::remove_file(source) {
                     self.fail(top, source, Some(target), error.to_string());
                     return;
                 }
@@ -680,12 +676,18 @@ where
                 return false;
             }
         };
-        if let Err(error) = std::os::unix::fs::symlink(link, target) {
-            self.fail(top, source, Some(target), error.to_string());
-            return false;
-        }
-        if let Ok(metadata) = fs::symlink_metadata(source) {
-            let _ = preserve_times(&metadata, target);
+        let created = fs::symlink_metadata(source).and_then(|metadata| {
+            portable::symlink_like(&metadata, link, target)?;
+            Ok(metadata)
+        });
+        match created {
+            Ok(metadata) => {
+                let _ = preserve_times(&metadata, target);
+            }
+            Err(error) => {
+                self.fail(top, source, Some(target), error.to_string());
+                return false;
+            }
         }
         self.done_files = self.done_files.saturating_add(1);
         self.progress(source);
@@ -843,7 +845,7 @@ where
                         return None;
                     }
                 };
-                match std::os::unix::fs::symlink(link, &staging) {
+                match portable::symlink_like(metadata, link, &staging) {
                     Ok(()) => {
                         self.done_files = self.done_files.saturating_add(1);
                         if !self.progress(source) {
@@ -962,15 +964,15 @@ fn validate_source(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let lexical_source = fs::canonicalize(parent)
+    let lexical_source = portable::canonicalize(parent)
         .map_err(|error| error.to_string())?
         .join(name);
     if lexical_source == target {
         return Err("Zdroj a cíl jsou stejná cesta".to_string());
     }
-    let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let canonical_target = portable::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     if !metadata.file_type().is_symlink() {
-        let canonical_source = fs::canonicalize(source).map_err(|error| error.to_string())?;
+        let canonical_source = portable::canonicalize(source).map_err(|error| error.to_string())?;
         if canonical_source == canonical_target {
             return Err("Zdroj a cíl jsou stejná cesta".to_string());
         }
@@ -994,11 +996,6 @@ fn target_metadata(target: &Path) -> Result<Option<fs::Metadata>, String> {
 
 fn unsupported(metadata: &fs::Metadata) -> bool {
     !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
-}
-
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 fn preserve_times(source: &fs::Metadata, target: &Path) -> Result<(), String> {
@@ -1069,7 +1066,7 @@ fn remove_source(path: &Path) -> Result<(), String> {
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path).map_err(|error| error.to_string())
     } else {
-        fs::remove_file(path).map_err(|error| error.to_string())
+        portable::remove_file(path).map_err(|error| error.to_string())
     }
 }
 
@@ -1079,7 +1076,7 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
                 fs::remove_dir_all(path).map_err(|error| error.to_string())
             } else {
-                fs::remove_file(path).map_err(|error| error.to_string())
+                portable::remove_file(path).map_err(|error| error.to_string())
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1130,6 +1127,8 @@ fn commit_staging(staging: &Path, target: &Path, backup: &Path) -> Result<(), St
     Ok(())
 }
 
+/// Android has no trash.
+#[cfg(not(target_os = "android"))]
 pub fn trash_paths(paths: Vec<PathBuf>) -> Vec<OpError> {
     let mut errors = Vec::new();
     for path in paths {
@@ -1151,7 +1150,7 @@ pub fn delete_permanently(paths: Vec<PathBuf>) -> Vec<OpError> {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 fs::remove_dir_all(&path)
             }
-            Ok(_) => fs::remove_file(&path),
+            Ok(_) => portable::remove_file(&path),
             Err(error) => Err(error),
         };
         if let Err(error) = result {
@@ -1197,15 +1196,20 @@ mod tests {
         fs::create_dir(&dest).unwrap();
         fs::write(source.join("x.txt"), "x").unwrap();
         fs::write(source.join("b/y.txt"), "y").unwrap();
-        std::os::unix::fs::symlink("b", source.join("link")).unwrap();
-        std::os::unix::fs::symlink("missing-target", source.join("broken")).unwrap();
+        let linked = crate::portable::test_symlink("b", source.join("link"))
+            && crate::portable::test_symlink("missing-target", source.join("broken"));
 
         let result = run(copy(vec![source], &dest), |_| ConflictAction::Abort);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.outcome, Outcome::Completed);
         assert_eq!(fs::read(dest.join("a/x.txt")).unwrap(), b"x");
         assert_eq!(fs::read(dest.join("a/b/y.txt")).unwrap(), b"y");
+        if !linked {
+            return;
+        }
         assert_eq!(fs::read_link(dest.join("a/link")).unwrap(), Path::new("b"));
+        // On Windows only a link of the right type can be followed.
+        assert_eq!(fs::read(dest.join("a/link/y.txt")).unwrap(), b"y");
         assert!(fs::symlink_metadata(dest.join("a/link"))
             .unwrap()
             .file_type()
@@ -1394,6 +1398,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_is_rejected_without_opening_it() {
         let temp = TempDir::new().unwrap();
@@ -1413,6 +1418,7 @@ mod tests {
         assert!(target_metadata(&dest.join("fifo")).unwrap().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_staging_preserves_move_source_and_original_target() {
         let temp = TempDir::new().unwrap();
@@ -1556,7 +1562,7 @@ mod tests {
 
     #[test]
     fn copy_preserves_modification_time() {
-        use std::os::unix::fs::MetadataExt;
+        use crate::portable::MetadataExt;
         let temp = TempDir::new().unwrap();
         let source = temp.path().join("tree");
         let dest = temp.path().join("dest");
@@ -1580,13 +1586,13 @@ mod tests {
         fs::create_dir_all(root.join("a/b")).unwrap();
         fs::write(root.join("one"), "12345").unwrap();
         fs::write(root.join("a/b/two"), "123").unwrap();
-        std::os::unix::fs::symlink("/", root.join("a/root-link")).unwrap();
+        let linked = crate::portable::test_symlink("/", root.join("a/root-link"));
 
         let measured = measure(&root, &AtomicBool::new(false));
         assert_eq!(
             measured,
             Measure {
-                files: 3,
+                files: 2 + u64::from(linked),
                 dirs: 2,
                 bytes: 8,
                 errors: 0

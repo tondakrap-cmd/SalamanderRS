@@ -9,14 +9,13 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::{EntryKind, OpError};
+use crate::portable::{self, MetadataExt, OsStrExt, OsStringExt};
 use crate::sys;
 
 #[repr(C)]
@@ -58,11 +57,6 @@ extern "C" {
     fn archive_read_new() -> *mut RawArchive;
     fn archive_read_support_filter_all(archive: *mut RawArchive) -> c_int;
     fn archive_read_support_format_all(archive: *mut RawArchive) -> c_int;
-    fn archive_read_open_filename(
-        archive: *mut RawArchive,
-        filename: *const c_char,
-        block_size: usize,
-    ) -> c_int;
     fn archive_read_next_header(archive: *mut RawArchive, entry: *mut *mut RawEntry) -> c_int;
     fn archive_read_data(archive: *mut RawArchive, buffer: *mut c_void, size: usize) -> isize;
     fn archive_read_free(archive: *mut RawArchive) -> c_int;
@@ -75,8 +69,19 @@ extern "C" {
 
     fn archive_write_new() -> *mut RawArchive;
     fn archive_write_set_format(archive: *mut RawArchive, code: c_int) -> c_int;
+    fn archive_read_set_format_option(
+        archive: *mut RawArchive,
+        module: *const c_char,
+        option: *const c_char,
+        value: *const c_char,
+    ) -> c_int;
+    fn archive_write_set_format_option(
+        archive: *mut RawArchive,
+        module: *const c_char,
+        option: *const c_char,
+        value: *const c_char,
+    ) -> c_int;
     fn archive_write_add_filter(archive: *mut RawArchive, code: c_int) -> c_int;
-    fn archive_write_open_filename(archive: *mut RawArchive, filename: *const c_char) -> c_int;
     fn archive_write_header(archive: *mut RawArchive, entry: *mut RawEntry) -> c_int;
     fn archive_write_data(archive: *mut RawArchive, buffer: *const c_void, size: usize) -> isize;
     fn archive_write_finish_entry(archive: *mut RawArchive) -> c_int;
@@ -87,11 +92,11 @@ extern "C" {
     fn archive_entry_free(entry: *mut RawEntry);
     fn archive_entry_pathname(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_size(entry: *mut RawEntry) -> i64;
-    fn archive_entry_mtime(entry: *mut RawEntry) -> libc::time_t;
+    fn archive_entry_mtime(entry: *mut RawEntry) -> Seconds;
     fn archive_entry_mtime_nsec(entry: *mut RawEntry) -> c_long;
     fn archive_entry_mtime_is_set(entry: *mut RawEntry) -> c_int;
-    fn archive_entry_filetype(entry: *mut RawEntry) -> libc::mode_t;
-    fn archive_entry_perm(entry: *mut RawEntry) -> libc::mode_t;
+    fn archive_entry_filetype(entry: *mut RawEntry) -> Mode;
+    fn archive_entry_perm(entry: *mut RawEntry) -> Mode;
     fn archive_entry_uname(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_gname(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_uid(entry: *mut RawEntry) -> i64;
@@ -99,16 +104,172 @@ extern "C" {
     fn archive_entry_symlink(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_hardlink(entry: *mut RawEntry) -> *const c_char;
     fn archive_entry_is_encrypted(entry: *mut RawEntry) -> c_int;
-    fn archive_entry_set_pathname(entry: *mut RawEntry, path: *const c_char);
     fn archive_entry_set_size(entry: *mut RawEntry, size: i64);
     fn archive_entry_set_filetype(entry: *mut RawEntry, kind: c_uint);
-    fn archive_entry_set_perm(entry: *mut RawEntry, perm: libc::mode_t);
-    fn archive_entry_set_mtime(entry: *mut RawEntry, seconds: libc::time_t, nanos: c_long);
-    fn archive_entry_set_symlink(entry: *mut RawEntry, target: *const c_char);
+    fn archive_entry_set_perm(entry: *mut RawEntry, perm: Mode);
+    fn archive_entry_set_mtime(entry: *mut RawEntry, seconds: Seconds, nanos: c_long);
     fn archive_entry_set_uid(entry: *mut RawEntry, uid: i64);
     fn archive_entry_set_gid(entry: *mut RawEntry, gid: i64);
-    fn archive_entry_set_uname(entry: *mut RawEntry, name: *const c_char);
-    fn archive_entry_set_gname(entry: *mut RawEntry, name: *const c_char);
+}
+
+/// `mode_t` in the libarchive ABI.
+#[cfg(unix)]
+type Mode = libc::mode_t;
+#[cfg(windows)]
+type Mode = u16;
+#[cfg(unix)]
+type Seconds = libc::time_t;
+#[cfg(windows)]
+type Seconds = i64;
+
+/// On Unix, member names are the raw bytes of file names. On Windows the plain functions use
+/// the ANSI code page, so names go through the UTF-8 variants and paths of archives through
+/// the wide ones.
+#[cfg(unix)]
+mod names {
+    pub(super) use super::{
+        archive_entry_gname as gname, archive_entry_hardlink as hardlink, archive_entry_pathname as pathname,
+        archive_entry_symlink as symlink, archive_entry_uname as uname,
+    };
+    use super::*;
+
+    extern "C" {
+        fn archive_read_open_filename(archive: *mut RawArchive, filename: *const c_char, block_size: usize) -> c_int;
+        fn archive_write_open_filename(archive: *mut RawArchive, filename: *const c_char) -> c_int;
+        #[link_name = "archive_entry_set_pathname"]
+        pub fn set_pathname(entry: *mut RawEntry, path: *const c_char);
+        #[link_name = "archive_entry_set_symlink"]
+        pub fn set_symlink(entry: *mut RawEntry, target: *const c_char);
+        #[link_name = "archive_entry_set_uname"]
+        pub fn set_uname(entry: *mut RawEntry, name: *const c_char);
+        #[link_name = "archive_entry_set_gname"]
+        pub fn set_gname(entry: *mut RawEntry, name: *const c_char);
+    }
+
+    /// Names read from an archive can be written as they are.
+    pub unsafe fn prepare_copy(_entry: *mut RawEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub unsafe fn open_reader(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
+        let name = c_string(path.as_os_str().as_bytes())?;
+        Ok(archive_read_open_filename(archive, name.as_ptr(), 64 * 1024))
+    }
+
+    pub unsafe fn open_writer(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
+        let name = c_string(path.as_os_str().as_bytes())?;
+        Ok(archive_write_open_filename(archive, name.as_ptr()))
+    }
+}
+
+#[cfg(windows)]
+mod names {
+    use super::*;
+
+    extern "C" {
+        fn archive_read_open_filename_w(archive: *mut RawArchive, filename: *const u16, block_size: usize) -> c_int;
+        fn archive_write_open_filename_w(archive: *mut RawArchive, filename: *const u16) -> c_int;
+        fn archive_entry_pathname_utf8(entry: *mut RawEntry) -> *const c_char;
+        fn archive_entry_symlink_utf8(entry: *mut RawEntry) -> *const c_char;
+        fn archive_entry_hardlink_utf8(entry: *mut RawEntry) -> *const c_char;
+        fn archive_entry_uname_utf8(entry: *mut RawEntry) -> *const c_char;
+        fn archive_entry_gname_utf8(entry: *mut RawEntry) -> *const c_char;
+        fn archive_entry_copy_pathname_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_symlink_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_hardlink_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_uname_w(entry: *mut RawEntry, name: *const u16);
+        fn archive_entry_copy_gname_w(entry: *mut RawEntry, name: *const u16);
+    }
+
+    type Get = unsafe extern "C" fn(*mut RawEntry) -> *const c_char;
+    type Set = unsafe extern "C" fn(*mut RawEntry, *const u16);
+
+    /// Names are always set as UTF-16. libarchive converts any other form through the local
+    /// code page and silently stores an empty name when that is not possible.
+    unsafe fn set(entry: *mut RawEntry, name: *const c_char, setter: Set) {
+        let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+        setter(entry, portable::wide(OsStr::new(&name)).as_ptr());
+    }
+
+    pub unsafe fn set_pathname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_pathname_w);
+    }
+
+    pub unsafe fn set_symlink(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_symlink_w);
+    }
+
+    pub unsafe fn set_uname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_uname_w);
+    }
+
+    pub unsafe fn set_gname(entry: *mut RawEntry, name: *const c_char) {
+        set(entry, name, archive_entry_copy_gname_w);
+    }
+
+    /// Makes the names of an entry read from an archive writable, see [`set`].
+    pub unsafe fn prepare_copy(entry: *mut RawEntry) -> Result<(), String> {
+        let names: [(Get, Get, Set); 5] = [
+            (archive_entry_pathname_utf8, archive_entry_pathname, archive_entry_copy_pathname_w),
+            (archive_entry_symlink_utf8, archive_entry_symlink, archive_entry_copy_symlink_w),
+            (archive_entry_hardlink_utf8, archive_entry_hardlink, archive_entry_copy_hardlink_w),
+            (archive_entry_uname_utf8, archive_entry_uname, archive_entry_copy_uname_w),
+            (archive_entry_gname_utf8, archive_entry_gname, archive_entry_copy_gname_w),
+        ];
+        for (index, (utf8, raw, setter)) in names.into_iter().enumerate() {
+            let name = utf8(entry);
+            if !name.is_null() {
+                if *name != 0 {
+                    set(entry, name, setter);
+                }
+            } else if index == 0 || !raw(entry).is_null() {
+                return Err("archiv obsahuje jména, která nelze převést; nebyl změněn".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Names without a UTF-8 form (old archives in a local code page) are shown as they are.
+    unsafe fn or(utf8: *const c_char, raw: impl FnOnce() -> *const c_char) -> *const c_char {
+        if utf8.is_null() { raw() } else { utf8 }
+    }
+
+    pub unsafe fn pathname(entry: *mut RawEntry) -> *const c_char {
+        or(archive_entry_pathname_utf8(entry), || archive_entry_pathname(entry))
+    }
+
+    pub unsafe fn symlink(entry: *mut RawEntry) -> *const c_char {
+        or(archive_entry_symlink_utf8(entry), || archive_entry_symlink(entry))
+    }
+
+    pub unsafe fn hardlink(entry: *mut RawEntry) -> *const c_char {
+        or(archive_entry_hardlink_utf8(entry), || archive_entry_hardlink(entry))
+    }
+
+    pub unsafe fn uname(entry: *mut RawEntry) -> *const c_char {
+        or(archive_entry_uname_utf8(entry), || archive_entry_uname(entry))
+    }
+
+    pub unsafe fn gname(entry: *mut RawEntry) -> *const c_char {
+        or(archive_entry_gname_utf8(entry), || archive_entry_gname(entry))
+    }
+
+    pub unsafe fn open_reader(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
+        Ok(archive_read_open_filename_w(archive, portable::wide(path.as_os_str()).as_ptr(), 64 * 1024))
+    }
+
+    pub unsafe fn open_writer(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
+        Ok(archive_write_open_filename_w(archive, portable::wide(path.as_os_str()).as_ptr()))
+    }
+}
+
+/// Member name with `/` separators, as archives store it on every system.
+fn member_name(path: &Path) -> Vec<u8> {
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    if cfg!(windows) {
+        bytes.iter_mut().filter(|byte| **byte == b'\\').for_each(|byte| *byte = b'/');
+    }
+    bytes
 }
 
 fn c_string(bytes: &[u8]) -> Result<CString, String> {
@@ -130,7 +291,7 @@ struct Reader(*mut RawArchive);
 
 impl Reader {
     fn open(path: &Path) -> Result<Reader, String> {
-        let name = c_string(path.as_os_str().as_bytes())?;
+        portable::ensure_utf8_locale();
         let reader = Reader(unsafe { archive_read_new() });
         if reader.0.is_null() {
             return Err("libarchive: nedostatek paměti".to_owned());
@@ -138,7 +299,13 @@ impl Reader {
         unsafe {
             archive_read_support_filter_all(reader.0);
             archive_read_support_format_all(reader.0);
-            if archive_read_open_filename(reader.0, name.as_ptr(), 64 * 1024) != ARCHIVE_OK {
+            if cfg!(windows) {
+                // These formats do not say how names are encoded; they mostly come from Unix.
+                for module in [c"tar", c"cpio"] {
+                    archive_read_set_format_option(reader.0, module.as_ptr(), c"hdrcharset".as_ptr(), c"UTF-8".as_ptr());
+                }
+            }
+            if names::open_reader(reader.0, path)? != ARCHIVE_OK {
                 return Err(error_of(reader.0));
             }
         }
@@ -183,7 +350,10 @@ impl Reader {
     fn write_format(&self) -> Option<WriteFormat> {
         let format = unsafe { archive_format(self.0) };
         let format = match format & FORMAT_FAMILY_MASK {
-            FORMAT_TAR | FORMAT_CPIO => format,
+            // libarchive reports the variant of the last member only. This one equals the old
+            // ustar where that is enough and adds headers for other names and large files.
+            FORMAT_TAR => FORMAT_TAR_PAX_RESTRICTED,
+            FORMAT_CPIO => format,
             FORMAT_ZIP => FORMAT_ZIP,
             FORMAT_7ZIP => FORMAT_7ZIP,
             _ => return None,
@@ -222,7 +392,7 @@ struct Writer {
 
 impl Writer {
     fn create(path: &Path, format: &WriteFormat) -> Result<Writer, String> {
-        let name = c_string(path.as_os_str().as_bytes())?;
+        portable::ensure_utf8_locale();
         let writer = Writer {
             raw: unsafe { archive_write_new() },
             closed: false,
@@ -234,12 +404,16 @@ impl Writer {
             if archive_write_set_format(writer.raw, format.format) != ARCHIVE_OK {
                 return Err(error_of(writer.raw));
             }
+            if cfg!(windows) {
+                // Not the local code page. Formats without the option (7z) are always Unicode.
+                archive_write_set_format_option(writer.raw, std::ptr::null(), c"hdrcharset".as_ptr(), c"UTF-8".as_ptr());
+            }
             for filter in &format.filters {
                 if archive_write_add_filter(writer.raw, *filter) != ARCHIVE_OK {
                     return Err(error_of(writer.raw));
                 }
             }
-            if archive_write_open_filename(writer.raw, name.as_ptr()) != ARCHIVE_OK {
+            if names::open_writer(writer.raw, path)? != ARCHIVE_OK {
                 return Err(error_of(writer.raw));
             }
         }
@@ -341,9 +515,9 @@ fn normalize(bytes: &[u8]) -> (PathBuf, bool) {
 
 fn entry_info(entry: *mut RawEntry) -> ArchEntry {
     unsafe {
-        let (path, unsafe_path) = normalize(&opt_bytes(archive_entry_pathname(entry)).unwrap_or_default());
-        let file_type = archive_entry_filetype(entry) & AE_IFMT;
-        let hardlink = opt_bytes(archive_entry_hardlink(entry));
+        let (path, unsafe_path) = normalize(&opt_bytes(names::pathname(entry)).unwrap_or_default());
+        let file_type = u32::from(archive_entry_filetype(entry)) & AE_IFMT;
+        let hardlink = opt_bytes(names::hardlink(entry));
         let kind = match file_type {
             AE_IFDIR => EntryKind::Directory,
             AE_IFLNK => EntryKind::Symlink,
@@ -357,7 +531,7 @@ fn entry_info(entry: *mut RawEntry) -> ArchEntry {
             if seconds >= 0 {
                 UNIX_EPOCH + Duration::new(seconds as u64, nanos)
             } else {
-                UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
+                UNIX_EPOCH - Duration::from_secs((seconds as i64).unsigned_abs())
             }
         });
         let name = |pointer: *const c_char, id: i64| {
@@ -369,10 +543,10 @@ fn entry_info(entry: *mut RawEntry) -> ArchEntry {
             kind,
             size: u64::try_from(archive_entry_size(entry)).unwrap_or(0),
             modified,
-            mode: (if file_type == 0 { AE_IFREG } else { file_type }) | (archive_entry_perm(entry) & 0o7777),
-            owner: name(archive_entry_uname(entry), archive_entry_uid(entry)),
-            group: name(archive_entry_gname(entry), archive_entry_gid(entry)),
-            link_target: opt_bytes(archive_entry_symlink(entry))
+            mode: (if file_type == 0 { AE_IFREG } else { file_type }) | (u32::from(archive_entry_perm(entry)) & 0o7777),
+            owner: name(names::uname(entry), archive_entry_uid(entry)),
+            group: name(names::gname(entry), archive_entry_gid(entry)),
+            link_target: opt_bytes(names::symlink(entry))
                 .map(|bytes| PathBuf::from(OsString::from_vec(bytes))),
             encrypted: archive_entry_is_encrypted(entry) != 0,
             unsafe_path,
@@ -571,7 +745,7 @@ fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => fs::remove_file(path).map(|()| true).map_err(|error| error.to_string()),
+        Ok(_) => portable::remove_file(path).map(|()| true).map_err(|error| error.to_string()),
     }
 }
 
@@ -590,6 +764,7 @@ pub fn extract(
     };
     let mut buffer = vec![0u8; 256 * 1024];
     let mut directories: Vec<(PathBuf, u32, Option<SystemTime>)> = Vec::new();
+    let mut links = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
@@ -619,6 +794,11 @@ pub fn extract(
             continue;
         }
         let target = request.dest.join(relative);
+        // On Windows "a:b" is an alternate stream and "NUL" a device, not a new file.
+        if !relative.iter().all(|name| name.to_str().is_none_or(portable::is_valid_name)) {
+            result.fail(source, Some(target), "jméno není v tomto systému povolené");
+            continue;
+        }
         if let Err(error) = check_parents(request.dest, relative) {
             result.fail(source, Some(target), error);
             continue;
@@ -630,7 +810,7 @@ pub fn extract(
                 continue;
             }
         }
-        let hardlink = unsafe { opt_bytes(archive_entry_hardlink(entry)) };
+        let hardlink = unsafe { opt_bytes(names::hardlink(entry)) };
         let outcome: Result<(), String> = match info.kind {
             EntryKind::Directory => match fs::symlink_metadata(&target) {
                 Ok(metadata) if metadata.is_dir() => Ok(()),
@@ -640,7 +820,9 @@ pub fn extract(
             .map(|()| directories.push((target.clone(), info.mode, info.modified))),
             EntryKind::Symlink => remove_existing(&target, request.overwrite).and_then(|_| {
                 let link = info.link_target.clone().unwrap_or_default();
-                std::os::unix::fs::symlink(link, &target).map_err(|error| error.to_string())
+                portable::symlink(link, &target).map_err(|error| error.to_string())?;
+                links.push(target.clone());
+                Ok(())
             }),
             EntryKind::File if hardlink.is_some() => {
                 let (link, _) = normalize(&hardlink.unwrap_or_default());
@@ -683,7 +865,7 @@ pub fn extract(
                     return Err(error);
                 }
                 // Never recreate setuid/setgid bits from untrusted archives.
-                fs::set_permissions(&target, fs::Permissions::from_mode(info.mode & 0o1777))
+                portable::set_mode(&target, info.mode & 0o1777)
                     .map_err(|error| error.to_string())?;
                 sys::set_times(&target, None, info.modified).map_err(|error| error.to_string())
             }),
@@ -694,11 +876,15 @@ pub fn extract(
             Err(error) => result.fail(source, Some(target), error),
         }
     }
+    // A link may precede its target in the archive.
+    for (link, error) in portable::fix_link_types(links) {
+        result.fail(request.archive, Some(link), error.to_string());
+    }
     // Directory permissions and times last, deepest first, so writing children cannot fail
     // on a read-only directory or bump its mtime.
     directories.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()));
     for (directory, mode, modified) in directories {
-        let _ = fs::set_permissions(&directory, fs::Permissions::from_mode((mode & 0o1777) | 0o700));
+        let _ = portable::set_mode(&directory, (mode & 0o1777) | 0o700);
         let _ = sys::set_times(&directory, None, modified);
     }
     result
@@ -713,13 +899,17 @@ pub fn extract_to_temp(archive: &Path, inner: &Path) -> Result<PathBuf, String> 
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = temp_root();
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|error| error.to_string())?;
-    let dest = root.join(format!(
-        "{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir(&dest).map_err(|error| error.to_string())?;
+    portable::set_mode(&root, 0o700).map_err(|error| error.to_string())?;
+    let dest = loop {
+        let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dest = root.join(format!("{}-{number}", std::process::id()));
+        match fs::create_dir(&dest) {
+            Ok(()) => break dest,
+            // Left by an earlier process with the same id.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     let base = inner.parent().unwrap_or(Path::new(""));
     let result = extract(
         &ExtractRequest {
@@ -752,7 +942,7 @@ pub fn cleanup_temp() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Directories are named "<pid>-<n>"; keep those of instances that are still running.
         let pid = name.split('-').next().unwrap_or_default();
-        if pid.is_empty() || !Path::new("/proc").join(pid).exists() {
+        if !portable::process_exists(pid) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -818,10 +1008,10 @@ impl PackFormat {
     }
 }
 
-fn to_time_parts(time: SystemTime) -> (libc::time_t, c_long) {
+fn to_time_parts(time: SystemTime) -> (Seconds, c_long) {
     match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => (duration.as_secs() as libc::time_t, duration.subsec_nanos() as c_long),
-        Err(error) => (-(error.duration().as_secs() as i64) as libc::time_t, 0),
+        Ok(duration) => (duration.as_secs() as Seconds, duration.subsec_nanos() as c_long),
+        Err(error) => (-(error.duration().as_secs() as i64) as Seconds, 0),
     }
 }
 
@@ -871,31 +1061,31 @@ fn add_tree(
     };
     progress(source);
     let entry = NewEntry::new();
-    let name = c_string(inner.as_os_str().as_bytes())?;
+    let name = c_string(&member_name(inner))?;
     let (seconds, nanos) = to_time_parts(metadata.modified().unwrap_or(UNIX_EPOCH));
     let owner = sys::user_name(metadata.uid()).and_then(|name| CString::new(name).ok());
     let group = sys::group_name(metadata.gid()).and_then(|name| CString::new(name).ok());
     let link = if kind == AE_IFLNK {
-        Some(c_string(fs::read_link(source).map_err(|error| error.to_string())?.as_os_str().as_bytes())?)
+        Some(c_string(&member_name(&fs::read_link(source).map_err(|error| error.to_string())?))?)
     } else {
         None
     };
     unsafe {
-        archive_entry_set_pathname(entry.0, name.as_ptr());
+        names::set_pathname(entry.0, name.as_ptr());
         archive_entry_set_filetype(entry.0, kind);
-        archive_entry_set_perm(entry.0, metadata.mode() & 0o7777);
+        archive_entry_set_perm(entry.0, (metadata.mode() & 0o7777) as Mode);
         archive_entry_set_mtime(entry.0, seconds, nanos);
         archive_entry_set_uid(entry.0, i64::from(metadata.uid()));
         archive_entry_set_gid(entry.0, i64::from(metadata.gid()));
         if let Some(owner) = &owner {
-            archive_entry_set_uname(entry.0, owner.as_ptr());
+            names::set_uname(entry.0, owner.as_ptr());
         }
         if let Some(group) = &group {
-            archive_entry_set_gname(entry.0, group.as_ptr());
+            names::set_gname(entry.0, group.as_ptr());
         }
         archive_entry_set_size(entry.0, if kind == AE_IFREG { metadata.len() as i64 } else { 0 });
         if let Some(link) = &link {
-            archive_entry_set_symlink(entry.0, link.as_ptr());
+            names::set_symlink(entry.0, link.as_ptr());
         }
     }
     writer.header(entry.0)?;
@@ -961,7 +1151,7 @@ fn commit(writer: Writer, temporary: &Path, target: &Path, mode: Option<u32>, re
         return;
     }
     if let Some(mode) = mode {
-        let _ = fs::set_permissions(temporary, fs::Permissions::from_mode(mode & 0o7777));
+        let _ = portable::set_mode(temporary, mode & 0o7777);
     }
     if let Err(error) = fs::rename(temporary, target) {
         result.fail(target, None, error.to_string());
@@ -1082,11 +1272,13 @@ pub fn modify(
             continue;
         }
         progress(&info.path);
-        if let Err(error) = writer.header(entry) {
+        if let Err(error) = unsafe { names::prepare_copy(entry) }.and_then(|()| writer.header(entry)) {
             abort(writer, &mut result, error);
             return result;
         }
-        loop {
+        // The target of a link is a part of the header; libarchive 3.8 still returns zeros as the
+        // data of a link in 7z, which cannot be written.
+        while info.kind != EntryKind::Symlink {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
@@ -1128,37 +1320,47 @@ pub fn modify(
 mod tests {
     use super::*;
 
-    fn tree(root: &Path) {
+    fn tree(root: &Path) -> bool {
         fs::create_dir_all(root.join("dir/sub")).unwrap();
         fs::write(root.join("dir/a.txt"), "alpha").unwrap();
         fs::write(root.join("dir/sub/b.txt"), "beta").unwrap();
-        std::os::unix::fs::symlink("a.txt", root.join("dir/link")).unwrap();
-        fs::set_permissions(root.join("dir/a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        let linked = portable::test_symlink("a.txt", root.join("dir/link"));
+        portable::set_mode(&root.join("dir/a.txt"), 0o640).unwrap();
         sys::set_times(&root.join("dir/a.txt"), None, Some(UNIX_EPOCH + Duration::from_secs(1_000_000_000))).unwrap();
+        linked
     }
 
-    fn pack(temp: &Path, format: PackFormat) -> PathBuf {
-        tree(&temp.join("src"));
+    fn pack(temp: &Path, format: PackFormat) -> (PathBuf, bool) {
+        let linked = tree(&temp.join("src"));
         let archive = temp.join(format!("test{}", format.extension()));
         let result = create(&archive, format, &[temp.join("src/dir")], &AtomicBool::new(false), &mut |_| {});
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        archive
+        (archive, linked)
     }
 
     #[test]
     fn every_pack_format_round_trips() {
         for format in PackFormat::ALL {
             let temp = tempfile::tempdir().unwrap();
-            let archive = pack(temp.path(), format);
+            let (archive, linked) = pack(temp.path(), format);
             let index = index(&archive).unwrap();
             assert!(index.is_writable(), "{format:?}");
             let names: Vec<String> = index
                 .children(Path::new("dir"))
                 .unwrap()
                 .iter()
-                .map(|entry| entry.path.to_string_lossy().into_owned())
+                .map(|entry| entry.path.to_string_lossy().replace('\\', "/"))
                 .collect();
-            assert_eq!(names, ["dir/a.txt", "dir/link", "dir/sub"], "{format:?}");
+            if linked {
+                assert_eq!(names, ["dir/a.txt", "dir/link", "dir/sub"], "{format:?}");
+            } else {
+                assert_eq!(names, ["dir/a.txt", "dir/sub"], "{format:?}");
+            }
+            if format == PackFormat::Zip {
+                // Members use `/` on every system.
+                let raw = fs::read(&archive).unwrap();
+                assert!(raw.windows(13).any(|window| window == b"dir/sub/b.txt"));
+            }
 
             let dest = temp.path().join("out");
             fs::create_dir(&dest).unwrap();
@@ -1175,10 +1377,12 @@ mod tests {
             );
             assert!(result.errors.is_empty(), "{format:?}: {:?}", result.errors);
             assert_eq!(fs::read_to_string(dest.join("dir/sub/b.txt")).unwrap(), "beta");
-            assert_eq!(fs::read_link(dest.join("dir/link")).unwrap(), Path::new("a.txt"));
+            if linked {
+                assert_eq!(fs::read_link(dest.join("dir/link")).unwrap(), Path::new("a.txt"));
+            }
             let metadata = fs::metadata(dest.join("dir/a.txt")).unwrap();
             assert_eq!(metadata.mtime(), 1_000_000_000, "{format:?}");
-            if format != PackFormat::SevenZip {
+            if cfg!(target_os = "linux") && format != PackFormat::SevenZip {
                 assert_eq!(metadata.mode() & 0o777, 0o640, "{format:?}");
             }
         }
@@ -1187,7 +1391,7 @@ mod tests {
     #[test]
     fn extracts_subtree_relative_to_base_and_respects_overwrite() {
         let temp = tempfile::tempdir().unwrap();
-        let archive = pack(temp.path(), PackFormat::TarGz);
+        let (archive, _) = pack(temp.path(), PackFormat::TarGz);
         let dest = temp.path().join("out");
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("a.txt"), "keep").unwrap();
@@ -1217,11 +1421,11 @@ mod tests {
             let name = CString::new(*name).unwrap();
             let link = CString::new(*content).unwrap();
             unsafe {
-                archive_entry_set_pathname(entry.0, name.as_ptr());
+                names::set_pathname(entry.0, name.as_ptr());
                 archive_entry_set_filetype(entry.0, *kind);
                 archive_entry_set_perm(entry.0, 0o644);
                 if *kind == AE_IFLNK {
-                    archive_entry_set_symlink(entry.0, link.as_ptr());
+                    names::set_symlink(entry.0, link.as_ptr());
                 } else {
                     archive_entry_set_size(entry.0, content.len() as i64);
                 }
@@ -1263,16 +1467,96 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
         );
-        assert_eq!(result.errors.len(), 2, "{:?}", result.errors);
+        // Without symlinks `link` cannot come from the archive and stays a plain directory.
+        let linked = portable::test_symlink("x", temp.path().join("probe"));
+        assert_eq!(result.errors.len(), if linked || cfg!(target_os = "android") { 2 } else { 1 }, "{:?}", result.errors);
         assert!(!temp.path().join("escape.txt").exists());
         assert!(!outside.join("planted.txt").exists());
         assert_eq!(fs::read_to_string(dest.join("ok.txt")).unwrap(), "fine");
     }
 
     #[test]
+    fn link_preceding_its_directory_can_be_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        if !portable::test_symlink("x", temp.path().join("probe")) {
+            return;
+        }
+        let archive = temp.path().join("links.tar");
+        raw_archive(&archive, &[("link", AE_IFLNK, "dir/sub"), ("dir/sub/a.txt", AE_IFREG, "alpha")]);
+        let dest = temp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let request = ExtractRequest { archive: &archive, items: &[], base: Path::new(""), dest: &dest, overwrite: false };
+        let result = extract(&request, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(fs::read_to_string(dest.join("link/a.txt")).unwrap(), "alpha");
+    }
+
+    #[test]
+    fn modify_keeps_names_of_other_members() {
+        for format in PackFormat::ALL {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("dir");
+            fs::create_dir(&source).unwrap();
+            // Czech and Japanese together fit no single-byte code page.
+            fs::write(source.join("žluťoučký 日本.txt"), "kůň").unwrap();
+            let linked = portable::test_symlink("žluťoučký 日本.txt", source.join("odkaz ř"));
+            // The last member needs no extension of the tar format, the added one does.
+            let plain = temp.path().join("plain.txt");
+            fs::write(&plain, "p").unwrap();
+            let long = format!("nový č {}.txt", "x".repeat(180));
+            let added = temp.path().join(&long);
+            fs::write(&added, "n").unwrap();
+            let archive = temp.path().join(format!("test{}", format.extension()));
+            let idle = AtomicBool::new(false);
+            assert!(create(&archive, format, &[source, plain], &idle, &mut |_| {}).errors.is_empty());
+
+            let result = modify(&archive, &[], &[added], Path::new("dir"), &idle, &mut |_| {});
+            assert!(result.errors.is_empty(), "{format:?}: {:?}", result.errors);
+            let index = index(&archive).unwrap();
+            let children = index.children(Path::new("dir")).unwrap();
+            let mut names: Vec<_> = children.iter().map(|entry| entry.path.file_name().unwrap().to_str().unwrap()).collect();
+            names.sort_unstable();
+            let mut expected = vec![long.as_str(), "žluťoučký 日本.txt"];
+            if linked {
+                expected.insert(1, "odkaz ř");
+                let link = children.iter().find(|entry| entry.kind == EntryKind::Symlink).unwrap();
+                assert_eq!(link.link_target.as_deref(), Some(Path::new("žluťoučký 日本.txt")), "{format:?}");
+            }
+            assert_eq!(names, expected, "{format:?}");
+            let path = extract_to_temp(&archive, Path::new("dir/žluťoučký 日本.txt")).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), "kůň", "{format:?}");
+        }
+    }
+
+    #[test]
+    fn unlabelled_names_are_read_as_utf8() {
+        // GNU tar and cpio (newc), as commonly made on Linux.
+        for format in [0x30004, 0x10004] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("linux");
+            let mut writer = Writer::create(&archive, &WriteFormat { format, filters: Vec::new() }).unwrap();
+            let entry = NewEntry::new();
+            unsafe {
+                names::set_pathname(entry.0, c"žluťoučký.txt".as_ptr());
+                archive_entry_set_filetype(entry.0, AE_IFREG);
+                archive_entry_set_perm(entry.0, 0o644);
+                archive_entry_set_size(entry.0, 0);
+            }
+            writer.header(entry.0).unwrap();
+            writer.finish_entry().unwrap();
+            writer.close().unwrap();
+            let raw = fs::read(&archive).unwrap();
+            let name = "žluťoučký.txt".as_bytes();
+            assert!(raw.windows(name.len()).any(|window| window == name), "{format:x}");
+            let index = index(&archive).unwrap();
+            assert_eq!(index.children(Path::new("")).unwrap()[0].path, Path::new("žluťoučký.txt"), "{format:x}");
+        }
+    }
+
+    #[test]
     fn modify_adds_replaces_and_removes_members() {
         let temp = tempfile::tempdir().unwrap();
-        let archive = pack(temp.path(), PackFormat::Zip);
+        let (archive, linked) = pack(temp.path(), PackFormat::Zip);
         let new_file = temp.path().join("a.txt");
         fs::write(&new_file, "replaced").unwrap();
         let extra = temp.path().join("extra.txt");
@@ -1292,9 +1576,10 @@ mod tests {
             .children(Path::new("dir"))
             .unwrap()
             .iter()
-            .map(|entry| entry.path.to_string_lossy().into_owned())
+            .map(|entry| entry.path.to_string_lossy().replace('\\', "/"))
             .collect();
-        assert_eq!(names, ["dir/a.txt", "dir/extra.txt", "dir/link"]);
+        assert_eq!(names[..2], ["dir/a.txt", "dir/extra.txt"]);
+        assert_eq!(names.get(2).map(String::as_str), linked.then_some("dir/link"));
         let path = extract_to_temp(&archive, Path::new("dir/a.txt")).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "replaced");
         assert!(!temporary_sibling(&archive).exists());
@@ -1319,7 +1604,7 @@ mod tests {
     #[test]
     fn splits_virtual_paths() {
         let temp = tempfile::tempdir().unwrap();
-        let archive = pack(temp.path(), PackFormat::Tar);
+        let (archive, _) = pack(temp.path(), PackFormat::Tar);
         assert_eq!(
             split_virtual(&archive.join("dir/sub")),
             Some((archive.clone(), PathBuf::from("dir/sub")))

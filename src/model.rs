@@ -1,14 +1,13 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 
+use crate::portable::MetadataExt;
 use crate::sys::{self, DiskSpace};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +45,8 @@ pub struct FileEntry {
     pub target_is_dir: bool,
     /// Has a POSIX ACL beyond the permission bits (shown as `+` like `ls -l`).
     pub has_acl: bool,
+    /// Windows attributes (read-only, hidden, …) of a local file; `None` elsewhere.
+    pub attributes: Option<u32>,
 }
 
 impl FileEntry {
@@ -71,6 +72,19 @@ impl FileEntry {
             link_target: None,
             target_is_dir: false,
             has_acl: false,
+            attributes: None,
+        }
+    }
+
+    /// An entry known only by its kind and size, as in the size map of an archive or server.
+    pub fn simple(path: PathBuf, kind: EntryKind, size: u64) -> FileEntry {
+        let name = path.file_name().unwrap_or_default().to_os_string();
+        FileEntry {
+            folded_name: name.to_string_lossy().to_lowercase(),
+            name,
+            kind,
+            size,
+            ..FileEntry::parent_link(path)
         }
     }
 
@@ -82,10 +96,14 @@ impl FileEntry {
         self.kind == EntryKind::Directory || (self.kind == EntryKind::Symlink && self.target_is_dir)
     }
 
-    /// Permission string with the `+` ACL marker, e.g. "drwxr-x---+".
+    /// Permission string with the `+` ACL marker, e.g. "drwxr-x---+", or the Windows
+    /// attributes, e.g. "R--A".
     pub fn mode_text(&self) -> String {
         if self.is_parent() {
             return String::new();
+        }
+        if let Some(attributes) = self.attributes {
+            return sys::format_attributes(attributes);
         }
         let mut text = format_mode(self.mode);
         if self.has_acl {
@@ -95,7 +113,7 @@ impl FileEntry {
     }
 
     pub fn is_hidden(&self) -> bool {
-        !self.is_parent() && self.folded_name.starts_with('.')
+        !self.is_parent() && (self.folded_name.starts_with('.') || sys::is_hidden_attribute(self.attributes))
     }
 
     /// Lower-cased extension without the dot; directories and dot-files without a further
@@ -138,10 +156,22 @@ impl NameCache {
     }
 }
 
+#[cfg(windows)]
+fn change_time_and_ids(_metadata: &fs::Metadata) -> (Option<SystemTime>, u64, u64) {
+    (None, 1, 0)
+}
+
+/// Inode change time, number of hard links and inode number.
+#[cfg(unix)]
+fn change_time_and_ids(metadata: &fs::Metadata) -> (Option<SystemTime>, u64, u64) {
+    (ctime(metadata), metadata.nlink(), metadata.ino())
+}
+
+#[cfg(unix)]
 fn ctime(metadata: &fs::Metadata) -> Option<SystemTime> {
     let seconds = u64::try_from(metadata.ctime()).ok()?;
     let nanos = u32::try_from(metadata.ctime_nsec()).unwrap_or(0);
-    Some(UNIX_EPOCH + Duration::new(seconds, nanos))
+    Some(std::time::UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
 pub fn entry_from_metadata(
@@ -168,6 +198,7 @@ pub fn entry_from_metadata(
     } else {
         (None, false)
     };
+    let (changed, nlink, inode) = change_time_and_ids(metadata);
     FileEntry {
         folded_name: name.to_string_lossy().to_lowercase(),
         name,
@@ -175,18 +206,19 @@ pub fn entry_from_metadata(
         size: metadata.len(),
         modified: metadata.modified().ok(),
         accessed: metadata.accessed().ok(),
-        changed: ctime(metadata),
+        changed,
         created: metadata.created().ok(),
         mode: metadata.mode(),
         uid: metadata.uid(),
         gid: metadata.gid(),
         owner: names.user(metadata.uid()),
         group: names.group(metadata.gid()),
-        nlink: metadata.nlink(),
-        inode: metadata.ino(),
+        nlink,
+        inode,
         link_target,
         target_is_dir,
         has_acl: kind != EntryKind::Symlink && crate::xattr::has_extended_acl(&path),
+        attributes: sys::attributes_of(metadata),
         path,
     }
 }
@@ -255,7 +287,10 @@ pub fn read_directory(path: &Path, show_hidden: bool) -> io::Result<DirectoryLis
                 continue;
             }
         };
-        entries.push(entry_from_metadata(item_path, name, &metadata, &mut names));
+        let entry = entry_from_metadata(item_path, name, &metadata, &mut names);
+        if show_hidden || !entry.is_hidden() {
+            entries.push(entry);
+        }
     }
 
     Ok(DirectoryListing {
@@ -301,6 +336,7 @@ pub fn read_archive_directory(archive: &Path, inner: &Path, show_hidden: bool) -
                 link_target: member.link_target,
                 target_is_dir: false,
                 has_acl: false,
+                attributes: None,
             })
         })
         .collect();
@@ -547,8 +583,11 @@ pub fn compare_listings(
     (left_marks, right_marks)
 }
 
+#[cfg(feature = "gui")]
 mod entry_object {
-    use super::{Cell, FileEntry};
+    use std::cell::Cell;
+
+    use super::FileEntry;
     use gtk::glib;
     use gtk::glib::object::ObjectExt;
     use gtk::subclass::prelude::*;
@@ -624,13 +663,16 @@ mod entry_object {
     }
 }
 
+#[cfg(feature = "gui")]
 pub use entry_object::EntryObject;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::ffi::OsStringExt;
+    #[cfg(unix)]
+    use crate::portable::OsStringExt;
 
+    #[cfg(unix)]
     #[test]
     fn directory_preserves_names_hidden_flag_and_symlink_kind() {
         let temp = tempfile::tempdir().unwrap();
@@ -638,7 +680,7 @@ mod tests {
         fs::write(temp.path().join(".hidden"), b"hidden").unwrap();
         let non_utf8 = OsString::from_vec(b"bad\xff".to_vec());
         fs::write(temp.path().join(&non_utf8), b"data").unwrap();
-        std::os::unix::fs::symlink("target", temp.path().join("link")).unwrap();
+        crate::portable::symlink("target", temp.path().join("link")).unwrap();
 
         let visible = read_directory(temp.path(), false).unwrap();
         assert!(!visible.entries.iter().any(|entry| entry.name == ".hidden"));
@@ -659,12 +701,13 @@ mod tests {
         assert_eq!(format_size(link), "<LINK→DIR>");
     }
 
+    #[cfg(unix)]
     #[test]
     fn entries_carry_unix_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("script.sh");
         fs::write(&path, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+        crate::portable::set_mode(&path, 0o750).unwrap();
         let entry = stat_entry(&path).unwrap();
         assert_eq!(entry.mode & 0o7777, 0o750);
         assert_eq!(format_mode(entry.mode), "-rwxr-x---");
@@ -731,7 +774,7 @@ mod tests {
 
     #[test]
     fn compares_listings_by_presence_time_and_size() {
-        let t = |seconds| Some(UNIX_EPOCH + Duration::from_secs(seconds));
+        let t = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
         let item = |name: &str, size, modified| CompareItem {
             name: name.into(),
             size,

@@ -1,0 +1,96 @@
+# Builds the Windows version the same way as a release and tries it on real Windows, which is
+# stricter than Wine: symbolic links, clipboard ownership, the installer and the application.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            gcc-mingw-w64-x86-64 nsis librsvg2-bin imagemagick libglib2.0-dev-bin libglib2.0-bin pkg-config zip
+          rustup target add x86_64-pc-windows-gnu
+      - name: Build the installer and the tests
+        run: packaging/windows/build-windows.sh --tests
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows
+          path: |
+            target/windows/*-setup.exe
+            target/windows/tests/
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows
+      - name: Unit tests
+        env:
+          SALAMANDER_TEST_SYMLINKS: 1
+          RUST_BACKTRACE: 1
+        run: |
+          & .\tests\salamander-rs-tests.exe
+          if ($LASTEXITCODE) { throw "tests failed: $LASTEXITCODE" }
+      - name: Install, start and uninstall the application
+        run: |
+          $setup = (Get-Item *-setup.exe).FullName
+          $process = Start-Process $setup /S -Wait -PassThru
+          if ($process.ExitCode) { throw "installer failed: $($process.ExitCode)" }
+          $directory = "$env:LOCALAPPDATA\Programs\Salamander RS"
+
+          $app = Start-Process "$directory\bin\salamander-rs.exe" -PassThru -RedirectStandardError app.log
+          foreach ($i in 1..30) {
+            Start-Sleep 1
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle) { break }
+          }
+          Start-Sleep 3
+          Get-Content app.log
+          if ($app.HasExited) { throw "the application ended: $($app.ExitCode)" }
+          if ($app.MainWindowTitle -notlike '*Salamander*') { throw "no window: '$($app.MainWindowTitle)'" }
+
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+          $image.Save("$PWD\screenshot.png")
+
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(10000)) { throw 'the window did not close' }
+          $uninstaller = Get-ChildItem $directory -Filter '*ninst*.exe' | Select-Object -First 1
+          Start-Process $uninstaller.FullName /S -Wait
+          foreach ($i in 1..20) { if (-not (Test-Path "$directory\bin")) { break }; Start-Sleep 1 }
+          if (Test-Path "$directory\bin") { throw 'files were left after uninstallation' }
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshot
+          path: |
+            screenshot.png
+            app.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -4,11 +4,15 @@
 //! arguments, `-e` followed by one shell string, or `-x`. Each known terminal is described
 //! here so a command with spaces and quotes (the ssh command line) arrives intact.
 
+#[cfg(unix)]
 use std::env;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum Style {
     /// `term -- command args…`
@@ -25,6 +29,7 @@ enum Style {
 
 /// `(program, command style, arguments selecting the working directory)`; `{dir}` is
 /// replaced by the directory. All of them also start in the process' current directory.
+#[cfg(unix)]
 const TERMINALS: &[(&str, Style, &[&str])] = &[
     ("x-terminal-emulator", Style::DashE, &[]),
     ("ptyxis", Style::DoubleDash, &["--new-window", "--working-directory={dir}"]),
@@ -41,9 +46,50 @@ const TERMINALS: &[(&str, Style, &[&str])] = &[
     ("xterm", Style::DashE, &[]),
 ];
 
+/// Starts a terminal in `dir`, or a console window running `command`.
+///
+/// The command gets a console of its own instead of being passed to Windows Terminal, which
+/// would split it at semicolons; the console opens in the user's default terminal anyway.
+#[cfg(windows)]
+pub fn launch(dir: &Path, command: Option<&[String]>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
+    let mut candidates = Vec::new();
+    match command {
+        Some([program, args @ ..]) => {
+            let mut process = Command::new(program);
+            process.args(args).creation_flags(CREATE_NEW_CONSOLE);
+            candidates.push(process);
+        }
+        _ => {
+            let mut terminal = Command::new("wt.exe");
+            terminal.arg("-d").arg(dir);
+            let mut console = Command::new(shell);
+            console.creation_flags(CREATE_NEW_CONSOLE);
+            candidates.extend([terminal, console]);
+        }
+    }
+    let mut last = String::new();
+    for mut process in candidates {
+        match process.current_dir(dir).spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                last = format!("Nelze spustit {}: {error}", process.get_program().to_string_lossy());
+            }
+            Err(error) => {
+                return Err(format!("Nelze spustit {}: {error}", process.get_program().to_string_lossy()));
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Starts a terminal in `dir`, running `command` when given. `$TERMINAL` is tried first
 /// (described like the known terminal of the same name, otherwise with `-e`), then the
 /// known terminals in order.
+#[cfg(unix)]
 pub fn launch(dir: &Path, command: Option<&[String]>) -> Result<(), String> {
     let custom = env::var("TERMINAL").ok().filter(|value| !value.trim().is_empty());
     let candidates = custom
@@ -93,9 +139,10 @@ pub fn launch(dir: &Path, command: Option<&[String]>) -> Result<(), String> {
 }
 
 /// Writes `command` into a private script that removes itself and then runs the command.
+#[cfg(unix)]
 fn command_script(command: &[String]) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use crate::portable::OpenOptionsExt;
     let dir = crate::remote::askpass::runtime_dir().map_err(|error| format!("Nelze připravit terminál: {error}"))?;
     let path = dir.join(format!("term-{}.sh", crate::sodium::random_hex(8)));
     let script = format!("#!/bin/sh\nrm -f -- \"$0\"\nexec {}\n", shell_join(command));
@@ -110,10 +157,12 @@ fn command_script(command: &[String]) -> Result<std::path::PathBuf, String> {
 }
 
 /// Joins arguments into one POSIX shell command line, quoting where needed.
+#[cfg(unix)]
 pub fn shell_join(args: &[String]) -> String {
     args.iter().map(|arg| shell_quote(arg)).collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(unix)]
 pub fn shell_quote(arg: &str) -> String {
     let safe = !arg.is_empty()
         && arg.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_./=:@,+%".contains(&byte));
@@ -124,7 +173,7 @@ pub fn shell_quote(arg: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

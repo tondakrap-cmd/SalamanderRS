@@ -51,5 +51,23 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Tue Dec 22 2026 Salamander RS contributors - 0.7.3-1
+- Synchronization keeps directories with content changed since the comparison
+- Windows: refuse server names with a drive, fix batch renames differing in case
+
+* Tue Dec 22 2026 Salamander RS contributors - 0.7.2-1
+- Fix changes of 7z archives containing symbolic links with libarchive 3.8
+
+* Tue Dec 22 2026 Salamander RS contributors - 0.7.1-1
+- Fixes of the Windows version: file clipboard, types of symbolic links
+
+* Mon Dec 21 2026 Salamander RS contributors - 0.7.0-1
+- Batch rename with preview and undo
+- Synchronization of directories, also with SFTP servers
+- Size map of a directory in the panel
+
+* Mon Dec 21 2026 Salamander RS contributors - 0.6.0-1
+- Common code base for Linux, Windows and Android
+
 * Sun Oct 25 2026 Salamander RS contributors - 0.5.1-1
 - First RPM build for AlmaLinux 9 and 10

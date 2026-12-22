@@ -16,9 +16,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::portable::{self, OpenOptionsExt};
 use crate::sodium::{self, KdfParams, Key, Secret};
 
 const HEADER: &str = "salamander-rs-vault 1";
@@ -212,7 +212,7 @@ impl Vault {
         file.write_all(text.as_bytes()).map_err(error)?;
         file.sync_all().map_err(error)?;
         drop(file);
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(error)?;
+        portable::set_mode(&temporary, 0o600).map_err(error)?;
         fs::rename(&temporary, &self.path).map_err(error)
     }
 }
@@ -235,7 +235,8 @@ mod tests {
         let master = Secret::from_str("velmi tajné");
         let (mut vault, key) = Vault::create_with(&path, &master, fast()).unwrap();
         vault.set(&key, "srv1", &Secret::from_str("heslo-k-serveru")).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(crate::portable::MetadataExt::mode(&fs::metadata(&path).unwrap()) & 0o777, 0o600);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("heslo-k-serveru"));
         assert!(!text.contains("velmi"));

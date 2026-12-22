@@ -4,16 +4,19 @@
 //! The socket lives in a 0700 runtime directory and every request must carry a random
 //! one-time token, so other users cannot query it and the password never appears on a
 //! command line, in a file or in the environment.
+//!
+//! std has no Unix sockets on Windows, so a TCP socket on the loopback interface with a
+//! random port is used there. Any local process can connect to it, but gets nothing without
+//! the token.
 
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::portable;
 use crate::sodium::{self, Secret};
 
 pub const SOCKET_ENV: &str = "SALAMANDER_ASKPASS_SOCKET";
@@ -41,6 +44,51 @@ pub fn classify(prompt: &str) -> PromptKind {
     }
 }
 
+#[cfg(unix)]
+mod transport {
+    use super::*;
+
+    pub use std::os::unix::net::UnixStream as Stream;
+    pub type Listener = std::os::unix::net::UnixListener;
+
+    pub fn listen() -> io::Result<(Listener, PathBuf)> {
+        let socket = runtime_dir()?.join(format!("askpass-{}-{}", std::process::id(), sodium::random_hex(8)));
+        let listener = Listener::bind(&socket)?;
+        portable::set_mode(&socket, 0o600)?;
+        Ok((listener, socket))
+    }
+
+    pub fn connect(address: &Path) -> io::Result<Stream> {
+        Stream::connect(address)
+    }
+}
+
+#[cfg(windows)]
+mod transport {
+    use super::*;
+
+    pub use std::net::TcpStream as Stream;
+    pub type Listener = std::net::TcpListener;
+
+    /// The address is `127.0.0.1:<port>` instead of a path.
+    pub fn listen() -> io::Result<(Listener, PathBuf)> {
+        let listener = Listener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?.to_string();
+        Ok((listener, PathBuf::from(address)))
+    }
+
+    pub fn connect(address: &Path) -> io::Result<Stream> {
+        let address: std::net::SocketAddr = address
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if !address.ip().is_loopback() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Stream::connect(address)
+    }
+}
+
 /// Private directory for sockets (askpass and ssh ControlMaster), mode 0700.
 pub fn runtime_dir() -> io::Result<PathBuf> {
     // Without XDG_RUNTIME_DIR a directory of its own in /tmp: the temporary-file directory
@@ -50,13 +98,24 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
         None => std::env::temp_dir().join(format!("salamander-rs-run-{}", crate::sys::effective_uid())),
     };
     std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    use std::os::unix::fs::MetadataExt;
+    portable::set_mode(&dir, 0o700)?;
     let metadata = std::fs::symlink_metadata(&dir)?;
-    if metadata.uid() != crate::sys::effective_uid() || metadata.file_type().is_symlink() {
+    if !owned_by_user(&metadata) || metadata.file_type().is_symlink() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "runtime adresář nepatří uživateli"));
     }
     Ok(dir)
+}
+
+#[cfg(unix)]
+fn owned_by_user(metadata: &std::fs::Metadata) -> bool {
+    use crate::portable::MetadataExt;
+    metadata.uid() == crate::sys::effective_uid()
+}
+
+/// `%TEMP%` lies in the user's profile, which other users cannot write to.
+#[cfg(windows)]
+fn owned_by_user(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Removes askpass sockets of instances that are no longer running (killed or crashed) and
@@ -67,10 +126,7 @@ pub fn cleanup_stale() {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let stale = match name.strip_prefix("askpass-") {
-            Some(rest) => {
-                let pid = rest.split('-').next().unwrap_or_default();
-                pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) || !Path::new("/proc").join(pid).exists()
-            }
+            Some(rest) => !portable::process_exists(rest.split('-').next().unwrap_or_default()),
             // Another instance may be about to start one, so only old scripts are removed.
             None => {
                 name.starts_with("term-")
@@ -98,9 +154,7 @@ pub struct AskpassServer {
 
 impl AskpassServer {
     pub fn start(handler: Box<Handler>) -> io::Result<AskpassServer> {
-        let socket = runtime_dir()?.join(format!("askpass-{}-{}", std::process::id(), sodium::random_hex(8)));
-        let listener = UnixListener::bind(&socket)?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let (listener, socket) = transport::listen()?;
         listener.set_nonblocking(true)?;
         let token = sodium::random_hex(32);
         let stop = Arc::new(AtomicBool::new(false));
@@ -138,12 +192,17 @@ impl AskpassServer {
         let program = std::env::current_exe()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "salamander-rs".to_owned());
-        vec![
+        let mut environment = vec![
             ("SSH_ASKPASS".to_owned(), program),
             ("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned()),
             (SOCKET_ENV.to_owned(), self.socket.to_string_lossy().into_owned()),
             (TOKEN_ENV.to_owned(), self.token.clone()),
-        ]
+        ];
+        if cfg!(windows) && std::env::var_os("DISPLAY").is_none() {
+            // OpenSSH 8.1 of older Windows 10 ignores SSH_ASKPASS_REQUIRE, but asks for DISPLAY.
+            environment.push(("DISPLAY".to_owned(), "localhost:0".to_owned()));
+        }
+        environment
     }
 }
 
@@ -157,7 +216,7 @@ impl Drop for AskpassServer {
     }
 }
 
-fn serve(mut stream: UnixStream, token: &str, handler: &Handler) -> io::Result<()> {
+fn serve(mut stream: transport::Stream, token: &str, handler: &Handler) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut request = Vec::new();
@@ -184,7 +243,7 @@ fn serve(mut stream: UnixStream, token: &str, handler: &Handler) -> io::Result<(
 
 /// Client side, used by the askpass helper process.
 pub fn request(socket: &Path, token: &str, prompt: &str) -> io::Result<Option<Secret>> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = transport::connect(socket)?;
     stream.write_all(format!("{token}\n{prompt}").as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut reply = Vec::new();
@@ -234,8 +293,11 @@ mod tests {
             Some(Secret::from_str("tajne"))
         }))
         .unwrap();
-        let mode = std::fs::metadata(&server.socket).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
+        #[cfg(unix)]
+        {
+            let metadata = std::fs::metadata(&server.socket).unwrap();
+            assert_eq!(crate::portable::MetadataExt::mode(&metadata) & 0o077, 0);
+        }
         let answer = request(&server.socket, &server.token, "me@host's password: ").unwrap();
         assert_eq!(answer.unwrap().as_str(), Some("tajne"));
         assert!(request(&server.socket, "wrong-token", "me@host's password: ").unwrap().is_none());

@@ -1,18 +1,45 @@
 [package]
 name = "salamander-rs"
-version = "0.5.1"
+version = "0.7.3"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
-description = "Dual-pane file manager for Ubuntu, inspired by Open Salamander"
+description = "Dual-pane file manager inspired by Open Salamander"
 authors = ["Salamander RS contributors"]
 
+[features]
+default = ["gui"]
+# The GTK application; the Android library is built without it.
+gui = ["dep:gtk"]
+
+[[bin]]
+name = "salamander-rs"
+required-features = ["gui"]
+
 [dependencies]
-gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = true }
 async-channel = "2"
-trash = "5"
 chrono = "0.4"
 libc = "0.2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+trash = "5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 pkg-config = "0.3"
@@ -21,6 +48,10 @@ pkg-config = "0.3"
 tempfile = "3"
 
 [package.metadata.deb]
+extended-description = """\
+Dvoupanelový správce souborů ovládaný hlavně z klávesnice: kopírování a přesun
+s řešením konfliktů, archivy jako adresáře, hledání, práva, ACL a rozšířené
+atributy, vzdálené servery přes SSH/SFTP."""
 depends = "$auto, openssh-client"
 section = "utils"
 priority = "optional"

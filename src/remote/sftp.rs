@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::portable::{FileExt, OsStrExt, OsStringExt};
 
 const FXP_INIT: u8 = 1;
 const FXP_VERSION: u8 = 2;
@@ -166,11 +166,10 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
-    /// A plain file name; names with `/`, `.` or `..` from a hostile server must never be
-    /// joined to local paths.
+    /// A plain file name; names with separators, drives, `.` or `..` from a hostile server must
+    /// never be joined to local or remote paths.
     pub fn is_safe_name(&self) -> bool {
-        let bytes = self.name.as_bytes();
-        !bytes.is_empty() && bytes != b"." && bytes != b".." && !bytes.contains(&b'/') && !bytes.contains(&0)
+        !self.name.as_bytes().contains(&0) && crate::portable::is_single_name(&self.name)
     }
 
     /// Owner and group names parsed from the long name, if present.
@@ -206,7 +205,7 @@ impl Packet {
     }
 
     fn path(self, path: &Path) -> Packet {
-        self.bytes(path.as_os_str().as_bytes())
+        self.bytes(&super::wire_path(path))
     }
 
     fn attrs(mut self, attrs: &Attrs) -> Packet {
@@ -830,7 +829,6 @@ impl Drop for Sftp {
 pub mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
@@ -838,7 +836,7 @@ pub mod tests {
     pub fn sftp_server() -> Option<PathBuf> {
         let candidates = [
             std::env::var_os("SALAMANDER_TEST_SFTP_SERVER").map(PathBuf::from),
-            Some(PathBuf::from("/usr/lib/openssh/sftp-server")),
+            cfg!(unix).then(|| PathBuf::from("/usr/lib/openssh/sftp-server")),
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join("srs-sshtest/root/usr/lib/openssh/sftp-server")),
         ];
         candidates.into_iter().flatten().find(|path| path.is_file())
@@ -863,9 +861,14 @@ pub mod tests {
         let entry = |name: &str| DirEntry { name: name.into(), longname: String::new(), attrs: Attrs::default() };
         assert!(entry("file.txt").is_safe_name());
         assert!(entry(".hidden").is_safe_name());
-        for bad in ["", ".", "..", "../../.bashrc", "a/b", "/etc/passwd"] {
+        for bad in ["", ".", "..", "../../.bashrc", "a/b", "a/", "/etc/passwd", "a\0b"] {
             assert!(!entry(bad).is_safe_name(), "{bad}");
         }
+        for name in ["C:payload", "c:", "C:\\x", "..\\x", "\\\\server\\share"] {
+            assert_eq!(entry(name).is_safe_name(), cfg!(not(windows)), "{name}");
+        }
+        // A colon elsewhere is no drive; such a file is listed, only not downloaded to Windows.
+        assert!(entry("12:30.log").is_safe_name());
     }
 
     #[test]
@@ -880,7 +883,8 @@ pub mod tests {
 
         sftp.mkdir(&root.join("dir"), 0o750).unwrap();
         assert!(sftp.stat(&root.join("dir")).unwrap().is_dir());
-        assert_eq!(fs::metadata(root.join("dir")).unwrap().permissions().mode() & 0o777, 0o750);
+        #[cfg(unix)]
+        assert_eq!(crate::portable::MetadataExt::mode(&fs::metadata(root.join("dir")).unwrap()) & 0o777, 0o750);
         fs::write(root.join("dir/a.txt"), "hello").unwrap();
         sftp.symlink(Path::new("a.txt"), &root.join("dir/link")).unwrap();
         assert_eq!(fs::read_link(root.join("dir/link")).unwrap(), Path::new("a.txt"));

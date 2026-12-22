@@ -472,11 +472,13 @@ pub fn ensure_utf8_locale() {
 
 /// Creates a symlink in a test. False where the system does not allow it: Windows without
 /// developer mode, Wine, which only pretends to have created it, and Android's shared storage.
+/// `SALAMANDER_TEST_SYMLINKS` makes that a failure, so the tests cannot be skipped unnoticed.
 #[cfg(test)]
 pub fn test_symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std::path::Path>) -> bool {
     let link = link.as_ref();
     let created = symlink(target, link).is_ok()
         && std::fs::symlink_metadata(link).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    assert!(created || cfg!(not(target_os = "linux")));
+    let required = cfg!(target_os = "linux") || std::env::var_os("SALAMANDER_TEST_SYMLINKS").is_some();
+    assert!(created || !required, "{link:?} was not created");
     created
 }

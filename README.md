@@ -206,6 +206,11 @@ packaging/windows/build-windows.sh     # → target/windows/salamander-rs-<verze
 Knihovny (GTK 4, libarchive, libsodium) si skript stáhne hotové z conda-forge. Zip obsahuje
 totéž co instalátor; stačí ho rozbalit a spustit `bin\salamander-rs.exe`.
 
+GitHub Actions (`.github/workflows/windows.yml`) při každém pull requestu a změně větve
+`main` sestaví instalátor a na skutečných Windows spustí testy a zkusí aplikaci nainstalovat,
+spustit a odinstalovat. Instalátor i snímek obrazovky jsou ke stažení u daného běhu. Samotné
+testy pro Windows sestaví `packaging/windows/build-windows.sh --tests`.
+
 ### Android
 
 ```bash

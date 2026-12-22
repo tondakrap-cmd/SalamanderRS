@@ -3,6 +3,9 @@
 #   target/windows/salamander-rs-<version>-setup.exe     installer (per user, no admin rights)
 #   target/windows/salamander-rs-<version>-windows.zip   the same files without an installer
 #
+# With --tests also builds the unit tests with the DLLs they need, to be run on Windows:
+#   target/windows/tests/salamander-rs-tests.exe
+#
 # GTK 4, libarchive and libsodium come as prebuilt DLLs from conda-forge.
 #
 # Requirements: cargo with the x86_64-pc-windows-gnu target
@@ -16,6 +19,13 @@
 #   CARGO_FLAGS     extra cargo flags, e.g. --offline
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+
+tests=
+case ${1:-} in
+    '') ;;
+    --tests) tests=1 ;;
+    *) echo "usage: $0 [--tests]" >&2; exit 2 ;;
+esac
 
 packages=(gtk4=4.24.2 libarchive=3.8.11 libsodium=1.0.22 adwaita-icon-theme pkg-config)
 micromamba_url=https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2
@@ -62,13 +72,16 @@ sed -e "s/@VERSION@/$version/g" -e "s/@VERSION_COMMAS@/${version//./,},0/g" \
 x86_64-w64-mingw32-windres -I "$build" "$build/salamander-rs.rc" -O coff -o "$build/resource.o"
 
 target=${CARGO_TARGET_DIR:-target}/windows-build
-# shellcheck disable=SC2086
-PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH='' \
-PKG_CONFIG_LIBDIR=$library/lib/pkgconfig:$library/share/pkgconfig \
-SALAMANDER_WINDOWS_LIBS=$build/lib SALAMANDER_WINDOWS_RESOURCE=$build/resource.o \
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-CARGO_TARGET_DIR=$target \
-    cargo build --release --target x86_64-pc-windows-gnu ${CARGO_FLAGS:-}
+windows_cargo() {
+    # shellcheck disable=SC2086
+    PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH='' \
+    PKG_CONFIG_LIBDIR=$library/lib/pkgconfig:$library/share/pkgconfig \
+    SALAMANDER_WINDOWS_LIBS=$build/lib SALAMANDER_WINDOWS_RESOURCE=$build/resource.o \
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    CARGO_TARGET_DIR=$target \
+        cargo "$@" --target x86_64-pc-windows-gnu ${CARGO_FLAGS:-}
+}
+windows_cargo build --release
 
 x86_64-w64-mingw32-strip -o "$stage/bin/salamander-rs.exe" \
     "$target/x86_64-pc-windows-gnu/release/salamander-rs.exe"
@@ -85,3 +98,16 @@ makensis -V2 -INPUTCHARSET UTF8 -DVERSION="$version" -DBUILD="$build" \
 mv "$work/$name-setup.exe" "$out/"
 mv "$work/windows.zip" "$out/$name-windows.zip"
 ls -l "$out/$name-setup.exe" "$out/$name-windows.zip"
+
+if [ -n "$tests" ]; then
+    executable=$(CARGO_PROFILE_TEST_DEBUG=0 windows_cargo test --lib --no-run --message-format=json |
+        python3 -I -c 'import json, sys
+for message in map(json.loads, sys.stdin):
+    if message.get("executable") and message["profile"]["test"]:
+        print(message["executable"])')
+    rm -rf "${out:?}/tests"
+    mkdir "$out/tests"
+    cp "$stage"/bin/*.dll "$out/tests/"
+    cp "$executable" "$out/tests/salamander-rs-tests.exe"
+    ls -l "$out/tests/salamander-rs-tests.exe"
+fi

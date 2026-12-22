@@ -166,17 +166,10 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
-    /// A plain file name; names with `/`, `.` or `..` from a hostile server must never be
-    /// joined to local paths.
+    /// A plain file name; names with separators, drives, `.` or `..` from a hostile server must
+    /// never be joined to local or remote paths.
     pub fn is_safe_name(&self) -> bool {
-        let bytes = self.name.as_bytes();
-        !bytes.is_empty()
-            && bytes != b"."
-            && bytes != b".."
-            && !bytes.contains(&b'/')
-            && !bytes.contains(&0)
-            // A separator on Windows, so it could climb out of the target directory.
-            && !(cfg!(windows) && bytes.contains(&b'\\'))
+        !self.name.as_bytes().contains(&0) && crate::portable::is_single_name(&self.name)
     }
 
     /// Owner and group names parsed from the long name, if present.
@@ -868,9 +861,14 @@ pub mod tests {
         let entry = |name: &str| DirEntry { name: name.into(), longname: String::new(), attrs: Attrs::default() };
         assert!(entry("file.txt").is_safe_name());
         assert!(entry(".hidden").is_safe_name());
-        for bad in ["", ".", "..", "../../.bashrc", "a/b", "/etc/passwd"] {
+        for bad in ["", ".", "..", "../../.bashrc", "a/b", "a/", "/etc/passwd", "a\0b"] {
             assert!(!entry(bad).is_safe_name(), "{bad}");
         }
+        for name in ["C:payload", "c:", "C:\\x", "..\\x", "\\\\server\\share"] {
+            assert_eq!(entry(name).is_safe_name(), cfg!(not(windows)), "{name}");
+        }
+        // A colon elsewhere is no drive; such a file is listed, only not downloaded to Windows.
+        assert!(entry("12:30.log").is_safe_name());
     }
 
     #[test]

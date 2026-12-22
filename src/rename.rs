@@ -238,7 +238,7 @@ fn new_name(source: &Source, rules: &Rules, position: u64) -> String {
 fn name_problem(name: &str, remote: bool) -> Option<&'static str> {
     if name.is_empty() {
         Some("prázdné jméno")
-    } else if name == "." || name == ".." || name.contains(['/', '\0']) || !remote && !portable::is_valid_name(name) {
+    } else if name.contains('\0') || !portable::is_single_name(OsStr::new(name)) || !remote && !portable::is_valid_name(name) {
         Some("nepovolené jméno")
     } else if name.len() > 255 {
         Some("příliš dlouhé jméno")
@@ -318,8 +318,10 @@ pub struct Renamed {
 
 /// Renames files by a function that must refuse to replace an existing target. An item whose
 /// target is held by another item waits for it; a cycle is opened with a temporary name.
+/// `remote` has the same meaning as in [`plan`].
 pub fn execute(
     pairs: &[(PathBuf, PathBuf)],
+    remote: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
     rename: &mut dyn FnMut(&Path, &Path) -> Result<(), String>,
@@ -340,7 +342,8 @@ pub fn execute(
         })
         .collect();
     // An item that failed keeps its name, so whoever waits for the name fails as well.
-    let mut held: HashSet<PathBuf> = waiting.iter().map(|item| item.current.clone()).collect();
+    let held_key = |path: &Path| key(path.as_os_str(), remote);
+    let mut held: HashSet<OsString> = waiting.iter().map(|item| held_key(&item.current)).collect();
     let mut counter = 0u32;
 
     while !waiting.is_empty() {
@@ -352,7 +355,7 @@ pub fn execute(
                 result.cancelled = true;
                 continue;
             }
-            if item.target != item.current && held.contains(&item.target) {
+            if held_key(&item.target) != held_key(&item.current) && held.contains(&held_key(&item.target)) {
                 blocked.push(item);
                 continue;
             }
@@ -360,12 +363,12 @@ pub fn execute(
             progress(&item.original);
             match rename(&item.current, &item.target) {
                 Ok(()) => {
-                    held.remove(&item.current);
+                    held.remove(&held_key(&item.current));
                     result.done.push((item.original, item.target));
                 }
                 Err(mut error) => {
                     if item.current != item.original {
-                        if let Err(back) = restore(&item.current, &item.original, &mut result, &mut held, rename) {
+                        if let Err(back) = restore(&item.current, &item.original, &mut result, &mut held, &held_key, rename) {
                             error.push_str(&back);
                         }
                     }
@@ -390,12 +393,12 @@ pub fn execute(
         let outcome = if item.current == item.original {
             rename(&item.current, &temporary)
         } else {
-            let back = restore(&item.current, &item.original, &mut result, &mut held, rename);
+            let back = restore(&item.current, &item.original, &mut result, &mut held, &held_key, rename);
             Err(format!("cíl už existuje{}", back.err().unwrap_or_default()))
         };
         match outcome {
             Ok(()) => {
-                held.remove(&item.current);
+                held.remove(&held_key(&item.current));
                 item.current = temporary;
                 waiting.push(item);
             }
@@ -415,12 +418,13 @@ fn restore(
     temporary: &Path,
     original: &Path,
     result: &mut Renamed,
-    held: &mut HashSet<PathBuf>,
+    held: &mut HashSet<OsString>,
+    held_key: &dyn Fn(&Path) -> OsString,
     rename: &mut dyn FnMut(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut chain = Vec::new();
     let mut wanted = original.to_path_buf();
-    while let Some(index) = result.done.iter().position(|(_, to)| *to == wanted) {
+    while let Some(index) = result.done.iter().position(|(_, to)| held_key(to) == held_key(&wanted)) {
         let pair = result.done.remove(index);
         wanted.clone_from(&pair.0);
         chain.push(pair);
@@ -428,7 +432,7 @@ fn restore(
     for (from, to) in chain.into_iter().rev() {
         let error = match rename(&to, &from) {
             Ok(()) => {
-                held.insert(from.clone());
+                held.insert(held_key(&from));
                 "vráceno kvůli chybě u související položky".to_owned()
             }
             Err(error) => format!("nelze vrátit po chybě u související položky: {error}"),
@@ -441,7 +445,7 @@ fn restore(
     }
     match rename(temporary, original) {
         Ok(()) => {
-            held.insert(original.to_path_buf());
+            held.insert(held_key(original));
             Ok(())
         }
         Err(error) => Err(format!(
@@ -572,7 +576,7 @@ mod tests {
 
     fn run(dir: &Path, pairs: &[(&str, &str)]) -> Renamed {
         let pairs: Vec<_> = pairs.iter().map(|(from, to)| (dir.join(from), dir.join(to))).collect();
-        execute(&pairs, &AtomicBool::new(false), &mut |_| {}, &mut rename_local)
+        execute(&pairs, false, &AtomicBool::new(false), &mut |_| {}, &mut rename_local)
     }
 
     fn contents(dir: &Path) -> Vec<(String, String)> {
@@ -606,7 +610,7 @@ mod tests {
         assert_eq!(contents(temp.path()), pairs(&[("2", "1"), ("3", "2"), ("4", "3"), ("a", "b"), ("b", "a")]));
 
         let back: Vec<_> = result.done.into_iter().map(|(from, to)| (to, from)).collect();
-        let result = execute(&back, &AtomicBool::new(false), &mut |_| {}, &mut rename_local);
+        let result = execute(&back, false, &AtomicBool::new(false), &mut |_| {}, &mut rename_local);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(contents(temp.path()), pairs(&[("1", "1"), ("2", "2"), ("3", "3"), ("a", "a"), ("b", "b")]));
     }
@@ -626,7 +630,7 @@ mod tests {
         let temp = files(&["a", "b", "c"]);
         let dir = temp.path().to_path_buf();
         let list = [("a", "b"), ("b", "c"), ("c", "a")].map(|(from, to)| (dir.join(from), dir.join(to)));
-        let result = execute(&list, &AtomicBool::new(false), &mut |_| {}, &mut |from, to| {
+        let result = execute(&list, false, &AtomicBool::new(false), &mut |_| {}, &mut |from, to| {
             if from == dir.join("b") {
                 return Err("test".to_owned());
             }
@@ -635,6 +639,24 @@ mod tests {
         assert!(!result.errors.is_empty());
         assert!(result.done.is_empty(), "{:?}", result.done);
         assert_eq!(contents(temp.path()), pairs(&[("a", "a"), ("b", "b"), ("c", "c")]));
+    }
+
+    #[test]
+    fn swap_of_names_differing_in_case_works() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::write(path("ab"), "1").unwrap();
+        fs::write(path("BA"), "2").unwrap();
+        let sources = ["ab", "BA"].map(|name| Source { path: path(name), is_dir: false, modified: None });
+        let rules = Rules { letters: LetterCase::Lower, ..mask("[N2][N1]") };
+        let plan = plan(&sources, &rules, &["ab".into(), "BA".into()].into(), false);
+        // Where case matters, the second name waits for the first one only.
+        assert!(plan.iter().all(|item| item.status == Status::Ready), "{plan:?}");
+        let pairs: Vec<_> = plan.iter().map(|item| (item.source.clone(), path(&item.new))).collect();
+        let result = execute(&pairs, false, &AtomicBool::new(false), &mut |_| {}, &mut rename_local);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!((fs::read(path("ba")).unwrap(), fs::read(path("ab")).unwrap()), (b"1".to_vec(), b"2".to_vec()));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     #[test]

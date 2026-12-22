@@ -676,12 +676,18 @@ where
                 return false;
             }
         };
-        if let Err(error) = portable::symlink(link, target) {
-            self.fail(top, source, Some(target), error.to_string());
-            return false;
-        }
-        if let Ok(metadata) = fs::symlink_metadata(source) {
-            let _ = preserve_times(&metadata, target);
+        let created = fs::symlink_metadata(source).and_then(|metadata| {
+            portable::symlink_like(&metadata, link, target)?;
+            Ok(metadata)
+        });
+        match created {
+            Ok(metadata) => {
+                let _ = preserve_times(&metadata, target);
+            }
+            Err(error) => {
+                self.fail(top, source, Some(target), error.to_string());
+                return false;
+            }
         }
         self.done_files = self.done_files.saturating_add(1);
         self.progress(source);
@@ -839,7 +845,7 @@ where
                         return None;
                     }
                 };
-                match portable::symlink(link, &staging) {
+                match portable::symlink_like(metadata, link, &staging) {
                     Ok(()) => {
                         self.done_files = self.done_files.saturating_add(1);
                         if !self.progress(source) {
@@ -1202,6 +1208,8 @@ mod tests {
             return;
         }
         assert_eq!(fs::read_link(dest.join("a/link")).unwrap(), Path::new("b"));
+        // On Windows only a link of the right type can be followed.
+        assert_eq!(fs::read(dest.join("a/link/y.txt")).unwrap(), b"y");
         assert!(fs::symlink_metadata(dest.join("a/link"))
             .unwrap()
             .file_type()

@@ -20,6 +20,11 @@ mod imp {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
+    /// Links to files and to directories differ only on Windows.
+    pub fn symlink_typed(target: impl AsRef<Path>, link: impl AsRef<Path>, _directory: bool) -> io::Result<()> {
+        symlink(target, link)
+    }
+
     /// Both metadata describe the same file (hard links, or one name in different case).
     pub fn same_file(left: &Path, right: &Path) -> bool {
         match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
@@ -167,13 +172,28 @@ mod imp {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    /// Windows distinguishes links to files and to directories.
+    /// Windows resolves relative links only with its own separator.
+    fn native_target(target: &Path) -> PathBuf {
+        PathBuf::from(target.to_string_lossy().replace('/', "\\"))
+    }
+
+    pub(super) fn leads_to_directory(target: &Path, link: &Path) -> bool {
+        let native = native_target(target);
+        link.parent().map_or_else(|| native.clone(), |parent| parent.join(&native)).is_dir()
+    }
+
+    /// Creates a link of the type of its target, which should exist already. When the type is
+    /// known from elsewhere use [`symlink_typed`], when the target may come later follow with
+    /// [`super::fix_link_types`].
     pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
-        let (target, link) = (target.as_ref(), link.as_ref());
-        // Windows resolves relative links only with its own separator.
-        let native: PathBuf = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
-        let resolved = link.parent().map_or_else(|| native.clone(), |parent| parent.join(&native));
-        let result = if resolved.is_dir() {
+        let directory = leads_to_directory(target.as_ref(), link.as_ref());
+        symlink_typed(target, link, directory)
+    }
+
+    /// Windows distinguishes links to files and to directories; one of the wrong type is broken.
+    pub fn symlink_typed(target: impl AsRef<Path>, link: impl AsRef<Path>, directory: bool) -> io::Result<()> {
+        let (native, link) = (native_target(target.as_ref()), link.as_ref());
+        let result = if directory {
             std::os::windows::fs::symlink_dir(&native, link)
         } else {
             std::os::windows::fs::symlink_file(&native, link)
@@ -302,6 +322,56 @@ pub fn root_dir() -> std::path::PathBuf {
     }
 }
 
+/// Creates `link` with the text `target` and the type of the link described by `source`, whose
+/// target need not exist (yet) next to the new link.
+pub fn symlink_like(
+    source: &std::fs::Metadata,
+    target: impl AsRef<std::path::Path>,
+    link: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let directory = is_directory_link(source);
+    #[cfg(not(windows))]
+    let directory = source.is_dir();
+    symlink_typed(target, link, directory)
+}
+
+/// Links created before their target are links to files on Windows; those which turned out to
+/// lead to a directory are created again. Returns the links that could not be.
+pub fn fix_link_types(links: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, std::io::Error)> {
+    #[cfg(not(windows))]
+    {
+        drop(links);
+        Vec::new()
+    }
+    #[cfg(windows)]
+    {
+        let mut failed = Vec::new();
+        let mut waiting = links;
+        // A link may lead through another one, so continue as long as something changes.
+        loop {
+            let before = waiting.len();
+            waiting.retain(|link| {
+                let Ok(metadata) = std::fs::symlink_metadata(link) else { return false };
+                if !metadata.file_type().is_symlink() || is_directory_link(&metadata) {
+                    return false;
+                }
+                let Ok(target) = std::fs::read_link(link) else { return false };
+                if !leads_to_directory(&target, link) {
+                    return true;
+                }
+                if let Err(error) = std::fs::remove_file(link).and_then(|()| symlink_typed(&target, link, true)) {
+                    failed.push((link.clone(), error));
+                }
+                false
+            });
+            if waiting.is_empty() || waiting.len() == before {
+                return failed;
+            }
+        }
+    }
+}
+
 /// Removes a file or a symbolic link. Windows has directory links and junctions, which only
 /// `remove_dir` can delete; it never touches their target.
 pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
@@ -347,14 +417,39 @@ mod tests {
     }
 
     #[test]
+    fn link_target_is_resolved_from_the_directory_of_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("a/b")).unwrap();
+        std::fs::write(temp.path().join("a/file"), "x").unwrap();
+        assert!(leads_to_directory(Path::new("b"), &temp.path().join("a/link")));
+        assert!(leads_to_directory(Path::new("../a/b"), &temp.path().join("a/link")));
+        assert!(!leads_to_directory(Path::new("b"), &temp.path().join("link")));
+        assert!(!leads_to_directory(Path::new("file"), &temp.path().join("a/link")));
+    }
+
+    #[test]
+    fn links_to_later_directories_are_corrected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        // `outer` leads through `inner`, which is corrected only after it.
+        if !test_symlink("inner", path("outer")) || !test_symlink("dir", path("inner")) {
+            return;
+        }
+        assert!(test_symlink("nothing", path("broken")));
+        std::fs::create_dir(path("dir")).unwrap();
+        std::fs::write(path("dir/x"), "x").unwrap();
+        assert!(fix_link_types(vec![path("outer"), path("inner"), path("broken")]).is_empty());
+        assert_eq!(std::fs::read(path("outer/x")).unwrap(), b"x");
+        assert_eq!(std::fs::read_link(path("broken")).unwrap(), Path::new("nothing"));
+    }
+
+    #[test]
     fn running_process_is_detected() {
         assert!(process_exists(&std::process::id().to_string()));
         assert!(!process_exists("x"));
     }
 }
 
-/// Creates a symlink in a test. False where the system does not allow it: Windows without
-/// developer mode, Wine, which only pretends to have created it, and Android's shared storage.
 /// Makes C libraries treat names as UTF-8 in this thread even when the user's locale is not
 /// UTF-8 (`LANG=C`); libarchive would lose names with other than ASCII characters.
 /// Android sets the locale when the library is loaded, Windows uses UTF-16 names.
@@ -375,6 +470,8 @@ pub fn ensure_utf8_locale() {
     }
 }
 
+/// Creates a symlink in a test. False where the system does not allow it: Windows without
+/// developer mode, Wine, which only pretends to have created it, and Android's shared storage.
 #[cfg(test)]
 pub fn test_symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std::path::Path>) -> bool {
     let link = link.as_ref();

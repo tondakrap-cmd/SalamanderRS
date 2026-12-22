@@ -98,7 +98,9 @@ impl Job<'_> {
             if let Err(error) = prepare_local_target(local, self.overwrite) {
                 return self.fail(remote, Some(local), error);
             }
-            match portable::symlink(&target, local) {
+            // Only Windows needs to know, and the target may be downloaded later or not at all.
+            let directory = cfg!(windows) && self.sftp.stat(remote).is_ok_and(|attrs| attrs.is_dir());
+            match portable::symlink_typed(&target, local, directory) {
                 Ok(()) => {
                     self.result.done += 1;
                     log::log(&self.label, "DOWNLOAD", &format!("{} -> {} (symlink)", path_text(remote), local.to_string_lossy()));

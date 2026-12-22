@@ -764,6 +764,7 @@ pub fn extract(
     };
     let mut buffer = vec![0u8; 256 * 1024];
     let mut directories: Vec<(PathBuf, u32, Option<SystemTime>)> = Vec::new();
+    let mut links = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
@@ -819,7 +820,9 @@ pub fn extract(
             .map(|()| directories.push((target.clone(), info.mode, info.modified))),
             EntryKind::Symlink => remove_existing(&target, request.overwrite).and_then(|_| {
                 let link = info.link_target.clone().unwrap_or_default();
-                portable::symlink(link, &target).map_err(|error| error.to_string())
+                portable::symlink(link, &target).map_err(|error| error.to_string())?;
+                links.push(target.clone());
+                Ok(())
             }),
             EntryKind::File if hardlink.is_some() => {
                 let (link, _) = normalize(&hardlink.unwrap_or_default());
@@ -872,6 +875,10 @@ pub fn extract(
             Ok(()) => result.done += 1,
             Err(error) => result.fail(source, Some(target), error),
         }
+    }
+    // A link may precede its target in the archive.
+    for (link, error) in portable::fix_link_types(links) {
+        result.fail(request.archive, Some(link), error.to_string());
     }
     // Directory permissions and times last, deepest first, so writing children cannot fail
     // on a read-only directory or bump its mtime.
@@ -1464,6 +1471,22 @@ mod tests {
         assert!(!temp.path().join("escape.txt").exists());
         assert!(!outside.join("planted.txt").exists());
         assert_eq!(fs::read_to_string(dest.join("ok.txt")).unwrap(), "fine");
+    }
+
+    #[test]
+    fn link_preceding_its_directory_can_be_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        if !portable::test_symlink("x", temp.path().join("probe")) {
+            return;
+        }
+        let archive = temp.path().join("links.tar");
+        raw_archive(&archive, &[("link", AE_IFLNK, "dir/sub"), ("dir/sub/a.txt", AE_IFREG, "alpha")]);
+        let dest = temp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let request = ExtractRequest { archive: &archive, items: &[], base: Path::new(""), dest: &dest, overwrite: false };
+        let result = extract(&request, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(fs::read_to_string(dest.join("link/a.txt")).unwrap(), "alpha");
     }
 
     #[test]

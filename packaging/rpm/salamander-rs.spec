@@ -51,6 +51,9 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Tue Dec 22 2026 Salamander RS contributors - 0.7.1-1
+- Fixes of the Windows version: file clipboard, types of symbolic links
+
 * Mon Dec 21 2026 Salamander RS contributors - 0.7.0-1
 - Batch rename with preview and undo
 - Synchronization of directories, also with SFTP servers

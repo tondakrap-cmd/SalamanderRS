@@ -185,39 +185,64 @@ impl Release {
             return Err(format!("Balíček je nečekaně velký ({}).", format_bytes(package.size)));
         }
         let path = archive::private_temp_dir()?.join(&package.name);
-        let mut child = curl()
+        let mut command = curl();
+        command
             // Gives up when nothing comes for a minute, however long the whole download takes.
             .args(["--speed-limit", "1", "--speed-time", "60"])
             .args(["--max-filesize", &package.size.to_string(), "--output"])
             .arg(&path)
-            .arg(format!("https://github.com/{REPOSITORY}/releases/download/v{}/{}", self.version, package.name))
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(no_curl)?;
-        let result = loop {
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(status)) if status.success() => break verify(&path, package).map(|()| Some(path.clone())),
-                Ok(Some(_)) => {
-                    let mut message = Vec::new();
-                    let _ = child.stderr.take().map(|mut stderr| stderr.read_to_end(&mut message));
-                    break Err(curl_error(&message));
-                }
-                Err(error) => break Err(format!("Stahování selhalo: {error}")),
-            }
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Ok(None);
-            }
-            progress(fs::metadata(&path).map_or(0, |metadata| metadata.len()), package.size);
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        if !matches!(result, Ok(Some(_))) {
+            .arg(format!("https://github.com/{REPOSITORY}/releases/download/v{}/{}", self.version, package.name));
+        let result = transfer(&mut command, &path, package, cancel, progress).map(|()| path.clone());
+        let wanted = to_install(result.map(Some), cancel);
+        if !matches!(wanted, Ok(Some(_))) {
             remove(&path);
         }
-        result
+        wanted
     }
+}
+
+/// Runs `command`, which writes the package to `path`, and checks what it wrote. After a cancel
+/// the command is stopped; the result then does not matter, see [`to_install`].
+fn transfer(
+    command: &mut Command,
+    path: &Path,
+    package: &Package,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let mut child = command.stderr(Stdio::piped()).spawn().map_err(no_curl)?;
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) if status.success() => return verify(path, package),
+            Ok(Some(_)) => {
+                let mut message = Vec::new();
+                let _ = child.stderr.take().map(|mut stderr| stderr.read_to_end(&mut message));
+                return Err(curl_error(&message));
+            }
+            Err(error) => return Err(format!("Stahování selhalo: {error}")),
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        progress(fs::metadata(path).map_or(0, |metadata| metadata.len()), package.size);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The package to install, if the user has not cancelled it. The cancel may come while the end
+/// of the download is waited for, while the package is checked or while the result is on its way
+/// to the main thread, so it is asked again right before the installation.
+pub fn to_install(downloaded: Result<Option<PathBuf>, String>, cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
+    if !cancel.load(Ordering::Relaxed) {
+        return downloaded;
+    }
+    if let Ok(Some(package)) = downloaded {
+        remove(&package);
+    }
+    Ok(None)
 }
 
 /// Removes a downloaded package with its directory.
@@ -424,6 +449,64 @@ mod tests {
             fs::write(file.path(), damaged).unwrap();
             assert!(verify(file.path(), package).is_err(), "{damaged}");
         }
+    }
+
+    /// The package "hello" in a directory of its own, as [`Release::download`] makes it.
+    fn package_in(parent: &Path) -> (Release, PathBuf) {
+        let directory = parent.join("download");
+        fs::create_dir(&directory).unwrap();
+        (Release::parse(ANSWER.as_bytes()).unwrap(), directory.join("package.deb"))
+    }
+
+    #[test]
+    fn cancelled_package_is_not_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, path) = package_in(temp.path());
+        fs::write(&path, "hello").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(to_install(Ok(Some(path.clone())), &cancel), Ok(Some(path.clone())));
+        assert!(path.exists());
+        assert_eq!(to_install(Err("chyba".to_owned()), &cancel), Err("chyba".to_owned()));
+
+        // Cancelled after the thread handed the package over.
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(to_install(Ok(Some(path.clone())), &cancel), Ok(None));
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(to_install(Err("chyba".to_owned()), &cancel), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_in_the_last_wait_wins_over_a_finished_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let (release, path) = package_in(temp.path());
+        let package = release.package(Method::Deb).unwrap();
+        let writer = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, "sh"]).arg(&path);
+            command
+        };
+        let cancel = AtomicBool::new(false);
+        let mut write = writer("sleep 0.05; printf hello > \"$1\"");
+        assert_eq!(transfer(&mut write, &path, package, &cancel, &mut |_, _| {}), Ok(()));
+
+        // The download ends during the wait that follows the report of the progress.
+        let mut reports = 0;
+        let result = transfer(&mut write, &path, package, &cancel, &mut |_, _| {
+            reports += 1;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!((result.clone(), reports), (Ok(()), 1));
+        assert_eq!(to_install(result.map(|()| Some(path.clone())), &cancel), Ok(None));
+        assert!(!path.exists());
+
+        // A longer one is stopped.
+        let started = std::time::Instant::now();
+        assert_eq!(transfer(&mut writer("exec sleep 30"), &path, package, &cancel, &mut |_, _| {}), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        cancel.store(false, Ordering::Relaxed);
+        let failed = transfer(&mut writer("echo reason >&2; exit 22"), &path, package, &cancel, &mut |_, _| {});
+        assert!(failed.unwrap_err().contains("reason"));
     }
 
     #[test]

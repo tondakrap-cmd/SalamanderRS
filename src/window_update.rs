@@ -13,6 +13,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::{save_settings, show_error, try_begin_busy, WindowState};
+use crate::config::UpdateCheck;
 use crate::dialogs;
 use crate::model::format_bytes;
 use crate::update::{self, Method, Release, Version};
@@ -83,9 +84,8 @@ pub(super) fn install_update_check(window: &gtk::ApplicationWindow, state: &Rc<W
 
 /// Announces the version found last time, unless the user does not want to hear of new ones.
 fn announce_known(state: &WindowState) {
-    let config = state.config.borrow();
-    let found = Version::parse(&config.update_found).filter(|_| config.update_check);
-    state.updates.announce(found);
+    let wanted = state.config.borrow().update_check;
+    state.updates.announce(Version::parse(&UpdateCheck::load().found).filter(|_| wanted));
 }
 
 fn now() -> u64 {
@@ -99,10 +99,7 @@ fn is_due(checked: u64, now: u64) -> bool {
 
 /// Asks GitHub in the background. Failures are not reported, the computer may be offline.
 fn check_when_due(state: &Rc<WindowState>) {
-    let due = {
-        let config = state.config.borrow();
-        config.update_check && is_due(config.update_checked, now())
-    };
+    let due = state.config.borrow().update_check && is_due(UpdateCheck::load().time, now());
     if !due || state.updates.checking.replace(true) {
         return;
     }
@@ -122,13 +119,12 @@ fn check_when_due(state: &Rc<WindowState>) {
 }
 
 fn remember(state: &WindowState, found: Version) {
-    {
-        let mut config = state.config.borrow_mut();
-        config.update_checked = now();
-        config.update_found = found.to_string();
+    // Not a part of the settings, which another instance may have changed in the meantime.
+    if let Err(error) = (UpdateCheck { time: now(), found: found.to_string() }).save() {
+        eprintln!("salamander-rs: nelze uložit výsledek hledání nové verze: {error}");
     }
-    save_settings(state);
-    announce_known(state);
+    let wanted = state.config.borrow().update_check;
+    state.updates.announce(Some(found).filter(|_| wanted));
 }
 
 /// Asked for by the user: always says how it ended.
@@ -243,7 +239,7 @@ fn download(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, release: R
     }
     let version = release.version;
     let cancel = Arc::new(AtomicBool::new(false));
-    let progress_cancel = Arc::clone(&cancel);
+    let (progress_cancel, install_cancel) = (Arc::clone(&cancel), Arc::clone(&cancel));
     let progress = dialogs::Progress::new(window, &format!("Stahování verze {version}"), move || {
         progress_cancel.store(true, Ordering::Relaxed)
     });
@@ -263,6 +259,8 @@ fn download(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, release: R
                 Err(_) => break Err("Stahování selhalo.".to_owned()),
             }
         };
+        // Nothing can come between this question and the installation, both are in the main thread.
+        let result = update::to_install(result, &install_cancel);
         progress.finish();
         match result {
             Ok(Some(package)) => install(&window, &state, version, method, package).await,

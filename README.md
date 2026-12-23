@@ -35,7 +35,8 @@ nestahuje ani neinstaluje.
   nebo `dnf` a systém se zeptá na heslo správce (`pkexec`); na Androidu instalaci potvrdí uživatel
 - ručně: *Nápověda → Zkontrolovat aktualizace…*; vypnout jde automatické hledání v *Nástroje →
   Nastavení… → Aktualizace* (na Androidu obojí v nabídce *Více*)
-- program sestavený ze zdrojáků nebo rozbalený ze zipu jen otevře stránku vydání
+- program sestavený ze zdrojáků nebo rozbalený ze zipu a aplikace pro Android podepsaná jiným
+  klíčem než oficiální vydání jen otevřou stránku vydání
 
 GitHubu se neposílá nic než samotný dotaz na poslední vydání.
 

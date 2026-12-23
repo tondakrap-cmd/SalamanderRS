@@ -14,6 +14,6 @@ cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 android/build-native.sh
-(cd android && ${GRADLE:-gradle} --console=plain :app:lintRelease :app:assembleRelease)
+(cd android && ${GRADLE:-gradle} --console=plain :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease)
 cp android/app/build/outputs/apk/release/app-release.apk "target/android/salamander-rs-$version.apk"
 ls -l "target/android/salamander-rs-$version.apk"

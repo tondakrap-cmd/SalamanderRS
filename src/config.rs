@@ -23,10 +23,6 @@ pub struct Config {
     pub hotpaths: [Option<PathBuf>; HOTPATH_COUNT],
     /// Looks for new versions by itself.
     pub update_check: bool,
-    /// When it last did, in seconds since 1970.
-    pub update_checked: u64,
-    /// The newest version known then.
-    pub update_found: String,
 }
 
 impl Default for Config {
@@ -45,34 +41,75 @@ impl Default for Config {
             show_parent_entry: false,
             hotpaths: Default::default(),
             update_check: true,
-            update_checked: 0,
-            update_found: String::new(),
         }
     }
 }
 
-pub fn config_path() -> PathBuf {
-    gtk::glib::user_config_dir()
-        .join("salamander-rs")
-        .join("config")
+fn config_dir() -> PathBuf {
+    gtk::glib::user_config_dir().join("salamander-rs")
+}
+
+/// Replaces a file in `dir`, through a temporary one so that a crash never leaves it truncated.
+fn replace(dir: &Path, name: &str, text: &str) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, text)?;
+    fs::rename(temporary, path)
+}
+
+/// The last look for a new version. It has a file of its own, because it is written without the
+/// user doing anything: the settings of this instance may be older than those another one saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateCheck {
+    /// In seconds since 1970.
+    pub time: u64,
+    /// The newest version known then.
+    pub found: String,
+}
+
+impl UpdateCheck {
+    const FILE: &str = "update-check";
+
+    pub fn load() -> UpdateCheck {
+        UpdateCheck::load_from(&config_dir())
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to(&config_dir())
+    }
+
+    fn load_from(dir: &Path) -> UpdateCheck {
+        let text = fs::read_to_string(dir.join(Self::FILE)).unwrap_or_default();
+        let value = |key| text.lines().filter_map(|line| line.split_once('=')).find(|(name, _)| *name == key).map(|(_, value)| value.trim());
+        UpdateCheck {
+            time: value("time").and_then(|time| time.parse().ok()).unwrap_or(0),
+            found: value("found").unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn save_to(&self, dir: &Path) -> io::Result<()> {
+        replace(dir, Self::FILE, &format!("time={}\nfound={}\n", self.time, self.found))
+    }
 }
 
 impl Config {
     pub fn load() -> Config {
-        fs::read_to_string(config_path())
+        Config::load_from(&config_dir())
+    }
+
+    fn load_from(dir: &Path) -> Config {
+        fs::read_to_string(dir.join("config"))
             .map(|text| Config::parse(&text))
             .unwrap_or_default()
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Write to a temporary file first so a crash never leaves a truncated config.
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, self.serialize())?;
-        fs::rename(temporary, path)
+        self.save_to(&config_dir())
+    }
+
+    fn save_to(&self, dir: &Path) -> io::Result<()> {
+        replace(dir, "config", &self.serialize())
     }
 
     pub fn parse(text: &str) -> Config {
@@ -102,8 +139,6 @@ impl Config {
                 "column_owner" => config.show_owner_column = flag(),
                 "parent_entry" => config.show_parent_entry = flag(),
                 "update_check" => config.update_check = flag(),
-                "update_checked" => config.update_checked = value.trim().parse().unwrap_or(0),
-                "update_found" => config.update_found = value.trim().to_owned(),
                 _ => {
                     if let Some(index) = key
                         .strip_prefix("hotpath")
@@ -136,7 +171,7 @@ impl Config {
         output.push_str(&format!(
             "show_hidden={}\nwidth={}\nheight={}\nmaximized={}\npaned_position={}\n\
              column_ext={}\ncolumn_permissions={}\ncolumn_owner={}\nparent_entry={}\n\
-             update_check={}\nupdate_checked={}\nupdate_found={}\n",
+             update_check={}\n",
             self.show_hidden,
             self.width,
             self.height,
@@ -147,8 +182,6 @@ impl Config {
             self.show_owner_column,
             self.show_parent_entry,
             self.update_check,
-            self.update_checked,
-            self.update_found,
         ));
         output
     }
@@ -174,12 +207,41 @@ mod tests {
             show_parent_entry: true,
             hotpaths: Default::default(),
             update_check: false,
-            update_checked: 1_800_000_000,
-            update_found: "0.8.1".to_owned(),
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));
         config.hotpaths[0] = Some(PathBuf::from("/etc"));
         assert_eq!(Config::parse(&config.serialize()), config);
+    }
+
+    #[test]
+    fn check_for_updates_keeps_settings_of_another_instance() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("salamander-rs");
+        Config::default().save_to(&dir).unwrap();
+        // Both start with the same settings and the second one asks GitHub.
+        let mut first = Config::load_from(&dir);
+        let second = Config::load_from(&dir);
+        first.update_check = false;
+        first.hotpaths[3] = Some(PathBuf::from("/srv/data"));
+        first.save_to(&dir).unwrap();
+        let check = UpdateCheck { time: 1_800_000_000, found: "0.8.1".to_owned() };
+        check.save_to(&dir).unwrap();
+
+        assert_eq!(Config::load_from(&dir), first);
+        assert_ne!(second, first);
+        // The first one does not have to ask again.
+        assert_eq!(UpdateCheck::load_from(&dir), check);
+        // And its settings do not lose the answer.
+        first.save_to(&dir).unwrap();
+        assert_eq!(UpdateCheck::load_from(&dir), check);
+    }
+
+    #[test]
+    fn update_check_survives_garbage() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(UpdateCheck::load_from(temp.path()), UpdateCheck::default());
+        fs::write(temp.path().join("update-check"), "x\ntime=abc\nfound= 0.8.1\r\n").unwrap();
+        assert_eq!(UpdateCheck::load_from(temp.path()), UpdateCheck { time: 0, found: "0.8.1".to_owned() });
     }
 
     #[test]

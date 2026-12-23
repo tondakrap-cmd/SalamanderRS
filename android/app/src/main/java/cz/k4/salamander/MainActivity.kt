@@ -153,24 +153,34 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun functionBar(): View {
         val bar = LinearLayout(this).apply { setPadding(dp(4), 0, dp(4), 0) }
+        val buttons = mutableListOf<Button>()
         fun add(label: String, action: (View) -> Unit) {
             val button = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
                 text = label
                 isAllCaps = false
-                maxLines = 1
+                isSingleLine = true
                 minWidth = 0
                 minimumWidth = 0
                 setPadding(dp(4), 0, dp(4), 0)
                 setTextColor(getColor(R.color.accent))
                 setOnClickListener(action)
             }
-            bar.addView(button, LinearLayout.LayoutParams(0, dp(52), 1f))
+            buttons.add(button)
+            // Each label gets the width it needs and an equal share of the rest.
+            bar.addView(button, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52), 1f))
         }
         add("Kopírovat") { copyOrMove(false) }
         add("Přesunout") { copyOrMove(true) }
         add("Smazat") { delete() }
         add("Složka") { create(true) }
         add("Více") { showMenu(it) }
+        // Large system fonts do not fit on a narrow screen; the labels then shrink together.
+        val available = dp(resources.configuration.screenWidthDp - 8 - buttons.size * 8 - 2)
+        val needed = buttons.sumOf { it.paint.measureText(it.text.toString()).toDouble() }
+        if (needed > available) {
+            val size = (buttons[0].textSize * available / needed).toFloat()
+            buttons.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, size) }
+        }
         return bar
     }
 

@@ -6,6 +6,7 @@ name: Release
 on:
   workflow_dispatch:
   push:
+    branches: ['**'] # not the tag of a published release
     paths: [.github/workflows/release.yml]
 
 permissions:

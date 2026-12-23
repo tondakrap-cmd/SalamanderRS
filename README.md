@@ -246,7 +246,8 @@ Vydání připraví GitHub Actions (`.github/workflows/release.yml`):
    a změny dostaňte do větve `main`.
 2. Na GitHubu otevřete *Actions → Release → Run workflow* a spusťte ho z větve `main`.
 3. Workflow sestaví a vyzkouší balíčky pro všechny systémy a založí koncept vydání. Ten najdete
-   v *Releases*; zkontrolujte ho a tlačítkem *Publish release* zveřejněte.
+   v *Releases*; zkontrolujte ho, otevřete ikonou tužky a dole pod soubory zveřejněte tlačítkem
+   *Publish release*.
 
 APK se podepisuje stálým klíčem, aby šla nová verze nainstalovat přes starou. Klíč se vytváří
 jen jednou, ve Windows v PowerShellu:

@@ -865,9 +865,9 @@ pub fn extract(
                     return Err(error);
                 }
                 // Never recreate setuid/setgid bits from untrusted archives.
-                portable::set_mode(&target, info.mode & 0o1777)
-                    .map_err(|error| error.to_string())?;
-                sys::set_times(&target, None, info.modified).map_err(|error| error.to_string())
+                portable::if_supported(portable::set_mode(&target, info.mode & 0o1777))
+                    .and_then(|()| portable::if_supported(sys::set_times(&target, None, info.modified)))
+                    .map_err(|error| error.to_string())
             }),
             EntryKind::Other | EntryKind::Parent => Err("nepodporovaný typ položky".to_owned()),
         };

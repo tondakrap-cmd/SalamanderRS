@@ -589,10 +589,7 @@ where
         }
         let mut ok = self.copy_directory_children(source, target, top);
         if !self.is_cancelled() {
-            if let Err(error) = fs::set_permissions(target, metadata.permissions()) {
-                self.fail(top, source, Some(target), error.to_string());
-                ok = false;
-            } else if let Err(error) = preserve_times(metadata, target) {
+            if let Err(error) = preserve_mode_and_times(metadata, target) {
                 self.fail(top, source, Some(target), error);
                 ok = false;
             } else {
@@ -709,10 +706,7 @@ where
         if metadata.is_dir() {
             ok = self.copy_directory_children(source, &staging, top);
             if ok && !self.is_cancelled() {
-                if let Err(error) = fs::set_permissions(&staging, metadata.permissions()) {
-                    self.fail(top, source, Some(target), error.to_string());
-                    ok = false;
-                } else if let Err(error) = preserve_times(metadata, &staging) {
+                if let Err(error) = preserve_mode_and_times(metadata, &staging) {
                     self.fail(top, source, Some(target), error);
                     ok = false;
                 } else {
@@ -792,9 +786,7 @@ where
                     Ok(output) => {
                         if self.copy_file_contents(source, target, &mut input, output, top) {
                             if let Err(error) =
-                                fs::set_permissions(&staging, metadata.permissions())
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|()| preserve_times(metadata, &staging))
+                                preserve_mode_and_times(metadata, &staging)
                                     .map(|()| {
                                         let _ = crate::xattr::copy_all(source, &staging);
                                     })
@@ -916,11 +908,7 @@ where
                 return false;
             }
         };
-        if let Err(error) = fs::set_permissions(target, metadata.permissions()) {
-            self.fail(top, source, Some(target), error.to_string());
-            return false;
-        }
-        if let Err(error) = preserve_times(&metadata, target) {
+        if let Err(error) = preserve_mode_and_times(&metadata, target) {
             self.fail(top, source, Some(target), error);
             return false;
         }
@@ -998,8 +986,14 @@ fn unsupported(metadata: &fs::Metadata) -> bool {
     !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
 }
 
+/// For a target that was just created.
+fn preserve_mode_and_times(source: &fs::Metadata, target: &Path) -> Result<(), String> {
+    portable::if_supported(fs::set_permissions(target, source.permissions())).map_err(|error| error.to_string())?;
+    preserve_times(source, target)
+}
+
 fn preserve_times(source: &fs::Metadata, target: &Path) -> Result<(), String> {
-    crate::sys::set_times(target, source.accessed().ok(), source.modified().ok())
+    portable::if_supported(crate::sys::set_times(target, source.accessed().ok(), source.modified().ok()))
         .map_err(|error| format!("Nelze nastavit časy: {error}"))
 }
 

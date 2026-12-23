@@ -20,6 +20,16 @@ mod imp {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
+    /// The shared storage of older Android belongs to the system: applications create files
+    /// there, but may not change their permissions and times. What was just created is then
+    /// complete without them.
+    pub fn if_supported(result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if cfg!(target_os = "android") && error.raw_os_error() == Some(libc::EPERM) => Ok(()),
+            result => result,
+        }
+    }
+
     /// Links to files and to directories differ only on Windows.
     pub fn symlink_typed(target: impl AsRef<Path>, link: impl AsRef<Path>, _directory: bool) -> io::Result<()> {
         symlink(target, link)
@@ -164,6 +174,11 @@ mod imp {
     }
 
     /// Unix permissions have no counterpart; Windows attributes are changed separately.
+    /// Only a matter of Android.
+    pub fn if_supported(result: io::Result<()>) -> io::Result<()> {
+        result
+    }
+
     pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
         Ok(())
     }

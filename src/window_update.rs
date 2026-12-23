@@ -128,7 +128,7 @@ fn remember(state: &WindowState, found: Version) {
         config.update_found = found.to_string();
     }
     save_settings(state);
-    state.updates.announce(Some(found));
+    announce_known(state);
 }
 
 /// Asked for by the user: always says how it ended.

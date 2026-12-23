@@ -238,6 +238,39 @@ Skript stáhne a sestaví libarchive, xz, zstd a bzip2, přeloží jádro v Rust
 (`SALAMANDER_KEYSTORE`, viz začátek skriptu) je APK podepsané místním ladicím klíčem: jde
 nainstalovat, ale aktualizace musí být podepsaná stejným klíčem.
 
+### Vydání
+
+Vydání připraví GitHub Actions (`.github/workflows/release.yml`):
+
+1. Zvyšte verzi v `Cargo.toml`, do `packaging/release-notes/<verze>.md` napište, co je nového,
+   a změny dostaňte do větve `main`.
+2. Na GitHubu otevřete *Actions → Release → Run workflow* a spusťte ho z větve `main`.
+3. Workflow sestaví a vyzkouší balíčky pro všechny systémy a založí koncept vydání. Ten najdete
+   v *Releases*; zkontrolujte ho a tlačítkem *Publish release* zveřejněte.
+
+APK se podepisuje stálým klíčem, aby šla nová verze nainstalovat přes starou. Klíč se vytváří
+jen jednou, ve Windows v PowerShellu:
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  $folder = "$HOME\SalamanderRS-klic"
+  New-Item -ItemType Directory $folder | Out-Null
+  $password = [guid]::NewGuid().ToString('N')
+  $key = New-SelfSignedCertificate -Type Custom -Subject 'CN=Salamander RS' -KeyAlgorithm RSA -KeyLength 4096 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature -NotAfter (Get-Date).AddYears(30) -CertStoreLocation Cert:\CurrentUser\My
+  Export-PfxCertificate $key "$folder\salamander-rs.pfx" -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+  Remove-Item $key.PSPath -DeleteKey
+  [Convert]::ToBase64String([IO.File]::ReadAllBytes("$folder\salamander-rs.pfx")) | Set-Content "$folder\ANDROID_KEYSTORE_BASE64.txt"
+  $password | Set-Content "$folder\ANDROID_KEYSTORE_PASSWORD.txt"
+  explorer $folder
+}
+```
+
+V otevřené složce jsou dva textové soubory. V repozitáři v *Settings → Secrets and variables →
+Actions → New repository secret* založte podle nich dvě tajné hodnoty: název je jméno souboru
+bez `.txt`, hodnota jeho obsah. Složku si pak bezpečně zálohujte a nikam ji nezveřejňujte. Bez
+klíče nejde vydat aktualizaci, která by se nainstalovala přes starší verzi.
+
 ### Testy vzdálených funkcí
 
 Testy SFTP potřebují `sftp-server` a testy spojení neprivilegovaný `sshd` na 127.0.0.1:2222

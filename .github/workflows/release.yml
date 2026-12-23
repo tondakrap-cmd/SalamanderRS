@@ -1,0 +1,209 @@
+# Builds the packages for all systems, tries them and prepares a draft of the release, which
+# a person then checks and publishes. Started by hand from main; see "Vydání" in README.md.
+# A change of this file is tried on push, without the signing key and without the draft.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Version and its notes
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ -f "packaging/release-notes/$version.md" ] ||
+            { echo "::error::Chybí poznámky k vydání packaging/release-notes/$version.md"; exit 1; }
+      - name: What a release needs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "Vydání se spouští jen z větve main"
+          tags=$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$VERSION")
+          [ -z "$tags" ] || fail "Verze $VERSION už je vydaná, zvyšte verzi v Cargo.toml"
+          [ -n "$KEYSTORE" ] && [ -n "$PASSWORD" ] ||
+            fail "V nastavení repozitáře chybí ANDROID_KEYSTORE_BASE64 nebo ANDROID_KEYSTORE_PASSWORD"
+          keystore=$RUNNER_TEMP/release.keystore
+          trap 'rm -f "$keystore"' EXIT
+          base64 -di <<< "$KEYSTORE" > "$keystore"
+          PASSWORD=$(tr -d '\r\n' <<< "$PASSWORD")
+          export PASSWORD
+          keytool -list -keystore "$keystore" -storepass:env PASSWORD > /dev/null ||
+            fail "Podpisový klíč nejde otevřít: nesouhlasí heslo nebo není zkopírovaný celý"
+
+  windows:
+    needs: check
+    uses: ./.github/workflows/windows.yml
+
+  linux:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libgtk-4-dev libarchive13t64 libsodium-dev openssh-client pkg-config rpm xvfb
+          cargo install cargo-deb --version 3.8.0 --locked
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Build the packages
+        run: |
+          cargo deb --locked
+          CARGO_FLAGS=--locked packaging/rpm/build-rpm.sh
+      - name: Install and start the application on Ubuntu
+        run: |
+          sudo apt-get install -y -q ./target/debian/*.deb
+          code=0
+          GSK_RENDERER=cairo timeout 10 xvfb-run -a /usr/bin/salamander-rs "$PWD" || code=$?
+          [ $code = 124 ] || { echo "the application ended: $code"; exit 1; }
+      - name: Install on AlmaLinux
+        run: |
+          for release in 9 10; do
+            docker run --rm -v "$PWD/target/rpm:/rpm:ro" almalinux:$release sh -ec '
+              dnf install -y -q /rpm/*.rpm
+              ldd -r /usr/bin/salamander-rs > /tmp/libraries 2>&1
+              if grep -E "not found|undefined symbol" /tmp/libraries; then exit 1; fi
+              grep PRETTY_NAME /etc/os-release'
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux
+          path: |
+            target/debian/*.deb
+            target/rpm/*.rpm
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GRADLE_VERSION: 8.14.3
+      GRADLE_SUM: bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" \
+            "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+          echo "$GRADLE_SUM  $RUNNER_TEMP/gradle.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+      - name: Build the package
+        env:
+          CARGO_FLAGS: --locked
+          KEYSTORE: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            export SALAMANDER_KEYSTORE=$RUNNER_TEMP/release.keystore
+            trap 'rm -f "$SALAMANDER_KEYSTORE"' EXIT
+            base64 -di <<< "$KEYSTORE" > "$SALAMANDER_KEYSTORE"
+            SALAMANDER_KEYSTORE_PASSWORD=$(tr -d '\r\n' <<< "$PASSWORD")
+            export SALAMANDER_KEYSTORE_PASSWORD
+            SALAMANDER_KEY_ALIAS=$(LC_ALL=C keytool -list -v -keystore "$SALAMANDER_KEYSTORE" \
+              -storepass:env SALAMANDER_KEYSTORE_PASSWORD | sed -n 's/^Alias name: //p' | head -1)
+            export SALAMANDER_KEY_ALIAS
+          fi
+          unset KEYSTORE PASSWORD
+          GRADLE=$RUNNER_TEMP/gradle-$GRADLE_VERSION/bin/gradle android/build-android.sh
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs target/android/*.apk
+      - uses: actions/upload-artifact@v6
+        with:
+          name: android
+          path: target/android/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: [check, windows, linux, android]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          path: packages
+      - name: Prepare the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::error::Koncept nebo vydání $VERSION už existuje. Koncept smažte a spusťte znovu jen neúspěšnou úlohu."
+            exit 1
+          fi
+          { sed "s/@VERSION@/$VERSION/g" packaging/release-notes/packages.md
+            cat "packaging/release-notes/$VERSION.md"; } > notes.md
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
+            --title "Salamander RS $VERSION" --notes-file notes.md \
+            packages/linux/debian/*.deb packages/linux/rpm/*.rpm \
+            packages/windows/*-setup.exe packages/android/*.apk
+          echo "Koncept vydání $VERSION je připravený: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
+
+  # Temporary: tries the instructions for the signing key in README.md on real Windows.
+  key:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Follow the instructions
+        shell: powershell
+        run: |
+          $readme = Get-Content README.md -Raw -Encoding UTF8
+          $commands = [regex]::Match($readme, '(?s)```powershell\r?\n(.*?)```').Groups[1].Value
+          Invoke-Expression $commands
+          Get-ChildItem "$HOME\SalamanderRS-klic" | Select-Object Name, Length
+          "left in the store: $(@(Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Salamander RS').Count)"
+      - name: Read the key as the release does
+        shell: bash
+        run: |
+          folder=$(cygpath "$USERPROFILE")/SalamanderRS-klic
+          KEYSTORE=$(cat "$folder/ANDROID_KEYSTORE_BASE64.txt")
+          base64 -di <<< "$KEYSTORE" > release.keystore
+          cmp release.keystore "$folder/salamander-rs.pfx"
+          PASSWORD=$(tr -d '\r\n' < "$folder/ANDROID_KEYSTORE_PASSWORD.txt")
+          export PASSWORD
+          alias=$(LC_ALL=C keytool -list -v -keystore release.keystore -storepass:env PASSWORD | tr -d '\r' | sed -n 's/^Alias name: //p' | head -1)
+          echo "alias: $alias"
+          LC_ALL=C keytool -list -v -keystore release.keystore -storepass:env PASSWORD | grep -E "Entry type|Valid from|Signature algorithm|Public Key"
+          echo test > test.txt
+          jar cf test.jar test.txt
+          jarsigner -keystore release.keystore -storepass:env PASSWORD test.jar "$alias"

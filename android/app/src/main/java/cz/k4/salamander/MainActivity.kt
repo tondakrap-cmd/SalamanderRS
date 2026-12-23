@@ -22,6 +22,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -47,6 +48,7 @@ class MainActivity : Activity(), PanelView.Host {
     private lateinit var tabs: LinearLayout
     private lateinit var access: LinearLayout
     private lateinit var jobs: JobRunner
+    private lateinit var waiting: Waiting
     private var version = ""
     private var hadAccess = false
 
@@ -57,6 +59,7 @@ class MainActivity : Activity(), PanelView.Host {
         super.onCreate(state)
         version = Core.init(cacheDir.path)
         jobs = JobRunner(this)
+        waiting = Waiting(this)
         val saved = getPreferences(MODE_PRIVATE)
         settings.sort = SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME }
         settings.descending = saved.getBoolean("descending", false)
@@ -72,10 +75,9 @@ class MainActivity : Activity(), PanelView.Host {
     private fun openInitial() {
         val saved = getPreferences(MODE_PRIVATE)
         for ((panel, key) in listOf(leftPanel to "leftPath", rightPanel to "rightPath")) {
-            var path = saved.getString(key, null) ?: storage
-            while (path != "/" && !File(path).exists()) path = parentOf(path) ?: "/"
-            panel.open(if (path == "/") storage else path)
+            panel.start(saved.getString(key, null) ?: storage, storage)
         }
+        showActive()
     }
 
     override fun onResume() {
@@ -93,8 +95,8 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun save() {
         getPreferences(MODE_PRIVATE).edit()
-            .putString("leftPath", leftPanel.path)
-            .putString("rightPath", rightPanel.path)
+            .putString("leftPath", leftPanel.lasting)
+            .putString("rightPath", rightPanel.lasting)
             .putBoolean("right", active === rightPanel)
             .putInt("sort", settings.sort.ordinal)
             .putBoolean("descending", settings.descending)
@@ -105,6 +107,7 @@ class MainActivity : Activity(), PanelView.Host {
     override fun onDestroy() {
         super.onDestroy()
         jobs.close()
+        waiting.close()
     }
 
     // Layout
@@ -182,7 +185,7 @@ class MainActivity : Activity(), PanelView.Host {
             val selected = panel === active
             val tab = TextView(this).apply {
                 val count = if (panel.marked.isEmpty()) "" else " (${panel.marked.size})"
-                text = (if (panel.path == storage) "Úložiště" else nameOf(panel.path)) + count
+                text = (if (panel.lasting == storage) "Úložiště" else nameOf(panel.lasting)) + count
                 contentDescription = (if (panel === leftPanel) "Levý panel: " else "Pravý panel: ") + text
                 gravity = Gravity.CENTER
                 isSingleLine = true
@@ -242,13 +245,14 @@ class MainActivity : Activity(), PanelView.Host {
     override fun onOpen(panel: PanelView, entry: Entry) {
         when {
             entry.isDirectory || entry.isArchive -> panel.open(entry.path)
-            else -> withRealFile(entry) { openFile(it) }
+            else -> withRealFile(panel, entry) { openFile(it) }
         }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            active.cancelOpening() -> {}
             active.marked.isNotEmpty() -> active.clearMarks()
             active.path != storage && active.goUp() -> {}
             else -> {
@@ -258,11 +262,12 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
-    private fun refresh() {
-        leftPanel.refresh()
-        rightPanel.refresh()
+    private fun refresh(quiet: Boolean = true) {
+        leftPanel.refresh(quiet)
+        rightPanel.refresh(quiet)
     }
 
+    /** The list opens at once; what has to be asked of the storage is put right later. */
     override fun onPathClicked(panel: PanelView) {
         val places = mutableListOf("Interní úložiště" to storage)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -270,34 +275,59 @@ class MainActivity : Activity(), PanelView.Host {
                 val directory = volume.directory?.path ?: continue
                 if (!volume.isPrimary) places.add(volume.getDescription(this) to directory)
             }
-        } else {
-            for (directory in getExternalFilesDirs(null).filterNotNull().drop(1)) {
-                val root = directory.path.substringBefore("/Android/")
-                places.add("Karta ${nameOf(root)}" to root)
-            }
         }
-        for ((label, directory) in listOf(
+        val folders = listOf(
             "Stažené" to Environment.DIRECTORY_DOWNLOADS,
             "Dokumenty" to Environment.DIRECTORY_DOCUMENTS,
             "Fotoaparát" to Environment.DIRECTORY_DCIM,
             "Obrázky" to Environment.DIRECTORY_PICTURES,
             "Hudba" to Environment.DIRECTORY_MUSIC,
-        )) {
-            val path = join(storage, directory)
-            if (File(path).isDirectory) places.add(label to path)
+        ).map { (label, directory) -> label to join(storage, directory) }
+        places.addAll(folders)
+        places.add("Zadat cestu…" to "")
+
+        val adapter = object : ArrayAdapter<Pair<String, String>>(this, android.R.layout.simple_list_item_1, places) {
+            override fun getView(position: Int, recycled: View?, parent: ViewGroup) =
+                super.getView(position, recycled, parent).also { (it as TextView).text = places[position].first }
         }
-        val labels = places.map { it.first } + "Zadat cestu…"
-        AlertDialog.Builder(this)
+        val row = WaitingRow(this, "Přejít jinam můžete hned.").apply {
+            text = "Zjišťuji stav úložišť…"
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+            visibility = View.GONE
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Přejít")
-            .setItems(labels.toTypedArray()) { _, which ->
-                val place = places.getOrNull(which)
-                if (place != null) {
-                    panel.open(place.second)
+            .setAdapter(adapter) { _, which ->
+                val (_, path) = places[which]
+                if (path.isNotEmpty()) {
+                    panel.open(path)
                 } else {
                     ask("Zadat cestu", panel.path, "Přejít") { panel.open(it.trimEnd('/').ifEmpty { "/" }) }
                 }
             }
+            .setView(row)
             .show()
+        val notice = Runnable { row.visibility = View.VISIBLE }
+        row.postDelayed(notice, NOTICE_DELAY)
+        thread(name = "places") {
+            val missing = folders.filter { !File(it.second).isDirectory }
+            val cards = if (Build.VERSION.SDK_INT >= 30) {
+                emptyList()
+            } else {
+                getExternalFilesDirs(null).filterNotNull().drop(1).map { directory ->
+                    val root = directory.path.substringBefore("/Android/")
+                    "Karta ${nameOf(root)}" to root
+                }
+            }
+            runOnUiThread {
+                row.removeCallbacks(notice)
+                if (isDestroyed || !dialog.isShowing) return@runOnUiThread
+                row.visibility = View.GONE
+                places.removeAll(missing)
+                places.addAll(1, cards)
+                adapter.notifyDataSetChanged()
+            }
+        }
     }
 
     // Dialogs
@@ -371,17 +401,11 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
-    private fun inArchive(entry: Entry): Boolean {
-        var parent = parentOf(entry.path)
-        while (parent != null && !File(parent).exists()) parent = parentOf(parent)
-        return parent != null && File(parent).isFile
-    }
-
     private fun copyOrMove(move: Boolean) {
         val entries = selection() ?: return
         val overwrite = CheckBox(this).apply { text = "Přepsat existující soubory" }
         // Unpacking cannot ask about each file.
-        val extra = if (inArchive(entries[0])) overwrite else null
+        val extra = if (active.inArchive) overwrite else null
         val verb = if (move) "Přesunout" else "Kopírovat"
         ask("$verb ${title(entries)} do", other.path, verb, extra) { target ->
             runJob(if (move) "Přesouvání" else "Kopírování", if (move) "move" else "copy", entries, target, overwrite.isChecked)
@@ -398,12 +422,21 @@ class MainActivity : Activity(), PanelView.Host {
             .show()
     }
 
+    /** The user may have gone elsewhere before a slow change was finished. */
+    private fun showChanged(panel: PanelView, directory: String, name: String) {
+        if (panel.lasting != directory || panel.isOpening) return panel.refresh()
+        panel.clearMarks()
+        panel.open(directory, name)
+    }
+
     private fun create(directory: Boolean) {
         val panel = active
         ask(if (directory) "Nová složka" else "Nový soubor", "", "Vytvořit") { name ->
             if (!validName(name)) return@ask
-            val error = Core.create(join(panel.path, name), directory)
-            if (error.isEmpty()) panel.open(panel.path, name) else toast("$name: $error")
+            val parent = panel.path
+            waiting.run("Vytvářím $name…", false, { Core.create(join(parent, name), directory) }) { error ->
+                if (error.isEmpty()) showChanged(panel, parent, name) else toast("$name: $error")
+            }
         }
     }
 
@@ -412,12 +445,9 @@ class MainActivity : Activity(), PanelView.Host {
         val entry = selection()?.singleOrNull() ?: return toast("Přejmenovat lze jeden označený soubor.")
         ask("Přejmenovat", entry.name, "Přejmenovat", selectName = !entry.isDirectory) { name ->
             if (!validName(name)) return@ask
-            val error = Core.rename(entry.path, join(panel.path, name))
-            if (error.isEmpty()) {
-                panel.clearMarks()
-                panel.open(panel.path, name)
-            } else {
-                toast("$name: $error")
+            val parent = panel.path
+            waiting.run("Přejmenovávám ${entry.name}…", false, { Core.rename(entry.path, join(parent, name)) }) { error ->
+                if (error.isEmpty()) showChanged(panel, parent, name) else toast("$name: $error")
             }
         }
     }
@@ -449,7 +479,7 @@ class MainActivity : Activity(), PanelView.Host {
             single.modified?.let { lines.add("Změněno: ${java.text.DateFormat.getDateTimeInstance().format(Date(it * 1000))}") }
             if (single.permissions.isNotEmpty()) lines.add("Oprávnění: ${single.permissions}")
         }
-        if (inArchive(entries[0])) {
+        if (active.inArchive) {
             lines.add("Velikost: ${Formatter.formatFileSize(this, entries.filter { !it.isDirectory }.sumOf { it.size })}")
             showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
             return
@@ -468,7 +498,7 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun find() {
         val panel = active
-        if (File(panel.path).isFile || !File(panel.path).exists()) return toast("V archivu nelze hledat.")
+        if (panel.inArchive) return toast("V archivu nelze hledat.")
         val mask = input("*").apply { hint = "Maska jména, např. *.jpg" }
         val content = input("").apply { hint = "Obsahuje text (nepovinné)" }
         AlertDialog.Builder(this)
@@ -497,11 +527,10 @@ class MainActivity : Activity(), PanelView.Host {
     // Other applications
 
     /** Unpacks an archive member to a temporary file first. */
-    private fun withRealFile(entry: Entry, action: (String) -> Unit) {
-        if (!inArchive(entry)) return action(entry.path)
-        thread {
-            val answer = Core.extractToTemp(entry.path).split('\u0000')
-            runOnUiThread { if (answer[0].isEmpty()) action(answer[1]) else toast("${entry.name}: ${answer[0]}") }
+    private fun withRealFile(panel: PanelView, entry: Entry, action: (String) -> Unit) {
+        if (!panel.inArchive) return action(entry.path)
+        waiting.run("Rozbaluji ${entry.name}…", true, { Core.extractToTemp(entry.path).split('\u0000') }) { answer ->
+            if (answer[0].isEmpty()) action(answer[1]) else toast("${entry.name}: ${answer[0]}")
         }
     }
 
@@ -518,7 +547,7 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun share() {
         val entries = selection()?.filter { !it.isDirectory }?.ifEmpty { null } ?: return toast("Sdílet lze jen soubory.")
-        if (inArchive(entries[0])) return toast("Soubory z archivu nejdřív rozbalte.")
+        if (active.inArchive) return toast("Soubory z archivu nejdřív rozbalte.")
         val uris = ArrayList(entries.map { SharedFiles.uri(packageName, it.path) })
         val types = entries.map { SharedFiles.typeOf(it.path) }.distinct()
         val intent = if (uris.size == 1) {
@@ -535,43 +564,43 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun viewSelected() {
         val entry = selection()?.singleOrNull()?.takeIf { !it.isDirectory } ?: return toast("Zobrazit lze jeden označený soubor.")
-        withRealFile(entry) { viewText(it) }
+        withRealFile(active, entry) { viewText(it) }
     }
 
-    /** A simple text viewer of the beginning of a file. */
-    private fun viewText(path: String) {
-        thread {
-            val limit = 256 * 1024
-            val text = try {
-                val file = File(path)
-                val data = file.inputStream().use { stream ->
-                    val buffer = ByteArray(minOf(limit.toLong(), file.length()).toInt())
-                    var size = 0
-                    while (size < buffer.size) {
-                        val read = stream.read(buffer, size, buffer.size - size)
-                        if (read < 0) break
-                        size += read
-                    }
-                    buffer.copyOf(size)
+    /** The beginning of a file. */
+    private fun readText(path: String): String {
+        val limit = 256 * 1024
+        return try {
+            val file = File(path)
+            val length = file.length()
+            val data = file.inputStream().use { stream ->
+                val buffer = ByteArray(minOf(limit.toLong(), length).toInt())
+                var size = 0
+                while (size < buffer.size) {
+                    val read = stream.read(buffer, size, buffer.size - size)
+                    if (read < 0) break
+                    size += read
                 }
-                val more = if (file.length() > limit) "\n\n… (zobrazeno prvních 256 KiB)" else ""
-                String(data, Charsets.UTF_8).replace('\u0000', '·') + more
-            } catch (error: java.io.IOException) {
-                error.message ?: error.toString()
+                buffer.copyOf(size)
             }
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                val view = TextView(this).apply {
-                    this.text = text
-                    typeface = Typeface.MONOSPACE
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextIsSelectable(true)
-                    setPadding(dp(16), dp(8), dp(16), dp(8))
-                }
-                val scroll = ScrollView(this).apply { addView(HorizontalScrollView(context).apply { addView(view) }) }
-                AlertDialog.Builder(this).setTitle(nameOf(path)).setView(scroll).setPositiveButton("Zavřít", null).show()
-            }
+            val more = if (length > limit) "\n\n… (zobrazeno prvních 256 KiB)" else ""
+            String(data, Charsets.UTF_8).replace('\u0000', '·') + more
+        } catch (error: java.io.IOException) {
+            error.message ?: error.toString()
         }
+    }
+
+    /** A simple text viewer. */
+    private fun viewText(path: String) = waiting.run("Otevírám ${nameOf(path)}…", true, { readText(path) }) { text ->
+        val view = TextView(this).apply {
+            this.text = text
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(HorizontalScrollView(context).apply { addView(view) }) }
+        AlertDialog.Builder(this).setTitle(nameOf(path)).setView(scroll).setPositiveButton("Zavřít", null).show()
     }
 
     // Menu
@@ -602,7 +631,7 @@ class MainActivity : Activity(), PanelView.Host {
             refresh()
         }
         add("Druhý panel na stejnou složku") { other.open(active.path) }
-        add("Obnovit") { refresh() }
+        add("Obnovit") { refresh(false) }
         add("O aplikaci") {
             showText("Salamander RS $version", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
         }

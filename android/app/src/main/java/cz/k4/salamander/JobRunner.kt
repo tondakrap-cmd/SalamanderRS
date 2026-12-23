@@ -4,11 +4,13 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.text.TextUtils
 import android.text.format.Formatter
+import android.view.Gravity
 import android.view.WindowManager
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.util.concurrent.SynchronousQueue
 import kotlin.concurrent.thread
@@ -16,10 +18,11 @@ import kotlin.concurrent.thread
 /** Runs one job of the core in a thread, with a progress dialog and conflict questions. */
 class JobRunner(private val activity: Activity) {
     private val replies = SynchronousQueue<Int>()
-    private var closed = false
+    @Volatile private var closed = false
 
     /** The answer for all further directories; "all" for them must not cover files too. */
-    private var directories: Int? = null
+    @Volatile private var directories: Int? = null
+    private var dialog: AlertDialog? = null
 
     var running = false
         private set
@@ -28,7 +31,7 @@ class JobRunner(private val activity: Activity) {
 
     /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
     fun start(title: String, job: (Core.Callback) -> String, done: (List<String>) -> Unit) {
-        check(!running) { "operace již běží" }
+        if (running) return Toast.makeText(activity, "Předchozí operace ještě běží.", Toast.LENGTH_LONG).show()
         running = true
         directories = null
         val current = TextView(activity).apply {
@@ -41,10 +44,16 @@ class JobRunner(private val activity: Activity) {
             isIndeterminate = true
         }
         val amount = TextView(activity)
+        // Shows that the application lives while the bar stands still at a slow file.
+        val header = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ProgressBar(activity), LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(12) })
+            addView(current, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(16), dp(24), dp(8))
-            addView(current)
+            addView(header)
             addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)))
             addView(amount)
         }
@@ -55,6 +64,7 @@ class JobRunner(private val activity: Activity) {
             .setNegativeButton("Zrušit", null)
             .create()
         dialog.show()
+        this.dialog = dialog
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             Core.cancel()
             it.isEnabled = false
@@ -78,7 +88,15 @@ class JobRunner(private val activity: Activity) {
             }
 
             override fun conflict(source: String, target: String): Int {
-                activity.runOnUiThread { askConflict(source, target) }
+                // The disk is asked here, not in the UI thread.
+                val merge = File(source).isDirectory && File(target).isDirectory
+                directories?.takeIf { merge }?.let { return it }
+                val details = if (merge) {
+                    "Obsah složek se sloučí; na stejnojmenné soubory se aplikace zeptá."
+                } else {
+                    "Zdroj: ${describe(source)}\nCíl: ${describe(target)}"
+                }
+                activity.runOnUiThread { askConflict(target, merge, details) }
                 return replies.take()
             }
         }
@@ -94,18 +112,17 @@ class JobRunner(private val activity: Activity) {
                 if (closed) return@runOnUiThread
                 activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 dialog.dismiss()
+                this.dialog = null
                 done(answer)
             }
         }
     }
 
-    private fun askConflict(source: String, target: String) {
+    private fun askConflict(target: String, merge: Boolean, details: String) {
         if (closed) {
             reply(Core.ABORT)
             return
         }
-        val merge = File(source).isDirectory && File(target).isDirectory
-        directories?.takeIf { merge }?.let { return reply(it) }
         val all = CheckBox(activity).apply { text = if (merge) "Použít pro všechny další složky" else "Použít pro všechny další" }
         val content = LinearLayout(activity).apply {
             setPadding(dp(20), dp(8), dp(20), 0)
@@ -114,11 +131,6 @@ class JobRunner(private val activity: Activity) {
         fun answer(one: Int, every: Int) {
             if (merge && all.isChecked) directories = one
             reply(if (all.isChecked && !merge) every else one)
-        }
-        val details = if (merge) {
-            "Obsah složek se sloučí; na stejnojmenné soubory se aplikace zeptá."
-        } else {
-            "Zdroj: ${describe(source)}\nCíl: ${describe(target)}"
         }
         AlertDialog.Builder(activity)
             .setTitle(if (merge) "Složka již existuje" else "Soubor již existuje")
@@ -145,6 +157,8 @@ class JobRunner(private val activity: Activity) {
     /** The activity is going away for good; the job must not wait for an answer. */
     fun close() {
         closed = true
+        dialog?.dismiss()
+        dialog = null
         if (running) {
             Core.cancel()
             thread(name = "reply", isDaemon = true) { replies.offer(Core.ABORT, 5, java.util.concurrent.TimeUnit.SECONDS) }

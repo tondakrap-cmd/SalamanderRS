@@ -158,6 +158,8 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
 - kopírování, přesun, mazání, přejmenování, nové složky a soubory, řešení konfliktů, hledání
   podle masky a obsahu, vlastnosti, sdílení a otevírání v jiných aplikacích
 - archivy se procházejí jako složky; lze je vytvářet, rozbalovat, doplňovat i z nich mazat
+- pomalá karta nebo USB disk aplikaci nezastaví: ukáže se zpráva s animací, na co se čeká,
+  a otevírání lze zrušit (tlačítkem Zrušit nebo Zpět)
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; nemá
   přístup k internetu
 - chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé

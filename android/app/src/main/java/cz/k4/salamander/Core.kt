@@ -1,5 +1,7 @@
 package cz.k4.salamander
 
+import java.io.File
+
 /** The Rust core (src/android.rs, src/mobile.rs). Answers are fields separated by NUL. */
 object Core {
     interface Callback {
@@ -45,8 +47,22 @@ class Entry(
     val extension get() = if (isDirectory) "" else name.substringAfterLast('.', "").lowercase()
 }
 
-class Listing(val error: String, val note: String, val free: Long?, val entries: List<Entry>) {
+class Listing(
+    val error: String,
+    val note: String,
+    val free: Long?,
+    val entries: List<Entry>,
+    /** The directory is an archive or lies in one. */
+    val inArchive: Boolean = false,
+) {
     companion object {
+        /** Asks the disk; like all of this object not for the UI thread. */
+        private fun isInArchive(path: String): Boolean {
+            var file = File(path)
+            while (!file.exists()) file = file.parentFile ?: return false
+            return file.isFile
+        }
+
         fun read(path: String, hidden: Boolean): Listing {
             val fields = Core.list(path, hidden).split('\u0000')
             val base = if (path == "/") "/" else "$path/"
@@ -56,7 +72,7 @@ class Listing(val error: String, val note: String, val free: Long?, val entries:
                     fields[at + 3].toLongOrNull(), fields[at + 4], fields[at + 5],
                 )
             }
-            return Listing(fields[0], fields[1], fields[2].toLongOrNull(), entries)
+            return Listing(fields[0], fields[1], fields[2].toLongOrNull(), entries, isInArchive(path))
         }
     }
 }

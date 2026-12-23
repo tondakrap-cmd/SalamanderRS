@@ -3,6 +3,7 @@ package cz.k4.salamander
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.text.format.DateFormat
 import android.text.format.Formatter
@@ -11,21 +12,37 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import java.io.File
 import java.text.Collator
 import java.util.Date
-import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 enum class SortBy(val label: String) { NAME("Jméno"), EXTENSION("Přípona"), SIZE("Velikost"), DATE("Datum") }
 
 /** What the panels share. */
-class Settings {
-    var sort = SortBy.NAME
-    var descending = false
-    var hidden = false
+data class Settings(
+    var sort: SortBy = SortBy.NAME,
+    var descending: Boolean = false,
+    var hidden: Boolean = false,
+)
+
+private fun arranged(entries: List<Entry>, settings: Settings): List<Entry> {
+    val collator = Collator.getInstance()
+    val byName = Comparator<Entry> { a, b -> collator.compare(a.name, b.name) }.thenBy { it.name }
+    var order = when (settings.sort) {
+        SortBy.NAME -> byName
+        SortBy.EXTENSION -> compareBy<Entry> { it.extension }.then(byName)
+        SortBy.SIZE -> compareBy<Entry> { it.size }.then(byName)
+        SortBy.DATE -> compareBy<Entry> { it.modified ?: Long.MIN_VALUE }.then(byName)
+    }
+    if (settings.descending) order = order.reversed()
+    return entries.sortedWith(compareBy<Entry> { !it.isDirectory }.then(order))
 }
 
 /** One of the two panels: path, list of files and a status line. */
@@ -45,14 +62,32 @@ class PanelView(context: Context, private val settings: Settings, private val ho
     private var entries: List<Entry> = emptyList()
     private var generation = 0
 
-    /** Directory being opened, or the one shown. */
-    private var wanted = "/"
-    private val worker = Executors.newSingleThreadExecutor()
+    /** Directory being opened; null when nothing is awaited. */
+    private var wanted: String? = null
+
+    /** The awaited directory is only read again, the user need not know. */
+    private var quiet = false
+
+    /** The files may have changed after the awaited reading began. */
+    private var outdated = false
+
+    /** False until the first directory is shown. */
+    private var loaded = false
+
+    /** The shown directory or, at start, the one being opened. */
+    val lasting get() = if (loaded) path else wanted ?: path
+
+    val isOpening get() = wanted != null && !quiet
+
+    val inArchive get() = listing.inArchive
 
     private val pathView = TextView(context)
     private val list = ListView(context)
     private val message = TextView(context)
     private val status = TextView(context)
+    private val waiting = WaitingRow(context, "Čekám na odpověď úložiště")
+    private val waitingCard = LinearLayout(context)
+    private val notice = Runnable { showWaiting() }
     private val dateFormat = DateFormat.getDateFormat(context)
     private val timeFormat = DateFormat.getTimeFormat(context)
 
@@ -94,7 +129,33 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             entryAt(position)?.let { toggle(it) }
             true
         }
-        addView(list, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        waitingCard.apply {
+            orientation = VERTICAL
+            setPadding(dp(20), dp(20), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(context.getColor(R.color.bar))
+                cornerRadius = dp(12).toFloat()
+            }
+            elevation = dp(6).toFloat()
+            // Taps must not reach the list below.
+            isClickable = true
+            visibility = GONE
+            addView(waiting)
+            addView(Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+                text = "Zrušit"
+                isAllCaps = false
+                setTextColor(context.getColor(R.color.accent))
+                setOnClickListener { cancelOpening() }
+            }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.END })
+        }
+        val files = FrameLayout(context).apply {
+            addView(list, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            addView(waitingCard, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+                marginStart = dp(24)
+                marginEnd = dp(24)
+            })
+        }
+        addView(files, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         status.apply {
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setTextColor(context.getColor(R.color.secondary))
@@ -129,54 +190,116 @@ class PanelView(context: Context, private val settings: Settings, private val ho
      * Shows directory `target`; when it cannot be read, the panel stays where it is. The
      * list is scrolled to the entry `select`.
      */
-    fun open(target: String, select: String? = null) {
+    fun open(target: String, select: String? = null) = read(target, select, false) { target }
+
+    /** Shows the nearest existing directory above `target`, or `fallback` when none is left. */
+    fun start(target: String, fallback: String) = read(target, null, false) {
+        var path = target
+        while (path != "/" && !File(path).exists()) path = parentOf(path) ?: "/"
+        if (path == "/") fallback else path
+    }
+
+    /** Reads the directory again; what is just being opened is not disturbed. */
+    fun refresh(quiet: Boolean = true) {
+        if (wanted != null) outdated = true else read(path, null, quiet) { path }
+    }
+
+    /** `resolve` runs in the thread, too: a slow disk must not stop the application. */
+    private fun read(target: String, select: String?, quiet: Boolean, resolve: () -> String) {
         val run = ++generation
         wanted = target
-        val hidden = settings.hidden
-        worker.execute {
+        outdated = false
+        this.quiet = quiet
+        if (!loaded) pathView.text = target
+        waitingCard.visibility = GONE
+        removeCallbacks(notice)
+        postDelayed(notice, NOTICE_DELAY)
+        val used = settings.copy()
+        thread(name = "panel") {
+            var found = target
+            var sorted = emptyList<Entry>()
             val result = try {
-                Listing.read(target, hidden)
+                found = resolve()
+                Listing.read(found, used.hidden).also { sorted = arranged(it.entries, used) }
             } catch (error: RuntimeException) {
                 Listing(error.message ?: "chyba", "", null, emptyList())
             }
-            post {
-                if (run != generation) return@post
-                if (result.error.isNotEmpty() && target != path) {
-                    wanted = path
-                    android.widget.Toast.makeText(context, "$target: ${result.error}", android.widget.Toast.LENGTH_LONG).show()
-                    return@post
-                }
-                val moved = target != path
-                if (moved) marked.clear()
-                path = target
-                listing = result
-                marked.retainAll(result.entries.mapTo(HashSet()) { it.path })
-                sort()
-                val at = select?.let { name -> entries.indexOfFirst { it.name == name } } ?: -1
-                if (at >= 0) {
-                    list.setSelection(maxOf(0, at - 2))
-                } else if (moved) {
-                    list.setSelection(0)
-                }
-                host.onChanged(this)
-            }
+            post { if (run == generation) arrived(found, select, result, sorted, used) }
         }
     }
 
-    fun refresh() = open(wanted)
-
-    fun sort() {
-        val collator = Collator.getInstance()
-        val byName = Comparator<Entry> { a, b -> collator.compare(a.name, b.name) }.thenBy { it.name }
-        var order = when (settings.sort) {
-            SortBy.NAME -> byName
-            SortBy.EXTENSION -> compareBy<Entry> { it.extension }.then(byName)
-            SortBy.SIZE -> compareBy<Entry> { it.size }.then(byName)
-            SortBy.DATE -> compareBy<Entry> { it.modified ?: Long.MIN_VALUE }.then(byName)
+    private fun arrived(target: String, select: String?, result: Listing, sorted: List<Entry>, used: Settings) {
+        stopWaiting()
+        if (result.error.isNotEmpty() && target != path && loaded) {
+            android.widget.Toast.makeText(context, "$target: ${result.error}", android.widget.Toast.LENGTH_LONG).show()
+            // Opening may have replaced a refresh that was still running.
+            refresh()
+            return
         }
-        if (settings.descending) order = order.reversed()
-        entries = listing.entries.sortedWith(compareBy<Entry> { !it.isDirectory }.then(order))
+        val moved = target != path
+        if (moved) marked.clear()
+        path = target
+        loaded = true
+        listing = result
+        entries = sorted
+        marked.retainAll(result.entries.mapTo(HashSet()) { it.path })
         show()
+        val at = select?.let { name -> entries.indexOfFirst { it.name == name } } ?: -1
+        if (at >= 0) {
+            list.setSelection(maxOf(0, at - 2))
+        } else if (moved) {
+            list.setSelection(0)
+        }
+        host.onChanged(this)
+        if (outdated || used.hidden != settings.hidden) refresh() else if (used != settings) sort()
+    }
+
+    private fun showWaiting() {
+        val target = wanted ?: return
+        if (quiet) {
+            status.text = "Načítám znovu…"
+            return
+        }
+        waiting.text = "Otevírám ${placeName(target)}…"
+        waitingCard.visibility = VISIBLE
+    }
+
+    private fun stopWaiting() {
+        generation++
+        wanted = null
+        removeCallbacks(notice)
+        waitingCard.visibility = GONE
+    }
+
+    /** Stays in the shown directory. Returns false when the user is not waiting for any. */
+    fun cancelOpening(): Boolean {
+        val target = wanted
+        if (target == null || quiet) return false
+        stopWaiting()
+        if (!loaded) {
+            path = target
+            loaded = true
+            listing = Listing("Otevírání zrušeno. Jiné místo vyberete klepnutím na cestu.", "", null, emptyList())
+            show()
+            host.onChanged(this)
+        } else {
+            refresh()
+        }
+        return true
+    }
+
+    /** Sorts the shown list by the current settings. */
+    fun sort() {
+        val shown = listing
+        val used = settings.copy()
+        thread(name = "sort") {
+            val sorted = arranged(shown.entries, used)
+            post {
+                if (listing !== shown || used != settings) return@post
+                entries = sorted
+                show()
+            }
+        }
     }
 
     private fun toggle(entry: Entry) {

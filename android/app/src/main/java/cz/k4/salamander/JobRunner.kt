@@ -30,7 +30,7 @@ class JobRunner(private val activity: Activity) {
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
 
     /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
-    fun start(title: String, job: (Core.Callback) -> String, done: (List<String>) -> Unit) {
+    fun start(title: String, job: (Core.Callback) -> String, cancel: () -> Unit = Core::cancel, done: (List<String>) -> Unit) {
         if (running) return Toast.makeText(activity, "Předchozí operace ještě běží.", Toast.LENGTH_LONG).show()
         running = true
         directories = null
@@ -66,7 +66,7 @@ class JobRunner(private val activity: Activity) {
         dialog.show()
         this.dialog = dialog
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-            Core.cancel()
+            cancel()
             it.isEnabled = false
             current.text = "Ruším…"
         }

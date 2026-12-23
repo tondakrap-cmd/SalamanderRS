@@ -24,6 +24,21 @@ Windows obsahuje vše potřebné včetně GTK, ale není digitálně podepsaný,
 může před spuštěním varovat. Sestavení ze zdrojáků
 popisuje kapitola [Sestavení](#sestavení).
 
+### Aktualizace
+
+Od verze 0.8.0 se program aktualizuje sám: jednou denně zjistí, jestli tu vyšla nová verze,
+a oznámí ji tlačítkem dole v okně (na Androidu proužkem nad panely). Bez potvrzení nic
+nestahuje ani neinstaluje.
+
+- stažený balíček musí mít velikost a kontrolní součet SHA-256, které uvádí GitHub
+- na Windows se program zavře, aktualizuje a znovu spustí; na Linuxu balíček nainstaluje `apt`
+  nebo `dnf` a systém se zeptá na heslo správce (`pkexec`); na Androidu instalaci potvrdí uživatel
+- ručně: *Nápověda → Zkontrolovat aktualizace…*; vypnout jde automatické hledání v *Nástroje →
+  Nastavení… → Aktualizace* (na Androidu obojí v nabídce *Více*)
+- program sestavený ze zdrojáků nebo rozbalený ze zipu jen otevře stránku vydání
+
+GitHubu se neposílá nic než samotný dotaz na poslední vydání.
+
 ## Funkce
 
 **Panely**
@@ -162,8 +177,8 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
   a otevírání lze zrušit (tlačítkem Zrušit nebo Zpět)
 - úložiště některých telefonů se starším Androidem nedovolí nastavit práva a čas souboru;
   kopie tam pak má aktuální datum
-- aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; nemá
-  přístup k internetu
+- aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; internet
+  používá jen ke zjištění a stažení nové verze z GitHubu
 - chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé
 - chybí také hromadné přejmenování, synchronizace složek a mapa velikostí
 
@@ -248,6 +263,10 @@ Vydání připraví GitHub Actions (`.github/workflows/release.yml`):
 3. Workflow sestaví a vyzkouší balíčky pro všechny systémy a založí koncept vydání. Ten najdete
    v *Releases*; zkontrolujte ho, otevřete ikonou tužky a dole pod soubory zveřejněte tlačítkem
    *Publish release*.
+
+Zveřejněné vydání začnou nabízet nainstalované programy (`src/update.rs`, `Updates.kt`). Hledají
+poslední vydání, které není koncept ani *pre-release*, podle značky `v<verze>` a balíčky podle
+jmen, která jim dává workflow; neměňte je. Text od nadpisu „Co je nového“ se ukáže uživateli.
 
 APK se podepisuje stálým klíčem, aby šla nová verze nainstalovat přes starou. Klíč se vytváří
 jen jednou, ve Windows v PowerShellu:

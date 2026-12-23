@@ -20,6 +20,9 @@ Requires:       gtk4 >= 4.12
 Requires:       glib2 >= 2.68
 Requires:       libarchive >= 3.5
 Requires:       openssh-clients
+# A file, because AlmaLinux has it in curl-minimal, which conflicts with curl.
+Requires:       /usr/bin/curl
+Recommends:     polkit
 Requires:       hicolor-icon-theme
 Provides:       salamander-rs = %{version}-%{release}
 
@@ -51,6 +54,9 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Wed Dec 23 2026 Salamander RS contributors - 0.8.0-1
+- New versions are found on GitHub and installed from the application
+
 * Wed Dec 23 2026 Salamander RS contributors - 0.7.6-1
 - Slow disks, network shares and cloud folders no longer freeze the program; a message
   with an animation says what it waits for

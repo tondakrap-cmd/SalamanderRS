@@ -894,22 +894,27 @@ fn temp_root() -> PathBuf {
     std::env::temp_dir().join(format!("salamander-rs-{}", sys::effective_uid()))
 }
 
-/// Extracts one member into a private temporary directory (for viewing or opening).
-pub fn extract_to_temp(archive: &Path, inner: &Path) -> Result<PathBuf, String> {
+/// A new directory that only the user can enter; [`cleanup_temp`] of a later run removes it.
+pub fn private_temp_dir() -> Result<PathBuf, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = temp_root();
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     portable::set_mode(&root, 0o700).map_err(|error| error.to_string())?;
-    let dest = loop {
+    loop {
         let number = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dest = root.join(format!("{}-{number}", std::process::id()));
         match fs::create_dir(&dest) {
-            Ok(()) => break dest,
+            Ok(()) => return Ok(dest),
             // Left by an earlier process with the same id.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
-    };
+    }
+}
+
+/// Extracts one member into a private temporary directory (for viewing or opening).
+pub fn extract_to_temp(archive: &Path, inner: &Path) -> Result<PathBuf, String> {
+    let dest = private_temp_dir()?;
     let base = inner.parent().unwrap_or(Path::new(""));
     let result = extract(
         &ExtractRequest {
@@ -933,7 +938,7 @@ pub fn extract_to_temp(archive: &Path, inner: &Path) -> Result<PathBuf, String> 
     }
 }
 
-/// Removes temporary extractions left by earlier runs of this program.
+/// Removes temporary extractions and downloads left by earlier runs of this program.
 pub fn cleanup_temp() {
     let Ok(entries) = fs::read_dir(temp_root()) else {
         return;

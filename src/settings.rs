@@ -15,7 +15,23 @@ struct Section {
     groups: &'static [(&'static str, &'static [(&'static str, &'static str, &'static str)])],
 }
 
-const SECTIONS: &[Section] = &[Section {
+const SECTIONS: &[Section] = &[PANELS, UPDATES];
+
+const UPDATES: Section = Section {
+    id: "updates",
+    title: "Aktualizace",
+    groups: &[(
+        "Nové verze",
+        &[(
+            "Automaticky hledat nové verze",
+            "win.update-check",
+            "Jednou denně se program zeptá na GitHubu. Novou verzi oznámí tlačítkem dole v okně; \
+             bez vašeho souhlasu nic nestahuje ani neinstaluje.",
+        )],
+    )],
+};
+
+const PANELS: Section = Section {
     id: "panels",
     title: "Panely",
     groups: &[
@@ -37,7 +53,7 @@ const SECTIONS: &[Section] = &[Section {
             ],
         ),
     ],
-}];
+};
 
 pub fn open(parent: &gtk::ApplicationWindow) {
     let (window, content) = dialog_window(parent, "Nastavení", 620);

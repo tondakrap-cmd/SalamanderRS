@@ -38,6 +38,10 @@ use crate::wait::{self, Dismiss};
 mod remote_actions;
 use remote_actions::*;
 
+#[path = "window_update.rs"]
+mod update_actions;
+use update_actions::*;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WhichPanel {
     Left,
@@ -73,6 +77,7 @@ struct WindowState {
     remote_edits: RefCell<Vec<gio::FileMonitor>>,
     /// The last batch rename, for undoing it; written by the worker thread.
     last_rename: Arc<Mutex<Option<BatchRename>>>,
+    updates: Updates,
 }
 
 /// Renamed files, old and new paths, on this computer or on a server.
@@ -174,12 +179,13 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         vault_used: Cell::new(std::time::Instant::now()),
         remote_edits: RefCell::new(Vec::new()),
         last_rename: Arc::default(),
+        updates: Updates::new(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&build_menu_bar(&state.config.borrow()));
     content.append(&paned);
-    content.append(&build_button_bar(&state.message));
+    content.append(&build_button_bar(&state.message, &state.updates.button));
     window.set_child(Some(&content));
 
     install_style();
@@ -188,6 +194,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     connect_panel(&window, &state, WhichPanel::Right);
     install_actions(app, &window, &state);
     install_vault_autolock(&state);
+    install_update_check(&window, &state);
 
     // The window owns the shared state for its whole lifetime. Other callbacks
     // use weak references so the panel widgets do not form reference cycles.
@@ -404,6 +411,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
 
     let help_menu = section(&[
         ("Klávesové zkratky", "win.shortcuts", None),
+        ("Zkontrolovat aktualizace…", "win.update", None),
         ("O aplikaci", "win.about", None),
     ]);
 
@@ -434,7 +442,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
     gtk::PopoverMenuBar::from_model(Some(&model))
 }
 
-fn build_button_bar(message: &gtk::Label) -> gtk::Box {
+fn build_button_bar(message: &gtk::Label, update: &gtk::Button) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("fkey-bar");
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -464,6 +472,7 @@ fn build_button_bar(message: &gtk::Label) -> gtk::Box {
     }
     bar.append(&buttons);
     bar.append(message);
+    bar.append(update);
     bar
 }
 
@@ -1142,6 +1151,7 @@ fn install_actions(
     action("shortcuts", &["F1"], |window, _| {
         dialogs::info(window, "Klávesové zkratky", SHORTCUTS)
     });
+    action("update", &[], check_update);
     action("about", &[], |window, _| {
         let about = gtk::AboutDialog::builder()
             .transient_for(window)

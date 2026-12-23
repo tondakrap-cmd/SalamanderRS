@@ -87,9 +87,15 @@ jobs:
           for release in 9 10; do
             docker run --rm -v "$PWD/target/rpm:/rpm:ro" almalinux:$release sh -ec '
               dnf install -y -q /rpm/*.rpm
+              grep PRETTY_NAME /etc/os-release
+              # Newer glibc symbols are optional ("weak") for the standard library of Rust.
               ldd -r /usr/bin/salamander-rs > /tmp/libraries 2>&1
-              if grep -E "not found|undefined symbol" /tmp/libraries; then exit 1; fi
-              grep PRETTY_NAME /etc/os-release'
+              if grep -v "weak version" /tmp/libraries | grep -E "not found|undefined symbol"; then exit 1; fi
+              # Without a display it only gets as far as GTK, which is enough to try the libraries.
+              code=0
+              LC_ALL=C timeout 10 salamander-rs > /tmp/start 2>&1 || code=$?
+              cat /tmp/start
+              grep -qi "display" /tmp/start || { echo "GTK did not start: $code"; exit 1; }'
           done
       - uses: actions/upload-artifact@v6
         with:

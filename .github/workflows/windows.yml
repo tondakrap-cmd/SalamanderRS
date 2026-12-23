@@ -86,6 +86,11 @@ jobs:
           [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
           $image.Save("$PWD\screenshot.png")
 
+          Copy-Item tests\salamander-rs-tests.exe "$directory\bin"
+          & "$directory\bin\salamander-rs-tests.exe" --ignored installed_program
+          if ($LASTEXITCODE) { throw 'the installation was not recognized' }
+          Remove-Item "$directory\bin\salamander-rs-tests.exe"
+
           # An update as the program starts it: waits for the program to end, keeps the removed
           # shortcut removed and starts the program again.
           $shortcut = "$([Environment]::GetFolderPath('Desktop'))\Salamander RS.lnk"

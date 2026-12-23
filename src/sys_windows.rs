@@ -224,6 +224,12 @@ impl Drop for RegistryKey {
     }
 }
 
+/// Where the installer put the program, if it did (`packaging/windows/installer.nsi`).
+pub fn installation() -> Option<PathBuf> {
+    let key = RegistryKey::open("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Salamander RS")?;
+    key.text("InstallLocation").map(PathBuf::from)
+}
+
 /// OneDrive folders and SharePoint libraries synchronized to this computer.
 pub fn cloud_folders() -> cloud::Folders {
     let mut sources = cloud_sources("Software");

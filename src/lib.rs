@@ -66,6 +66,8 @@ mod terminal;
 #[cfg(feature = "gui")]
 mod treemap_ui;
 #[cfg(feature = "gui")]
+mod update;
+#[cfg(feature = "gui")]
 mod vault;
 #[cfg(feature = "gui")]
 mod viewer;

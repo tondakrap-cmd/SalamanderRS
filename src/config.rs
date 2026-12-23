@@ -21,6 +21,12 @@ pub struct Config {
     /// Shows the `..` row leading to the parent directory.
     pub show_parent_entry: bool,
     pub hotpaths: [Option<PathBuf>; HOTPATH_COUNT],
+    /// Looks for new versions by itself.
+    pub update_check: bool,
+    /// When it last did, in seconds since 1970.
+    pub update_checked: u64,
+    /// The newest version known then.
+    pub update_found: String,
 }
 
 impl Default for Config {
@@ -38,6 +44,9 @@ impl Default for Config {
             show_owner_column: false,
             show_parent_entry: false,
             hotpaths: Default::default(),
+            update_check: true,
+            update_checked: 0,
+            update_found: String::new(),
         }
     }
 }
@@ -92,6 +101,9 @@ impl Config {
                 "column_permissions" => config.show_permissions_column = flag(),
                 "column_owner" => config.show_owner_column = flag(),
                 "parent_entry" => config.show_parent_entry = flag(),
+                "update_check" => config.update_check = flag(),
+                "update_checked" => config.update_checked = value.trim().parse().unwrap_or(0),
+                "update_found" => config.update_found = value.trim().to_owned(),
                 _ => {
                     if let Some(index) = key
                         .strip_prefix("hotpath")
@@ -123,7 +135,8 @@ impl Config {
         }
         output.push_str(&format!(
             "show_hidden={}\nwidth={}\nheight={}\nmaximized={}\npaned_position={}\n\
-             column_ext={}\ncolumn_permissions={}\ncolumn_owner={}\nparent_entry={}\n",
+             column_ext={}\ncolumn_permissions={}\ncolumn_owner={}\nparent_entry={}\n\
+             update_check={}\nupdate_checked={}\nupdate_found={}\n",
             self.show_hidden,
             self.width,
             self.height,
@@ -133,6 +146,9 @@ impl Config {
             self.show_permissions_column,
             self.show_owner_column,
             self.show_parent_entry,
+            self.update_check,
+            self.update_checked,
+            self.update_found,
         ));
         output
     }
@@ -157,6 +173,9 @@ mod tests {
             show_owner_column: true,
             show_parent_entry: true,
             hotpaths: Default::default(),
+            update_check: false,
+            update_checked: 1_800_000_000,
+            update_found: "0.8.1".to_owned(),
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));
         config.hotpaths[0] = Some(PathBuf::from("/etc"));

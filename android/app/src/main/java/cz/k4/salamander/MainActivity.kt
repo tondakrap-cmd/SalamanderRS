@@ -49,6 +49,7 @@ class MainActivity : Activity(), PanelView.Host {
     private lateinit var access: LinearLayout
     private lateinit var jobs: JobRunner
     private lateinit var waiting: Waiting
+    private lateinit var updates: Updates
     private var version = ""
     private var hadAccess = false
 
@@ -60,6 +61,7 @@ class MainActivity : Activity(), PanelView.Host {
         version = Core.init(cacheDir.path)
         jobs = JobRunner(this)
         waiting = Waiting(this)
+        updates = Updates(this, version, jobs, waiting)
         val saved = getPreferences(MODE_PRIVATE)
         settings.sort = SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME }
         settings.descending = saved.getBoolean("descending", false)
@@ -86,6 +88,7 @@ class MainActivity : Activity(), PanelView.Host {
         access.visibility = if (now) View.GONE else View.VISIBLE
         if (now && !hadAccess) openInitial() else if (!jobs.running) refresh()
         hadAccess = now
+        updates.checkWhenDue()
     }
 
     override fun onPause() {
@@ -123,6 +126,7 @@ class MainActivity : Activity(), PanelView.Host {
         root.addView(tabs)
         access = accessRequest()
         root.addView(access)
+        root.addView(updates.strip())
         val panels = LinearLayout(this).apply {
             addView(leftPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(rightPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginStart = if (bothVisible) dp(2) else 0 })
@@ -642,6 +646,10 @@ class MainActivity : Activity(), PanelView.Host {
         }
         add("Druhý panel na stejnou složku") { other.open(active.path) }
         add("Obnovit") { refresh(false) }
+        add("Zkontrolovat aktualizace") { updates.check() }
+        add(if (updates.automatic) "Nehledat nové verze automaticky" else "Hledat nové verze automaticky") {
+            updates.automatic = !updates.automatic
+        }
         add("O aplikaci") {
             showText("Salamander RS $version", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
         }

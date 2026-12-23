@@ -1,6 +1,6 @@
 [package]
 name = "salamander-rs"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ authors = ["Salamander RS contributors"]
 [features]
 default = ["gui"]
 # The GTK application; the Android library is built without it.
-gui = ["dep:gtk"]
+gui = ["dep:gtk", "dep:serde_json"]
 
 [[bin]]
 name = "salamander-rs"
@@ -21,6 +21,7 @@ gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = tru
 async-channel = "2"
 chrono = "0.4"
 libc = "0.2"
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 trash = "5"
@@ -54,7 +55,8 @@ extended-description = """\
 Dvoupanelový správce souborů ovládaný hlavně z klávesnice: kopírování a přesun
 s řešením konfliktů, archivy jako adresáře, hledání, práva, ACL a rozšířené
 atributy, vzdálené servery přes SSH/SFTP."""
-depends = "$auto, openssh-client"
+depends = "$auto, openssh-client, curl"
+recommends = "pkexec"
 section = "utils"
 priority = "optional"
 assets = [

@@ -56,7 +56,13 @@ jobs:
         run: |
           & .\tests\salamander-rs-tests.exe
           if ($LASTEXITCODE) { throw "tests failed: $LASTEXITCODE" }
-      - name: Install, start and uninstall the application
+      - name: Find and download the last release
+        # The limit of anonymous questions to GitHub is shared with other users of the runners.
+        continue-on-error: true
+        run: |
+          & .\tests\salamander-rs-tests.exe --ignored real_release
+          if ($LASTEXITCODE) { throw "tests failed: $LASTEXITCODE" }
+      - name: Install, start, update and uninstall the application
         run: |
           $setup = (Get-Item *-setup.exe).FullName
           $process = Start-Process $setup /S -Wait -PassThru
@@ -80,8 +86,29 @@ jobs:
           [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
           $image.Save("$PWD\screenshot.png")
 
+          # An update as the program starts it: waits for the program to end, keeps the removed
+          # shortcut removed and starts the program again.
+          $shortcut = "$([Environment]::GetFolderPath('Desktop'))\Salamander RS.lnk"
+          Remove-Item $shortcut
+          $before = (Get-Item "$directory\uninstall.exe").LastWriteTime
+          $update = Start-Process $setup /UPDATE -PassThru
+          Start-Sleep 5
+          if ($update.HasExited) { throw 'the update did not wait for the program' }
           $app.CloseMainWindow() | Out-Null
           if (-not $app.WaitForExit(10000)) { throw 'the window did not close' }
+          if (-not $update.WaitForExit(120000)) { throw 'the update did not end' }
+          if ($update.ExitCode) { throw "the update failed: $($update.ExitCode)" }
+          if ((Get-Item "$directory\uninstall.exe").LastWriteTime -le $before) { throw 'nothing was updated' }
+          if (Test-Path $shortcut) { throw 'the update brought the shortcut back' }
+          foreach ($i in 1..30) {
+            Start-Sleep 1
+            $app = Get-Process salamander-rs -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($app -and $app.MainWindowTitle) { break }
+          }
+          if (-not $app -or $app.MainWindowTitle -notlike '*Salamander*') { throw 'the updated program did not start' }
+
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(10000)) { throw 'the updated window did not close' }
           $uninstaller = Get-ChildItem $directory -Filter '*ninst*.exe' | Select-Object -First 1
           Start-Process $uninstaller.FullName /S -Wait
           foreach ($i in 1..20) { if (-not (Test-Path "$directory\bin")) { break }; Start-Sleep 1 }

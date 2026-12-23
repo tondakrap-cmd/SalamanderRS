@@ -32,6 +32,7 @@ use crate::sync_ui;
 use crate::terminal;
 use crate::treemap_ui::Step;
 use crate::viewer;
+use crate::wait::{self, Dismiss};
 
 #[path = "window_remote.rs"]
 mod remote_actions;
@@ -112,15 +113,8 @@ impl WindowState {
     }
 }
 
-fn start_dir(saved: Option<&Path>) -> PathBuf {
-    saved
-        .filter(|path| path.is_dir())
-        .map(Path::to_path_buf)
-        .or_else(|| crate::portable::home_dir().filter(|path| path.is_dir()))
-        .unwrap_or_else(crate::portable::root_dir)
-}
-
-pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
+/// Opens the main window with `open_path` (a directory, an archive or another file) on the left.
+pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     let config = Config::load();
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -132,19 +126,11 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
         window.maximize();
     }
 
-    // An archive given on the command line is opened inside the left panel.
-    let open_archive = open_dir
-        .clone()
-        .filter(|path| path.is_file() && archive::looks_like_archive(path));
-    let left_dir = open_dir
-        .filter(|path| path.is_dir())
-        .or_else(|| config.left_dir.clone());
-    let left = Panel::new(&start_dir(left_dir.as_deref()), config.show_hidden, config.show_parent_entry);
-    let right = Panel::new(
-        &start_dir(config.right_dir.as_deref()),
-        config.show_hidden,
-        config.show_parent_entry,
-    );
+    let new_panel = |requested: Option<&Path>, saved: &Option<PathBuf>| {
+        Panel::new(requested, saved.as_deref(), config.show_hidden, config.show_parent_entry)
+    };
+    let left = new_panel(open_path.as_deref(), &config.left_dir);
+    let right = new_panel(None, &config.right_dir);
     for panel in [&left, &right] {
         panel.set_column_visible(OptionalColumn::Extension, config.show_ext_column);
         panel.set_column_visible(OptionalColumn::Permissions, config.show_permissions_column);
@@ -202,9 +188,6 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
     connect_panel(&window, &state, WhichPanel::Right);
     install_actions(app, &window, &state);
     install_vault_autolock(&state);
-    if let Some(path) = open_archive {
-        state.left.navigate(&path);
-    }
 
     // The window owns the shared state for its whole lifetime. Other callbacks
     // use weak references so the panel widgets do not form reference cycles.
@@ -230,6 +213,22 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
             }
         }
     });
+
+    // Esc stops opening a slow directory wherever the keyboard focus is.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_state = Rc::downgrade(&state);
+    keys.connect_key_pressed(move |_, key, _, _| {
+        let Some(state) = weak_state.upgrade().filter(|_| key == gtk::gdk::Key::Escape) else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(panel) = [state.active_panel(), state.other_panel()].into_iter().find(|panel| panel.is_waiting()) else {
+            return glib::Propagation::Proceed;
+        };
+        panel.cancel_loading();
+        glib::Propagation::Stop
+    });
+    window.add_controller(keys);
 
     window.present();
     state.left.focus();
@@ -477,6 +476,8 @@ fn install_style() {
          .panel-info, .panel-status { font-size: smaller; }
          .sync-list button { padding: 0 6px; min-height: 0; }
          .sync-list button.error { color: @error_color; }
+         .waiting-card { padding: 14px 18px; border-radius: 8px; border: 1px solid alpha(currentColor, 0.25);
+                         background-color: @theme_bg_color; box-shadow: 0 2px 8px alpha(black, 0.25); }
          .places-button { padding: 2px 6px; min-width: 0; min-height: 0; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
@@ -1045,8 +1046,9 @@ fn install_actions(
         "edit",
         &["F4"],
         |window, state| {
-            if let Some(path) = state.active_panel().cursor_path() {
-                if path.is_dir() {
+            if let Some(entry) = state.active_panel().cursor_entry() {
+                let (path, is_dir) = entry.with_entry(|item| (item.path.clone(), item.is_dir_like()));
+                if is_dir {
                     show_error(window, "Adresář nelze upravit; použijte Enter");
                 } else {
                     edit_file(window, &path);
@@ -1117,9 +1119,7 @@ fn install_actions(
             },
             move |path| {
                 if let Some(window) = weak_window.upgrade() {
-                    if path.is_file() {
-                        viewer::open(&window, &path);
-                    }
+                    viewer::open(&window, &path);
                 }
             },
         );
@@ -1227,19 +1227,10 @@ fn with_extracted(
     inner: PathBuf,
     then: impl FnOnce(&gtk::ApplicationWindow, PathBuf) + 'static,
 ) {
-    let (sender, receiver) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = sender.send_blocking(archive::extract_to_temp(&archive, &inner));
-    });
-    let weak_window = window.downgrade();
-    glib::spawn_future_local(async move {
-        let (Ok(result), Some(window)) = (receiver.recv().await, weak_window.upgrade()) else {
-            return;
-        };
-        match result {
-            Ok(path) => then(&window, path),
-            Err(error) => show_error(&window, &format!("Nelze rozbalit: {error}")),
-        }
+    let text = format!("Rozbaluji {}…", wait::name(&inner));
+    wait::then(window, text, move || archive::extract_to_temp(&archive, &inner), |window, result| match result {
+        Ok(path) => then(window, path),
+        Err(error) => show_error(window, &format!("Nelze rozbalit: {error}")),
     });
 }
 
@@ -1385,50 +1376,51 @@ fn begin_add_to_archive(
     if sources.is_empty() {
         return;
     }
-    let index = match archive::index(&archive) {
-        Ok(index) => index,
-        Err(error) => {
-            show_error(window, &format!("Nelze číst archiv: {error}"));
-            return;
-        }
-    };
-    if !index.is_writable() {
-        show_error(window, &format!("Do archivu formátu {} nelze zapisovat", index.format));
-        return;
-    }
-    let replaced = sources
-        .iter()
-        .filter_map(|source| source.file_name())
-        .filter(|name| index.contains(&inner.join(name)))
-        .count();
-    let mut message = format!(
-        "Přidat {} položek do {}?",
-        sources.len(),
-        crate::panel::Location::Archive {
-            archive: archive.clone(),
-            inner: inner.clone(),
-        }
-        .display()
-        .to_string_lossy()
-    );
-    if replaced > 0 {
-        message.push_str(&format!("\n{replaced} stejnojmenných položek v archivu bude nahrazeno."));
-    }
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    dialogs::confirm(window, "Přidat do archivu", &message, "Přidat", move || {
-        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
-            return;
+    let (read_archive, read_sources, read_inner) = (archive.clone(), sources.clone(), inner.clone());
+    // Number of the items that replace others in the archive.
+    let examine = move || {
+        let index = archive::index(&read_archive).map_err(|error| format!("Nelze číst archiv: {error}"))?;
+        if !index.is_writable() {
+            return Err(format!("Do archivu formátu {} nelze zapisovat", index.format));
+        }
+        let names = read_sources.iter().filter_map(|source| source.file_name());
+        Ok(names.filter(|name| index.contains(&read_inner.join(name))).count())
+    };
+    let text = format!("Čtu archiv {}…", wait::name(&archive));
+    wait::then(window, text, examine, move |window, replaced| {
+        let replaced = match replaced {
+            Ok(replaced) => replaced,
+            Err(error) => return show_error(window, &error),
         };
-        run_job(
-            &window,
-            &state,
-            "Přidávám do archivu",
-            Some(source_panel),
-            Box::new(move |cancel, progress| {
-                archive::modify(&archive, &[], &sources, &inner, cancel, progress)
-            }),
+        let mut message = format!(
+            "Přidat {} položek do {}?",
+            sources.len(),
+            crate::panel::Location::Archive {
+                archive: archive.clone(),
+                inner: inner.clone(),
+            }
+            .display()
+            .to_string_lossy()
         );
+        if replaced > 0 {
+            message.push_str(&format!("\n{replaced} stejnojmenných položek v archivu bude nahrazeno."));
+        }
+        let weak_window = window.downgrade();
+        dialogs::confirm(window, "Přidat do archivu", &message, "Přidat", move || {
+            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
+                return;
+            };
+            run_job(
+                &window,
+                &state,
+                "Přidávám do archivu",
+                Some(source_panel),
+                Box::new(move |cancel, progress| {
+                    archive::modify(&archive, &[], &sources, &inner, cancel, progress)
+                }),
+            );
+        });
     });
 }
 
@@ -1437,37 +1429,41 @@ fn begin_archive_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>
     if items.is_empty() {
         return;
     }
-    let writable = archive::index(&archive).is_ok_and(|index| index.is_writable());
-    if !writable {
-        show_error(window, "Tento formát archivu je jen pro čtení");
-        return;
-    }
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    dialogs::confirm(
-        window,
-        "Odstranit z archivu",
-        &format!(
-            "Odstranit {} položek z archivu {}? Tuto akci nelze vrátit.",
-            items.len(),
-            archive.to_string_lossy()
-        ),
-        "Odstranit",
-        move || {
-            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
-                return;
-            };
-            run_job(
-                &window,
-                &state,
-                "Odstraňuji z archivu",
-                None,
-                Box::new(move |cancel, progress| {
-                    archive::modify(&archive, &items, &[], Path::new(""), cancel, progress)
-                }),
-            );
-        },
-    );
+    let read_archive = archive.clone();
+    let writable = move || archive::index(&read_archive).is_ok_and(|index| index.is_writable());
+    let text = format!("Čtu archiv {}…", wait::name(&archive));
+    wait::then(window, text, writable, move |window, writable| {
+        if !writable {
+            show_error(window, "Tento formát archivu je jen pro čtení");
+            return;
+        }
+        let weak_window = window.downgrade();
+        dialogs::confirm(
+            window,
+            "Odstranit z archivu",
+            &format!(
+                "Odstranit {} položek z archivu {}? Tuto akci nelze vrátit.",
+                items.len(),
+                archive.to_string_lossy()
+            ),
+            "Odstranit",
+            move || {
+                let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
+                    return;
+                };
+                run_job(
+                    &window,
+                    &state,
+                    "Odstraňuji z archivu",
+                    None,
+                    Box::new(move |cancel, progress| {
+                        archive::modify(&archive, &items, &[], Path::new(""), cancel, progress)
+                    }),
+                );
+            },
+        );
+    });
 }
 
 fn begin_pack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
@@ -1504,16 +1500,23 @@ fn begin_pack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             return;
         };
         let target = absolute_in(&source_panel.dir(), &target.to_string_lossy());
-        if target.exists() {
-            show_error(&window, &format!("{} již existuje", target.to_string_lossy()));
-            return;
-        }
         run_job(
             &window,
             &state,
             &format!("Balím do {}", format.label()),
             Some(source_panel),
-            Box::new(move |cancel, progress| archive::create(&target, format, &sources, cancel, progress)),
+            Box::new(move |cancel, progress| {
+                if target.exists() {
+                    let mut result = archive::JobResult::default();
+                    result.errors.push(crate::model::OpError {
+                        source: target,
+                        target: None,
+                        error: "soubor již existuje".to_owned(),
+                    });
+                    return result;
+                }
+                archive::create(&target, format, &sources, cancel, progress)
+            }),
         );
     });
 }
@@ -1533,9 +1536,11 @@ fn begin_unpack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     }
     let archives: Vec<PathBuf> = state
         .active_panel()
-        .selected_or_cursor()
-        .into_iter()
-        .filter(|path| path.is_file() && archive::looks_like_archive(path))
+        .selected_entries()
+        .iter()
+        .filter(|entry| !entry.with_entry(|item| item.is_dir_like()))
+        .map(|entry| entry.with_entry(|item| item.path.clone()))
+        .filter(|path| archive::looks_like_archive(path))
         .collect();
     if archives.is_empty() {
         show_error(window, "Vyberte archivy k rozbalení (zip, tar.gz, 7z, …)");
@@ -1615,28 +1620,30 @@ fn show_archive_info(window: &gtk::ApplicationWindow, panel: &Panel) {
     let (Some((archive, inner, _)), Some(entry)) = (archive_cursor(panel), panel.cursor_entry()) else {
         return;
     };
-    let format = archive::index(&archive)
-        .map(|index| index.format.clone())
-        .unwrap_or_default();
-    let size = entry.display_size();
-    let text = entry.with_entry(|item| {
-        let mut text = format!(
-            "Název: {}\nCesta v archivu: {}\nArchiv: {}\nFormát: {format}\nVelikost: {size}\n\
-             Změněno: {}\nOprávnění: {}\nVlastník: {}:{}",
-            item.name.to_string_lossy(),
-            inner.to_string_lossy(),
-            archive.to_string_lossy(),
-            crate::model::format_time(item.modified, "%Y-%m-%d %H:%M:%S"),
-            item.mode_text(),
-            item.owner,
-            item.group
-        );
-        if let Some(target) = &item.link_target {
-            text.push_str(&format!("\nCíl odkazu: {}", target.to_string_lossy()));
-        }
-        text
+    let read_archive = archive.clone();
+    let format = move || archive::index(&read_archive).map(|index| index.format.clone()).unwrap_or_default();
+    let text = format!("Čtu archiv {}…", wait::name(&archive));
+    wait::then(window, text, format, move |window, format| {
+        let size = entry.display_size();
+        let text = entry.with_entry(|item| {
+            let mut text = format!(
+                "Název: {}\nCesta v archivu: {}\nArchiv: {}\nFormát: {format}\nVelikost: {size}\n\
+                 Změněno: {}\nOprávnění: {}\nVlastník: {}:{}",
+                item.name.to_string_lossy(),
+                inner.to_string_lossy(),
+                archive.to_string_lossy(),
+                crate::model::format_time(item.modified, "%Y-%m-%d %H:%M:%S"),
+                item.mode_text(),
+                item.owner,
+                item.group
+            );
+            if let Some(target) = &item.link_target {
+                text.push_str(&format!("\nCíl odkazu: {}", target.to_string_lossy()));
+            }
+            text
+        });
+        dialogs::info(window, "Vlastnosti položky archivu", &text);
     });
-    dialogs::info(window, "Vlastnosti položky archivu", &text);
 }
 
 fn try_begin_busy(state: &WindowState) -> bool {
@@ -1956,19 +1963,21 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             // On case-insensitive filesystems (FAT, exFAT, NTFS) a case-only rename finds the
             // "target" already existing as the very same inode; that is allowed. Any other
             // existing target is refused so rename never silently replaces a file.
-            let same_entry = crate::portable::same_file(&old_path, &new_path);
-            if (!same_entry && !check_new_path(&window, &new_path)) || !try_begin_busy(&state) {
-                return;
-            }
-            let worker_old = old_path.clone();
             let worker_new = new_path.clone();
             run_path_mutation(
                 &window,
                 &state,
                 panel,
                 new_path,
-                "Přejmenování selhalo",
-                move || fs::rename(worker_old, worker_new),
+                "Přejmenovávám",
+                move || {
+                    if !crate::portable::same_file(&old_path, &worker_new) {
+                        ensure_free(&worker_new)?;
+                    }
+                    fs::rename(&old_path, &worker_new)
+                        .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))
+                },
+                |_| {},
             );
         },
     );
@@ -1998,32 +2007,26 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
     let server = panel.remote().map(|(id, _)| id);
     let remote = server.is_some();
 
-    let (sender, receiver) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let names = match crate::remote::split_virtual(&dir).filter(|_| remote) {
-            Some((id, path)) => crate::remote::conn::get(&id)
-                .ok_or_else(|| "server není připojen".to_owned())
-                .and_then(|connection| connection.browse(|sftp| sftp.read_dir(&path)))
-                .map(|entries| entries.into_iter().map(|entry| entry.name).collect()),
-            None => fs::read_dir(&dir)
-                .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())).collect())
-                .map_err(|error| error.to_string()),
-        };
-        let _ = sender.send_blocking(names);
-    });
+    let text = format!("Čtu složku {}…", wait::name(&dir));
+    let read_names = move || match crate::remote::split_virtual(&dir).filter(|_| remote) {
+        Some((id, path)) => crate::remote::conn::get(&id)
+            .ok_or_else(|| "server není připojen".to_owned())
+            .and_then(|connection| connection.browse(|sftp| sftp.read_dir(&path)))
+            .map(|entries| entries.into_iter().map(|entry| entry.name).collect()),
+        None => fs::read_dir(&dir)
+            .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.file_name())).collect())
+            .map_err(|error| error.to_string()),
+    };
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    glib::spawn_future_local(async move {
-        let Ok(names) = receiver.recv().await else { return };
-        let Some(window) = weak_window.upgrade() else { return };
+    wait::then(window, text, read_names, move |window, names| {
         let names = match names {
             Ok(names) => names,
-            Err(error) => return show_error(&window, &format!("Nelze přečíst složku: {error}")),
+            Err(error) => return show_error(window, &format!("Nelze přečíst složku: {error}")),
         };
         let parent = window.clone();
-        rename_ui::open(&parent, sources, names, remote, move |pairs| {
+        rename_ui::open(window, sources, names, remote, move |pairs| {
             if let Some(state) = weak_state.upgrade() {
-                run_batch_rename(&window, &state, Some(panel), "Přejmenovávám", BatchRename { server, pairs }, false);
+                run_batch_rename(&parent, &state, Some(panel), "Přejmenovávám", BatchRename { server, pairs }, false);
             }
         });
     });
@@ -2112,27 +2115,29 @@ fn begin_sync(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             Ok(sync::Place::Local(panel.dir()))
         }
     };
-    let places = place(&state.left).and_then(|left| {
-        let right = place(&state.right)?;
-        sync::check(&left, &right)?;
-        Ok((left, right))
-    });
-    let (left, right) = match places {
+    let (left, right) = match place(&state.left).and_then(|left| Ok((left, place(&state.right)?))) {
         Ok(places) => places,
         Err(error) => return show_error(window, &error),
     };
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    let (job_left, job_right) = (left.clone(), right.clone());
-    sync_ui::open(window, left, right, move |items| {
-        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
-        run_job(
-            &window,
-            &state,
-            "Synchronizuji",
-            None,
-            Box::new(move |cancel, progress| sync::execute(&job_left, &job_right, &items, cancel, progress)),
-        );
+    let (check_left, check_right) = (left.clone(), right.clone());
+    let check = move || sync::check(&check_left, &check_right);
+    wait::then(window, "Kontroluji složky…".to_owned(), check, move |window, checked| {
+        if let Err(error) = checked {
+            return show_error(window, &error);
+        }
+        let weak_window = window.downgrade();
+        let (job_left, job_right) = (left.clone(), right.clone());
+        sync_ui::open(window, left, right, move |items| {
+            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+            run_job(
+                &window,
+                &state,
+                "Synchronizuji",
+                None,
+                Box::new(move |cancel, progress| sync::execute(&job_left, &job_right, &items, cancel, progress)),
+            );
+        });
     });
 }
 
@@ -2180,28 +2185,27 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             return;
         }
         let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
-        if !check_new_path(&window, &new_path) {
-            return;
-        }
-        if file {
-            // Creating one empty file is instant, so it is done here and the editor opens
-            // only after it really exists.
-            match fs::OpenOptions::new().write(true).create_new(true).open(&new_path) {
-                Ok(_) => {
-                    panel.reload_and_focus(&new_path);
-                    edit_file(&window, &new_path);
-                }
-                Err(error) => show_error(
-                    &window,
-                    &format!("Vytvoření souboru selhalo {}: {error}", new_path.to_string_lossy()),
-                ),
-            }
-            return;
-        }
-        if !try_begin_busy(&state) {
-            return;
-        }
         let worker_path = new_path.clone();
+        if file {
+            // The editor opens only after the file really exists.
+            let edited = new_path.clone();
+            run_path_mutation(
+                &window,
+                &state,
+                panel,
+                new_path,
+                "Vytvářím soubor",
+                move || {
+                    ensure_free(&worker_path)?;
+                    let created = fs::OpenOptions::new().write(true).create_new(true).open(&worker_path);
+                    created
+                        .map(drop)
+                        .map_err(|error| format!("Vytvoření souboru selhalo {}: {error}", worker_path.to_string_lossy()))
+                },
+                move |window| edit_file(window, &edited),
+            );
+            return;
+        }
         // Focus the first created component in the current directory.
         let focus = panel
             .dir()
@@ -2214,8 +2218,13 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             &state,
             panel,
             focus,
-            "Vytvoření složky selhalo",
-            move || fs::create_dir_all(worker_path),
+            "Vytvářím složku",
+            move || {
+                ensure_free(&worker_path)?;
+                fs::create_dir_all(&worker_path)
+                    .map_err(|error| format!("Vytvoření složky selhalo {}: {error}", worker_path.to_string_lossy()))
+            },
+            |_| {},
         );
     });
 }
@@ -2235,19 +2244,24 @@ fn begin_symlink(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
             return;
         };
-        let mut errors = Vec::new();
-        for (target, link) in links {
-            if let Err(error) = crate::portable::symlink(&target, &link) {
-                errors.push(crate::model::OpError {
-                    source: target,
-                    target: Some(link),
-                    error: error.to_string(),
-                });
+        let work = move || {
+            let mut errors = Vec::new();
+            for (target, link) in links {
+                if let Err(error) = crate::portable::symlink(&target, &link) {
+                    errors.push(crate::model::OpError {
+                        source: target,
+                        target: Some(link),
+                        error: error.to_string(),
+                    });
+                }
             }
-        }
-        state.left.reload();
-        state.right.reload();
-        dialogs::show_errors(&window, &errors);
+            errors
+        };
+        run_quietly(&window, &state, "Vytvářím symbolické odkazy…", work, |window, state, errors| {
+            state.left.reload();
+            state.right.reload();
+            dialogs::show_errors(window, &errors);
+        });
     };
     if sources.len() == 1 {
         let source = sources[0].clone();
@@ -2301,58 +2315,58 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-fn check_new_path(window: &gtk::ApplicationWindow, path: &Path) -> bool {
+/// Refuses an existing target, so that nothing is silently replaced (blocking).
+fn ensure_free(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
-        Ok(_) => {
-            show_error(
-                window,
-                &format!("Cíl {} již existuje", path.to_string_lossy()),
-            );
-            false
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => {
-            show_error(
-                window,
-                &format!("Nelze ověřit cíl {}: {error}", path.to_string_lossy()),
-            );
-            false
-        }
+        Ok(_) => Err(format!("Cíl {} již existuje", path.to_string_lossy())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Nelze ověřit cíl {}: {error}", path.to_string_lossy())),
     }
 }
 
+/// Runs a change of files without progress in a thread; a message with an animation appears
+/// when it takes long. The change cannot be stopped halfway, so closing the message only hides
+/// it. No other operation may start until it ends.
+fn run_quietly<T: Send + 'static>(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    text: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&gtk::ApplicationWindow, &Rc<WindowState>, T) + 'static,
+) {
+    if !try_begin_busy(state) {
+        return;
+    }
+    let weak_state = Rc::downgrade(state);
+    let window = window.clone();
+    let text = text.to_owned();
+    glib::spawn_future_local(async move {
+        let result = wait::run(&window, text, Dismiss::Hide, work).await;
+        let Some(state) = weak_state.upgrade() else { return };
+        state.busy.set(false);
+        if let Some(result) = result {
+            then(&window, &state, result);
+        }
+    });
+}
+
+/// Changes one path and places the cursor of the panel on `new_path`.
 fn run_path_mutation(
     window: &gtk::ApplicationWindow,
     state: &Rc<WindowState>,
     panel: Panel,
     new_path: PathBuf,
-    error_title: &'static str,
-    operation: impl FnOnce() -> io::Result<()> + Send + 'static,
+    verb: &str,
+    operation: impl FnOnce() -> Result<(), String> + Send + 'static,
+    then: impl FnOnce(&gtk::ApplicationWindow) + 'static,
 ) {
-    let (sender, receiver) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let result = operation();
-        let _ = sender.send_blocking(result);
-    });
-    let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    glib::spawn_future_local(async move {
-        let Ok(result) = receiver.recv().await else {
-            return;
-        };
-        if let Some(state) = weak_state.upgrade() {
-            state.busy.set(false);
+    let text = format!("{verb} {}…", wait::name(&new_path));
+    run_quietly(window, state, &text, operation, move |window, _, result| match result {
+        Ok(()) => {
+            panel.reload_and_focus(&new_path);
+            then(window);
         }
-        let Some(window) = weak_window.upgrade() else {
-            return;
-        };
-        match result {
-            Ok(()) => panel.reload_and_focus(&new_path),
-            Err(error) => show_error(
-                &window,
-                &format!("{error_title} {}: {error}", new_path.to_string_lossy()),
-            ),
-        }
+        Err(error) => show_error(window, &error),
     });
 }
 
@@ -2403,32 +2417,18 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
             return;
         };
-        if !try_begin_busy(&state) {
-            return;
-        }
-        let (sender, receiver) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let errors = if permanent {
+        let work = move || {
+            if permanent {
                 ops::delete_permanently(paths)
             } else {
                 ops::trash_paths(paths)
-            };
-            let _ = sender.send_blocking(errors);
-        });
-        let weak_state = Rc::downgrade(&state);
-        let weak_window = window.downgrade();
-        glib::spawn_future_local(async move {
-            let Ok(errors) = receiver.recv().await else {
-                return;
-            };
-            if let Some(state) = weak_state.upgrade() {
-                state.busy.set(false);
-                state.left.reload();
-                state.right.reload();
             }
-            if let Some(window) = weak_window.upgrade() {
-                dialogs::show_errors(&window, &errors);
-            }
+        };
+        let text = if permanent { "Mažu" } else { "Přesouvám do koše" };
+        run_quietly(&window, &state, &format!("{text} {what}…"), work, |window, state, errors| {
+            state.left.reload();
+            state.right.reload();
+            dialogs::show_errors(window, &errors);
         });
     });
 }
@@ -2574,7 +2574,12 @@ impl OperationUi {
         let current = gtk::Label::new(None);
         current.set_xalign(0.0);
         current.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        content.append(&current);
+        current.set_hexpand(true);
+        // The bar stands still while a file is being downloaded from the cloud.
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&wait::spinner());
+        row.append(&current);
+        content.append(&row);
         let counters = gtk::Label::new(None);
         counters.set_xalign(0.0);
         content.append(&counters);
@@ -2663,7 +2668,25 @@ impl OperationUi {
         ));
     }
 
-    fn show_conflict(self: &Rc<Self>, conflict: ops::Conflict) {
+    async fn show_conflict(self: &Rc<Self>, conflict: ops::Conflict) {
+        let describe = |path: &Path| match crate::model::stat_entry(path) {
+            Ok(entry) => format!(
+                "{}\n    {}, {}",
+                path.to_string_lossy(),
+                crate::model::format_size(&entry),
+                crate::model::format_time(entry.modified, "%Y-%m-%d %H:%M:%S")
+            ),
+            Err(_) => path.to_string_lossy().into_owned(),
+        };
+        let texts = gio::spawn_blocking(move || (describe(&conflict.source), describe(&conflict.target))).await;
+        let Ok((source, target)) = texts else {
+            let _ = self.replies.send(ConflictAction::Abort);
+            return;
+        };
+        if self.cancel.load(Ordering::Relaxed) {
+            // Cancelled meanwhile, which has already answered the question.
+            return;
+        }
         let dialog = gtk::Window::builder()
             .transient_for(&self.window)
             .modal(true)
@@ -2677,20 +2700,7 @@ impl OperationUi {
         content.set_margin_start(18);
         content.set_margin_end(18);
         dialog.set_child(Some(&content));
-        let describe = |path: &Path| match crate::model::stat_entry(path) {
-            Ok(entry) => format!(
-                "{}\n    {}, {}",
-                path.to_string_lossy(),
-                crate::model::format_size(&entry),
-                crate::model::format_time(entry.modified, "%Y-%m-%d %H:%M:%S")
-            ),
-            Err(_) => path.to_string_lossy().into_owned(),
-        };
-        let message = gtk::Label::new(Some(&format!(
-            "Cíl už existuje.\nZdroj: {}\nCíl: {}",
-            describe(&conflict.source),
-            describe(&conflict.target)
-        )));
+        let message = gtk::Label::new(Some(&format!("Cíl už existuje.\nZdroj: {source}\nCíl: {target}")));
         message.set_wrap(true);
         message.set_selectable(true);
         message.set_xalign(0.0);
@@ -2785,7 +2795,7 @@ fn run_copy_move(
             match event {
                 OpEvent::Preparing { current } => ui.preparing(&current),
                 OpEvent::Progress(progress) => ui.progress(&progress),
-                OpEvent::Conflict(conflict) => ui.show_conflict(conflict),
+                OpEvent::Conflict(conflict) => ui.show_conflict(conflict).await,
                 OpEvent::Finished(result) => {
                     ui.finish();
                     if let Some(state) = weak_state.upgrade() {
@@ -2826,10 +2836,18 @@ fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {
         }
         return;
     }
-    let Some(path) = panel.cursor_path() else {
+    let Some(entry) = panel.cursor_entry() else {
         return;
     };
-    match fs::metadata(&path) {
+    let (path, is_dir) = entry.with_entry(|item| (item.path.clone(), item.is_dir_like()));
+    if is_dir {
+        panel.navigate(&path);
+        return;
+    }
+    let panel = panel.clone();
+    let text = format!("Otevírám {}…", wait::name(&path));
+    let examined = path.clone();
+    wait::then(window, text, move || fs::metadata(&examined), move |window, metadata| match metadata {
         Ok(metadata) if metadata.is_dir() => panel.navigate(&path),
         // Like Salamander, Enter on an archive opens it as a directory (Shift+Enter runs
         // the associated application).
@@ -2848,29 +2866,39 @@ fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {
             window,
             &format!("Nelze otevřít {}: {error}", path.to_string_lossy()),
         ),
-    }
+    });
 }
 
 /// F4 on Windows: the program registered for editing the type, otherwise Notepad.
 #[cfg(windows)]
 fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
-    if crate::sys::shell_execute("edit", path).is_ok() {
-        return;
-    }
-    if let Err(error) = std::process::Command::new("notepad.exe").arg(path).spawn() {
-        show_error(window, &format!("Nelze spustit Poznámkový blok: {error}"));
-    }
+    let path = path.to_path_buf();
+    launch(window, format!("Otevírám {}…", wait::name(&path)), move || {
+        crate::sys::shell_execute("edit", &path).or_else(|_| {
+            let started = std::process::Command::new("notepad.exe").arg(&path).spawn();
+            started.map(drop).map_err(|error| format!("Nelze spustit Poznámkový blok: {error}"))
+        })
+    });
 }
 
 /// Opens a file like a double click in Explorer; an unknown type offers a choice of programs.
 #[cfg(windows)]
 fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
-    if crate::sys::shell_execute("open", &path).is_ok() {
-        return;
-    }
-    if let Err(error) = crate::sys::shell_execute("openas", &path) {
-        show_error(window, &format!("Nelze otevřít {}: {error}", path.to_string_lossy()));
-    }
+    launch(window, format!("Otevírám {}…", wait::name(&path)), move || {
+        crate::sys::shell_execute("open", &path)
+            .or_else(|_| crate::sys::shell_execute("openas", &path))
+            .map_err(|error| format!("Nelze otevřít {}: {error}", path.to_string_lossy()))
+    });
+}
+
+/// Starts a program in a thread; reading it, or the file it opens, may take long.
+fn launch(window: &gtk::ApplicationWindow, text: String, start: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        if let Some(Err(message)) = wait::run(&window, text, Dismiss::Hide, start).await {
+            show_error(&window, &message);
+        }
+    });
 }
 
 /// Opens a file in the desktop's default text editor (F4), falling back to its own type.
@@ -2887,29 +2915,34 @@ fn edit_file(window: &gtk::ApplicationWindow, path: &Path) {
 }
 
 fn open_terminal(window: &gtk::ApplicationWindow, dir: &Path) {
-    if let Err(message) = terminal::launch(dir, None) {
-        show_error(window, &message);
-    }
+    let dir = dir.to_path_buf();
+    launch(window, "Spouštím terminál…".to_owned(), move || terminal::launch(&dir, None));
 }
 
 /// Opens a file in its default application (mimeapps.list via GIO). xdg-open is not used:
 /// on some desktops (e.g. LXQt without qtxdg-tools) it fails with exit status 3.
 #[cfg(not(windows))]
 fn open_file(window: &gtk::ApplicationWindow, path: PathBuf) {
-    let file = gio::File::for_path(&path);
-    let content_type = file
-        .query_info(
-            gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
-            gio::FileQueryInfoFlags::NONE,
-            gio::Cancellable::NONE,
-        )
-        .ok()
-        .and_then(|info| info.content_type())
-        .unwrap_or_else(|| gio::content_type_guess(Some(&path), None).0);
-    match gio::AppInfo::default_for_type(&content_type, false) {
-        Some(app) => launch_app(window, &app, &file),
-        None => choose_app(window, &file, &content_type),
-    }
+    let text = format!("Otevírám {}…", wait::name(&path));
+    let queried = path.clone();
+    let content_type = move || {
+        gio::File::for_path(&queried)
+            .query_info(
+                gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .ok()
+            .and_then(|info| info.content_type())
+            .unwrap_or_else(|| gio::content_type_guess(Some(&queried), None).0)
+    };
+    wait::then(window, text, content_type, move |window, content_type| {
+        let file = gio::File::for_path(&path);
+        match gio::AppInfo::default_for_type(&content_type, false) {
+            Some(app) => launch_app(window, &app, &file),
+            None => choose_app(window, &file, &content_type),
+        }
+    });
 }
 
 #[cfg(not(windows))]

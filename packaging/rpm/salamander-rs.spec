@@ -51,6 +51,11 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Wed Dec 23 2026 Salamander RS contributors - 0.7.6-1
+- Slow disks, network shares and cloud folders no longer freeze the program; a message
+  with an animation says what it waits for
+- Places open at once and are completed as the drives answer
+
 * Wed Dec 23 2026 Salamander RS contributors - 0.7.5-1
 - Button opening places and volumes before the path of each panel
 - Windows: places offer OneDrive folders and synchronized SharePoint libraries

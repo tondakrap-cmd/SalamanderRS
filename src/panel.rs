@@ -23,6 +23,7 @@ use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
 use crate::treemap::{self, Counts, Listed, Node, Scanner};
 use crate::treemap_ui::{SizeMap, Step};
+use crate::wait;
 
 const HISTORY_LIMIT: usize = 64;
 
@@ -96,6 +97,142 @@ impl Location {
     }
 }
 
+/// What a panel is to open. Paths are examined in the loading thread, because even a question
+/// whether a directory exists can take long on a sleeping, network or cloud drive.
+enum Goal {
+    At(Location),
+    Path(PathBuf),
+    /// The first of the paths that can be opened.
+    FirstOf(Vec<PathBuf>),
+}
+
+/// How the panel changes once the directory is read.
+#[derive(Default)]
+struct Arrival {
+    /// Name of the entry to place the cursor on.
+    focus: Option<OsString>,
+    /// Position in the history the user stepped to.
+    history: Option<usize>,
+    /// An automatic refresh: errors are not reported and waiting for it is not announced.
+    quiet: bool,
+}
+
+struct LoadError {
+    message: String,
+    /// Nearest existing parent when the directory itself no longer exists.
+    parent: Option<PathBuf>,
+}
+
+/// Finds out what `candidate` is (blocking).
+fn resolve(candidate: &Path) -> Result<Location, String> {
+    let fail = |path: &Path, error: &dyn std::fmt::Display| {
+        format!("Nelze číst adresář {}: {error}", path.to_string_lossy())
+    };
+    match portable::canonicalize(candidate) {
+        Ok(path) if path.is_dir() => Ok(Location::Dir(path)),
+        Ok(path) if path.is_file() && archive::looks_like_archive(&path) => Ok(Location::Archive {
+            archive: path,
+            inner: PathBuf::new(),
+        }),
+        Ok(path) => Err(fail(&path, &"není adresář")),
+        // A path inside an archive, e.g. typed into the path entry or from history.
+        Err(error) => match archive::split_virtual(candidate) {
+            Some((file, inner)) => Ok(Location::Archive {
+                archive: portable::canonicalize(&file).unwrap_or(file),
+                inner: normalize_inner(&inner),
+            }),
+            None => Err(fail(candidate, &error)),
+        },
+    }
+}
+
+/// Finds and reads the directory (blocking).
+fn read_goal(goal: Goal, show_hidden: bool) -> Result<(Location, DirectoryListing), LoadError> {
+    let location = match goal {
+        Goal::At(location) => Ok(location),
+        Goal::Path(path) => resolve(&path),
+        Goal::FirstOf(paths) => {
+            let mut result = Err(String::new());
+            for path in paths {
+                result = resolve(&path);
+                if result.is_ok() {
+                    break;
+                }
+            }
+            result
+        }
+    }
+    .map_err(|message| LoadError { message, parent: None })?;
+    let listing = match &location {
+        Location::Dir(dir) => read_directory(dir, show_hidden),
+        Location::Archive { archive, inner } => read_archive_directory(archive, inner, show_hidden),
+        Location::Remote { id, path } => crate::remote::read_directory(id, path, show_hidden),
+    };
+    match listing {
+        Ok(listing) => Ok((location, listing)),
+        Err(error) => Err(LoadError {
+            message: format!("Nelze číst adresář {}: {error}", location.display().to_string_lossy()),
+            parent: match &location {
+                Location::Dir(dir) if !dir.is_dir() => {
+                    dir.ancestors().skip(1).find(|parent| parent.is_dir()).map(Path::to_path_buf)
+                }
+                _ => None,
+            },
+        }),
+    }
+}
+
+/// Message over the list while a directory takes long to open.
+struct WaitingCard {
+    root: gtk::Box,
+    spinner: gtk::Spinner,
+    label: gtk::Label,
+    cancel: gtk::Button,
+}
+
+impl WaitingCard {
+    fn new() -> WaitingCard {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        root.add_css_class("waiting-card");
+        root.set_halign(gtk::Align::Center);
+        root.set_valign(gtk::Align::Center);
+        root.set_margin_start(12);
+        root.set_margin_end(12);
+        root.set_visible(false);
+        let spinner = gtk::Spinner::new();
+        spinner.set_size_request(24, 24);
+        let texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_max_width_chars(44);
+        let detail = gtk::Label::new(Some("Čekám na odpověď disku, sítě nebo cloudu"));
+        detail.set_xalign(0.0);
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        detail.add_css_class("dim-label");
+        detail.add_css_class("caption");
+        texts.append(&label);
+        texts.append(&detail);
+        let cancel = gtk::Button::with_label("Zrušit");
+        cancel.set_tooltip_text(Some("Zůstat, kde jsem (Esc)"));
+        cancel.set_focus_on_click(false);
+        cancel.set_valign(gtk::Align::Center);
+        root.append(&spinner);
+        root.append(&texts);
+        root.append(&cancel);
+        WaitingCard { root, spinner, label, cancel }
+    }
+
+    /// Shows what is awaited, or hides the message.
+    fn show(&self, target: Option<&str>) {
+        if let Some(target) = target {
+            self.label.set_text(&format!("Otevírám {target}…"));
+        }
+        self.spinner.set_spinning(target.is_some());
+        self.root.set_visible(target.is_some());
+    }
+}
+
 /// Drops `.` and resolves `..` lexically inside an archive.
 fn normalize_inner(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
@@ -123,7 +260,6 @@ struct PanelState {
     pending_cursor: Option<(PathBuf, PathBuf)>,
     history: Vec<PathBuf>,
     history_pos: usize,
-    pending_history: Option<usize>,
     quick_search: String,
     monitor: Option<gio::FileMonitor>,
     monitored_dir: Option<PathBuf>,
@@ -230,6 +366,7 @@ pub struct Panel {
     /// The list with its labels, and the size map of the other panel.
     pages: gtk::Stack,
     map_page: Rc<MapPage>,
+    waiting: Rc<WaitingCard>,
     view: gtk::ColumnView,
     store: gio::ListStore,
     sorted: gtk::SortListModel,
@@ -246,6 +383,7 @@ struct WeakPanel {
     path_entry: glib::WeakRef<gtk::Entry>,
     pages: glib::WeakRef<gtk::Stack>,
     map_page: Weak<MapPage>,
+    waiting: Weak<WaitingCard>,
     view: glib::WeakRef<gtk::ColumnView>,
     store: glib::WeakRef<gio::ListStore>,
     sorted: glib::WeakRef<gtk::SortListModel>,
@@ -264,6 +402,7 @@ impl WeakPanel {
             path_entry: self.path_entry.upgrade()?,
             pages: self.pages.upgrade()?,
             map_page: self.map_page.upgrade()?,
+            waiting: self.waiting.upgrade()?,
             view: self.view.upgrade()?,
             store: self.store.upgrade()?,
             sorted: self.sorted.upgrade()?,
@@ -299,7 +438,18 @@ struct Totals {
 }
 
 impl Panel {
-    pub fn new(start_dir: &Path, show_hidden: bool, show_parent_entry: bool) -> Panel {
+    /// Opens `requested` (or the directory it lies in), otherwise the directory `saved` from
+    /// the last run, otherwise the home directory.
+    pub fn new(requested: Option<&Path>, saved: Option<&Path>, show_hidden: bool, show_parent_entry: bool) -> Panel {
+        let home = portable::home_dir().unwrap_or_else(portable::root_dir);
+        let candidates: Vec<PathBuf> = [requested, requested.and_then(Path::parent), saved, Some(&home)]
+            .into_iter()
+            .flatten()
+            .map(Path::to_path_buf)
+            .chain([portable::root_dir()])
+            .collect();
+        // Shown (and saved again) until something is opened.
+        let start_dir = saved.unwrap_or(&home);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.set_margin_top(6);
         root.set_margin_bottom(4);
@@ -430,7 +580,11 @@ impl Panel {
         scrolled.set_vexpand(true);
         scrolled.set_hexpand(true);
         scrolled.set_child(Some(&view));
-        page.append(&scrolled);
+        let waiting = Rc::new(WaitingCard::new());
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&scrolled));
+        overlay.add_overlay(&waiting.root);
+        page.append(&overlay);
         let (info_label, status_label) = bottom_labels();
         page.append(&info_label);
         page.append(&status_label);
@@ -447,6 +601,7 @@ impl Panel {
             path_entry,
             pages,
             map_page: Rc::new(map_page),
+            waiting,
             view,
             store,
             sorted,
@@ -471,7 +626,6 @@ impl Panel {
                 pending_cursor: None,
                 history: Vec::new(),
                 history_pos: 0,
-                pending_history: None,
                 quick_search: String::new(),
                 monitor: None,
                 monitored_dir: None,
@@ -487,6 +641,13 @@ impl Panel {
                 let requested = PathBuf::from(panel.path_entry.text());
                 panel.navigate(&requested);
                 panel.focus();
+            }
+        });
+
+        let weak = panel.downgrade();
+        panel.waiting.cancel.connect_clicked(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.cancel_loading();
             }
         });
 
@@ -523,7 +684,7 @@ impl Panel {
             .view
             .sort_by_column(Some(&panel.columns.name), gtk::SortType::Ascending);
 
-        panel.load(Location::Dir(start_dir.to_path_buf()), show_hidden, false);
+        panel.load(Goal::FirstOf(candidates), Arrival::default());
         panel
     }
 
@@ -714,8 +875,7 @@ impl Panel {
             .then(|| self.state.borrow().history.get(position + 1).cloned())
             .flatten()
             .filter(|next| next.parent() == Some(dir.as_path()));
-        self.state.borrow_mut().pending_history = Some(position);
-        self.navigate_and_focus(&dir, focus.as_deref());
+        self.open(&dir, focus.as_deref(), Some(position));
     }
 
     pub fn cursor_path(&self) -> Option<PathBuf> {
@@ -778,11 +938,14 @@ impl Panel {
     }
 
     pub fn reload(&self) {
-        let (location, show_hidden) = {
-            let state = self.state.borrow();
-            (state.location.clone(), state.show_hidden)
-        };
-        self.load(location, show_hidden, false);
+        let location = self.location();
+        if self.state.borrow().loading.as_ref().is_some_and(|target| *target != location) {
+            // The user is on the way to another directory; this one is refreshed only if they
+            // do not get there.
+            self.schedule_refresh();
+            return;
+        }
+        self.load(Goal::At(location), Arrival::default());
     }
 
     pub fn reload_and_focus(&self, path: &Path) {
@@ -804,72 +967,53 @@ impl Panel {
 
     /// Opens `requested` and places the cursor on `focus` (a path inside it) when present.
     pub fn navigate_and_focus(&self, requested: &Path, focus: Option<&Path>) {
+        self.open(requested, focus, None);
+    }
+
+    fn open(&self, requested: &Path, focus: Option<&Path>, history: Option<usize>) {
         self.state.borrow_mut().pending_cursor = None;
         self.quick_search_end();
+        let candidate = self.resolve_path(requested);
 
         // Remote locations: internal virtual paths or typed `sftp://user@host/path`.
         let typed = requested.to_string_lossy();
-        if typed.starts_with(crate::remote::SCHEME) || self.remote().is_some() && !requested.is_absolute() {
-            let candidate = self.resolve_path(requested);
+        let goal = if typed.starts_with(crate::remote::SCHEME) || self.remote().is_some() && !requested.is_absolute() {
             let remote = crate::remote::split_virtual(&candidate)
                 .filter(|(id, _)| crate::remote::conn::get(id).is_some())
                 .or_else(|| crate::remote::resolve_typed(&typed));
             let Some((id, path)) = remote else {
-                self.fail_navigation(&format!("Server {typed} není připojen"));
+                self.stop_loading();
+                self.show_message(&format!("Server {typed} není připojen"));
                 return;
             };
-            let location = Location::Remote { id, path };
-            if let Some(name) = focus.and_then(Path::file_name) {
-                let display = location.display();
-                self.state.borrow_mut().pending_cursor = Some((display.clone(), display.join(name)));
-            }
-            let show_hidden = self.state.borrow().show_hidden;
-            self.load(location, show_hidden, false);
-            return;
-        }
-        let candidate = self.resolve_path(requested);
-        let location = match portable::canonicalize(&candidate) {
-            Ok(path) if path.is_dir() => Location::Dir(path),
-            Ok(path) if path.is_file() && archive::looks_like_archive(&path) => Location::Archive {
-                archive: path,
-                inner: PathBuf::new(),
-            },
-            Ok(path) => {
-                self.fail_navigation(&format!(
-                    "Nelze číst adresář {}: není adresář",
-                    path.to_string_lossy()
-                ));
-                return;
-            }
-            Err(error) => match archive::split_virtual(&candidate) {
-                // A path inside an archive, e.g. typed into the path entry or from history.
-                Some((file, inner)) => Location::Archive {
-                    archive: portable::canonicalize(&file).unwrap_or(file),
-                    inner: normalize_inner(&inner),
-                },
-                None => {
-                    self.fail_navigation(&format!(
-                        "Nelze číst adresář {}: {error}",
-                        candidate.to_string_lossy()
-                    ));
-                    return;
-                }
-            },
+            Goal::At(Location::Remote { id, path })
+        } else {
+            Goal::Path(candidate)
         };
-
-        if let Some(name) = focus.and_then(Path::file_name) {
-            let display = location.display();
-            self.state.borrow_mut().pending_cursor = Some((display.clone(), display.join(name)));
-        }
-        let show_hidden = self.state.borrow().show_hidden;
-        self.load(location, show_hidden, false);
+        let focus = focus.and_then(Path::file_name).map(OsString::from);
+        self.load(goal, Arrival { focus, history, quiet: false });
     }
 
-    fn fail_navigation(&self, message: &str) {
-        self.state.borrow_mut().pending_history = None;
-        self.invalidate_loads();
+    /// A directory is being opened for so long that the panel says so.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.root.is_visible()
+    }
+
+    /// Gives up opening a directory and stays in the current one.
+    pub fn cancel_loading(&self) {
+        self.stop_loading();
+        if self.store.n_items() == 0 {
+            self.status_label.set_text("Otevření zrušeno; Ctrl+R to zkusí znovu");
+        }
+    }
+
+    /// Forgets the load in flight; its thread ends by itself.
+    fn stop_loading(&self) {
+        let generation = self.state.borrow().generation.get().wrapping_add(1);
+        self.state.borrow().generation.set(generation);
+        self.state.borrow_mut().loading = None;
+        self.waiting.show(None);
         self.restore_path_entry();
-        self.show_message(message);
     }
 
     pub fn clear_marks(&self) {
@@ -1428,6 +1572,7 @@ impl Panel {
             path_entry: self.path_entry.downgrade(),
             pages: self.pages.downgrade(),
             map_page: Rc::downgrade(&self.map_page),
+            waiting: Rc::downgrade(&self.waiting),
             view: self.view.downgrade(),
             store: self.store.downgrade(),
             sorted: self.sorted.downgrade(),
@@ -1439,30 +1584,51 @@ impl Panel {
         }
     }
 
-    fn load(&self, location: Location, show_hidden: bool, quiet: bool) {
-        let generation = self.state.borrow().generation.get().wrapping_add(1);
-        self.state.borrow().generation.set(generation);
-        self.state.borrow_mut().loading = Some(location.clone());
-        self.path_entry.set_text(&location.entry_text());
+    fn load(&self, goal: Goal, arrival: Arrival) {
+        let target = match &goal {
+            Goal::At(location) => location.clone(),
+            Goal::Path(path) => Location::Dir(path.clone()),
+            Goal::FirstOf(paths) => Location::Dir(paths[0].clone()),
+        };
+        let target_text = target.entry_text();
+        let (generation, show_hidden) = {
+            let mut state = self.state.borrow_mut();
+            state.generation.set(state.generation.get().wrapping_add(1));
+            state.loading = Some(target);
+            (state.generation.get(), state.show_hidden)
+        };
+        self.path_entry.set_text(&target_text);
 
         let (sender, receiver) = async_channel::bounded(1);
-        let worker_location = location.clone();
         std::thread::spawn(move || {
-            let result = match &worker_location {
-                Location::Dir(dir) => read_directory(dir, show_hidden),
-                Location::Archive { archive, inner } => {
-                    read_archive_directory(archive, inner, show_hidden)
-                }
-                Location::Remote { id, path } => crate::remote::read_directory(id, path, show_hidden),
-            };
-            let _ = sender.send_blocking((generation, worker_location, result));
+            let _ = sender.send_blocking(read_goal(goal, show_hidden));
         });
+
+        if self.is_waiting() {
+            self.waiting.show(Some(&target_text));
+        } else if !arrival.quiet {
+            let weak = self.downgrade();
+            glib::timeout_add_local_once(wait::NOTICE_DELAY, move || {
+                if let Some(panel) = weak.upgrade() {
+                    let current = {
+                        let state = panel.state.borrow();
+                        state.loading.is_some() && state.generation.get() == generation
+                    };
+                    if current {
+                        panel.waiting.show(Some(&target_text));
+                    }
+                }
+            });
+        }
 
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let Ok((generation, location, result)) = receiver.recv().await else {
-                return;
-            };
+            let result = receiver.recv().await.unwrap_or_else(|_| {
+                Err(LoadError {
+                    message: "Čtení adresáře selhalo".to_owned(),
+                    parent: None,
+                })
+            });
             let Some(panel) = weak.upgrade() else {
                 return;
             };
@@ -1470,33 +1636,31 @@ impl Panel {
                 return;
             }
             panel.state.borrow_mut().loading = None;
+            panel.waiting.show(None);
             match result {
-                Ok(listing) => panel.apply_listing(location, listing, quiet),
-                Err(error) => {
-                    panel.state.borrow_mut().pending_history = None;
-                    panel.restore_path_entry();
-                    // The shown directory was deleted or unmounted: go to the nearest
-                    // existing parent instead of showing entries that no longer exist.
-                    if let Location::Dir(dir) = &location {
-                        if quiet && panel.state.borrow().location == location && !dir.is_dir() {
-                            if let Some(parent) = dir.ancestors().skip(1).find(|parent| parent.is_dir()) {
-                                panel.navigate(parent);
-                            }
-                            return;
-                        }
+                Ok((location, listing)) => {
+                    if let Some(name) = arrival.focus {
+                        let dir = location.display();
+                        let path = dir.join(name);
+                        panel.state.borrow_mut().pending_cursor = Some((dir, path));
                     }
-                    if !quiet {
-                        panel.show_message(&format!(
-                            "Nelze číst adresář {}: {error}",
-                            location.display().to_string_lossy()
-                        ));
+                    panel.apply_listing(location, listing, arrival.history, arrival.quiet);
+                }
+                Err(error) => {
+                    panel.restore_path_entry();
+                    if !arrival.quiet {
+                        panel.show_message(&error.message);
+                    } else if let Some(parent) = error.parent {
+                        // The shown directory was deleted or unmounted: go to the nearest
+                        // existing parent instead of showing entries that no longer exist.
+                        panel.navigate(&parent);
                     }
                 }
             }
         });
     }
 
-    fn apply_listing(&self, location: Location, listing: DirectoryListing, quiet: bool) {
+    fn apply_listing(&self, location: Location, listing: DirectoryListing, history: Option<usize>, quiet: bool) {
         let same_directory = self.state.borrow().location == location;
         let dir = location.display();
         // Replacing the rows destroys the focused row widget, so remember whether the list
@@ -1547,7 +1711,7 @@ impl Panel {
             state.location = location.clone();
             state.disk_space = listing.disk_space;
             state.note = listing.note.clone();
-            match state.pending_history.take() {
+            match history {
                 Some(position) => state.history_pos = position,
                 None => {
                     if state.history.get(state.history_pos) != Some(&dir) {
@@ -1675,12 +1839,13 @@ impl Panel {
         let weak = self.downgrade();
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
             if let Some(panel) = weak.upgrade() {
-                let (location, show_hidden) = {
-                    let mut state = panel.state.borrow_mut();
-                    state.refresh_pending = false;
-                    (state.location.clone(), state.show_hidden)
-                };
-                panel.load(location, show_hidden, true);
+                panel.state.borrow_mut().refresh_pending = false;
+                if panel.state.borrow().loading.is_some() {
+                    // The refresh must not stop the directory being opened.
+                    panel.schedule_refresh();
+                } else {
+                    panel.load(Goal::At(panel.location()), Arrival { quiet: true, ..Arrival::default() });
+                }
             }
         });
     }
@@ -1779,12 +1944,6 @@ impl Panel {
                 .and_then(|item| item.downcast::<EntryObject>().ok())
                 .is_some_and(|entry| entry.with_entry(|entry| entry.path == path))
         })
-    }
-
-    fn invalidate_loads(&self) {
-        let generation = self.state.borrow().generation.get().wrapping_add(1);
-        self.state.borrow().generation.set(generation);
-        self.state.borrow_mut().loading = None;
     }
 
     fn restore_path_entry(&self) {

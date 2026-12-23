@@ -263,7 +263,6 @@ pub fn info(parent: &gtk::ApplicationWindow, title: &str, text: &str) {
 pub struct Progress {
     pub window: gtk::Window,
     label: gtk::Label,
-    bar: gtk::ProgressBar,
 }
 
 impl Progress {
@@ -285,13 +284,21 @@ impl Progress {
             on_cancel();
             gtk::glib::Propagation::Stop
         });
+        // The bar moves on its own: the work may be waiting for a drive and report nothing.
+        let weak_bar = bar.downgrade();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let Some(bar) = weak_bar.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            bar.pulse();
+            gtk::glib::ControlFlow::Continue
+        });
         window.present();
-        Progress { window, label, bar }
+        Progress { window, label }
     }
 
     pub fn update(&self, text: &str) {
         self.label.set_text(text);
-        self.bar.pulse();
     }
 
     pub fn finish(&self) {

@@ -23,6 +23,7 @@ struct FindUi {
     start_button: gtk::Button,
     stop_button: gtk::Button,
     status: gtk::Label,
+    spinner: gtk::Spinner,
     results: gtk::StringList,
     selection: gtk::SingleSelection,
     cancel: RefCell<Option<Arc<AtomicBool>>>,
@@ -114,7 +115,11 @@ pub fn open(
     let status = gtk::Label::new(Some("Zadejte kritéria a stiskněte Hledat."));
     status.set_xalign(0.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    content.append(&status);
+    let spinner = gtk::Spinner::new();
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status_row.append(&spinner);
+    status_row.append(&status);
+    content.append(&status_row);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
@@ -145,6 +150,7 @@ pub fn open(
         start_button,
         stop_button,
         status,
+        spinner,
         results,
         selection,
         cancel: RefCell::new(None),
@@ -254,11 +260,6 @@ impl FindUi {
             return;
         }
         let root = PathBuf::from(self.root_entry.text().as_str());
-        if !root.is_dir() {
-            self.status
-                .set_text(&format!("{} není adresář", root.to_string_lossy()));
-            return;
-        }
         let query = Query {
             root,
             mask: Mask::parse(&self.mask_entry.text()),
@@ -271,11 +272,17 @@ impl FindUi {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel.borrow_mut() = Some(Arc::clone(&cancel));
         self.running.set(true);
+        self.status.set_text("Prohledávám…");
+        self.spinner.set_spinning(true);
         self.start_button.set_sensitive(false);
         self.stop_button.set_sensitive(true);
 
-        let (sender, receiver) = async_channel::bounded::<Vec<FindEvent>>(16);
+        let (sender, receiver) = async_channel::bounded::<Result<Vec<FindEvent>, String>>(16);
         std::thread::spawn(move || {
+            if !query.root.is_dir() {
+                let _ = sender.send_blocking(Err(format!("{} není adresář", query.root.to_string_lossy())));
+                return;
+            }
             // Batch events so a fast name search does not flood the main loop.
             let mut batch = Vec::new();
             let mut last_flush = std::time::Instant::now();
@@ -284,7 +291,7 @@ impl FindUi {
                 batch.push(event);
                 if finished || batch.len() >= 200 || last_flush.elapsed().as_millis() >= 100 {
                     last_flush = std::time::Instant::now();
-                    return sender.send_blocking(std::mem::take(&mut batch)).is_ok();
+                    return sender.send_blocking(Ok(std::mem::take(&mut batch))).is_ok();
                 }
                 true
             });
@@ -295,6 +302,14 @@ impl FindUi {
             while let Ok(events) = receiver.recv().await {
                 let Some(ui) = weak.upgrade() else {
                     return;
+                };
+                let events = match events {
+                    Ok(events) => events,
+                    Err(message) => {
+                        ui.status.set_text(&message);
+                        ui.finish();
+                        return;
+                    }
                 };
                 let mut found: Vec<String> = Vec::new();
                 for event in events {
@@ -317,9 +332,7 @@ impl FindUi {
                                 text.push_str(&format!(", nečitelných položek: {errors}"));
                             }
                             ui.status.set_text(&text);
-                            ui.running.set(false);
-                            ui.start_button.set_sensitive(true);
-                            ui.stop_button.set_sensitive(false);
+                            ui.finish();
                         }
                     }
                 }
@@ -329,6 +342,13 @@ impl FindUi {
                 }
             }
         });
+    }
+
+    fn finish(&self) {
+        self.running.set(false);
+        self.spinner.set_spinning(false);
+        self.start_button.set_sensitive(true);
+        self.stop_button.set_sensitive(false);
     }
 
     fn stop(&self) {

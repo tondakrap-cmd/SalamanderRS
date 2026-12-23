@@ -1,7 +1,7 @@
 //! "Extended" tab of the properties dialog on Linux: file system flags (chattr), POSIX ACL
 //! and extended attributes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -69,7 +69,40 @@ fn note(text: &str) -> gtk::Label {
 }
 
 /// "Extended" tab: filesystem flags (chattr), POSIX ACL and extended attributes.
-pub fn build_extended_page(notebook: &gtk::Notebook, window: &gtk::Window, entry: &FileEntry) -> Rc<ExtendedPage> {
+/// What the page shows, read in advance outside of the main thread.
+pub struct Extended {
+    pub flags: std::io::Result<u32>,
+    acl: std::io::Result<String>,
+}
+
+impl Extended {
+    pub fn read(path: &Path) -> Extended {
+        Extended {
+            flags: xattr::get_flags(path),
+            acl: xattr::read_acl_text(path),
+        }
+    }
+}
+
+/// Names and values of the extended attributes except for the ACL (blocking).
+fn read_attributes(path: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let names = xattr::list(path)?;
+    let named = |name: String| {
+        let value = xattr::get(path, &name)
+            .map(|value| value.map(|value| xattr::format_value(&value)).unwrap_or_default())
+            .unwrap_or_else(|error| format!("<{error}>"));
+        (name, value)
+    };
+    let shown = names.into_iter().filter(|name| name != xattr::ACL_ACCESS && name != xattr::ACL_DEFAULT);
+    Ok(shown.map(named).collect())
+}
+
+pub fn build_extended_page(
+    notebook: &gtk::Notebook,
+    window: &gtk::Window,
+    entry: &FileEntry,
+    extended: Extended,
+) -> Rc<ExtendedPage> {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
     page.set_margin_top(12);
     page.set_margin_bottom(12);
@@ -99,7 +132,7 @@ pub fn build_extended_page(notebook: &gtk::Notebook, window: &gtk::Window, entry
 
     // ---- chattr ----
     page.append(&section_heading("Atributy souborového systému (chattr)"));
-    let flags = match xattr::get_flags(&entry.path) {
+    let flags = match extended.flags {
         Ok(current) => {
             let grid = gtk::Grid::new();
             grid.set_row_spacing(4);
@@ -132,7 +165,7 @@ pub fn build_extended_page(notebook: &gtk::Notebook, window: &gtk::Window, entry
 
     // ---- ACL ----
     page.append(&section_heading("Seznam řízení přístupu (POSIX ACL)"));
-    let acl = match xattr::read_acl_text(&entry.path) {
+    let acl = match extended.acl {
         Ok(text) => {
             let view = gtk::TextView::new();
             view.set_monospace(true);
@@ -219,31 +252,30 @@ pub fn build_extended_page(notebook: &gtk::Notebook, window: &gtk::Window, entry
         let status = status.downgrade();
         let path = path.clone();
         Rc::new(move || {
-            let (Some(list), Some(status)) = (list.upgrade(), status.upgrade()) else {
-                return;
-            };
-            list.remove_all();
-            match xattr::list(&path) {
-                Ok(names) => {
-                    let names: Vec<String> = names
-                        .into_iter()
-                        .filter(|name| name != xattr::ACL_ACCESS && name != xattr::ACL_DEFAULT)
-                        .collect();
-                    for name in &names {
-                        let value = xattr::get(&path, name)
-                            .map(|value| value.map(|value| xattr::format_value(&value)).unwrap_or_default())
-                            .unwrap_or_else(|error| format!("<{error}>"));
-                        let label = gtk::Label::new(Some(&format!("{name} = {value}")));
-                        label.set_xalign(0.0);
-                        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                        label.set_margin_start(4);
-                        label.set_widget_name(name);
-                        list.append(&label);
+            let (list, status, path) = (list.clone(), status.clone(), path.clone());
+            gtk::glib::spawn_future_local(async move {
+                let Ok(attributes) = gtk::gio::spawn_blocking(move || read_attributes(&path)).await else {
+                    return;
+                };
+                let (Some(list), Some(status)) = (list.upgrade(), status.upgrade()) else {
+                    return;
+                };
+                list.remove_all();
+                match attributes {
+                    Ok(attributes) => {
+                        for (name, value) in &attributes {
+                            let label = gtk::Label::new(Some(&format!("{name} = {value}")));
+                            label.set_xalign(0.0);
+                            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                            label.set_margin_start(4);
+                            label.set_widget_name(name);
+                            list.append(&label);
+                        }
+                        status.set_text(if attributes.is_empty() { "Žádné rozšířené atributy." } else { "" });
                     }
-                    status.set_text(if names.is_empty() { "Žádné rozšířené atributy." } else { "" });
+                    Err(error) => status.set_text(&format!("Nelze načíst: {error}")),
                 }
-                Err(error) => status.set_text(&format!("Nelze načíst: {error}")),
-            }
+            });
         })
     };
     refresh();

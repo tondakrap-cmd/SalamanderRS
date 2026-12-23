@@ -70,6 +70,8 @@ mod vault;
 #[cfg(feature = "gui")]
 mod viewer;
 #[cfg(feature = "gui")]
+mod wait;
+#[cfg(feature = "gui")]
 mod window;
 
 #[cfg(feature = "gui")]

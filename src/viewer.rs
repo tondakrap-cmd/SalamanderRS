@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
@@ -8,6 +8,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::format_bytes;
+use crate::wait;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HEX_BYTES: usize = 64 * 1024;
@@ -18,35 +19,36 @@ struct Rendered {
 }
 
 struct ViewerState {
-    data: RefCell<Vec<u8>>,
+    data: Vec<u8>,
     hex: Cell<bool>,
     file_size: u64,
+}
+
+/// Reads the beginning of a regular file and its size (blocking; a file in the cloud may have
+/// to be downloaded first).
+fn read_file(path: &Path) -> Result<(u64, Vec<u8>), String> {
+    let name = path.to_string_lossy();
+    let metadata = fs::metadata(path).map_err(|error| format!("Nelze otevřít {name}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Nelze prohlédnout {name}: není běžný soubor"));
+    }
+    let data = File::open(path).and_then(read_limited).map_err(|error| format!("Nelze přečíst {name}: {error}"))?;
+    Ok((metadata.len(), data))
 }
 
 /// Opens the internal viewer. Keys: Esc closes, Ctrl+F/F7 search, F3/Shift+F3 next/previous,
 /// H toggles text/hex, W toggles line wrapping.
 pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
-    let file_size = match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(_) => {
-            show_error(
-                parent,
-                &format!(
-                    "Nelze prohlédnout {}: není běžný soubor",
-                    path.to_string_lossy()
-                ),
-            );
-            return;
-        }
-        Err(error) => {
-            show_error(
-                parent,
-                &format!("Nelze otevřít {}: {error}", path.to_string_lossy()),
-            );
-            return;
-        }
-    };
+    let path = path.to_path_buf();
+    let read_path = path.clone();
+    let text = format!("Načítám {}…", wait::name(&path));
+    wait::then(parent, text, move || read_file(&read_path), move |parent, result| match result {
+        Ok((file_size, data)) => show(parent, &path, file_size, data),
+        Err(message) => show_error(parent, &message),
+    });
+}
 
+fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<u8>) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(false)
@@ -85,13 +87,13 @@ pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
     scrolled.set_child(Some(&text_view));
     content.append(&scrolled);
 
-    let status = gtk::Label::new(Some("Načítám…"));
+    let status = gtk::Label::new(None);
     status.set_xalign(0.0);
     content.append(&status);
     window.set_child(Some(&content));
 
     let state = Rc::new(ViewerState {
-        data: RefCell::new(Vec::new()),
+        data,
         hex: Cell::new(false),
         file_size,
     });
@@ -107,14 +109,14 @@ pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
             else {
                 return;
             };
-            let data = state.data.borrow();
+            let data = &state.data;
             let rendered = if state.hex.get() {
                 Rendered {
                     text: hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]),
                     status: "Hexadecimální výpis",
                 }
             } else {
-                render_content(&data)
+                render_content(data)
             };
             buffer.set_text(&rendered.text);
             buffer.place_cursor(&buffer.start_iter());
@@ -248,44 +250,8 @@ pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
     }
     window.add_controller(keys);
 
-    let path = path.to_path_buf();
-    let error_path = path.clone();
-    let (sender, receiver) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let result = File::open(&path).and_then(read_limited);
-        let _ = sender.send_blocking(result);
-    });
-
-    let weak_window = window.downgrade();
-    let weak_parent = parent.downgrade();
-    glib::spawn_future_local(async move {
-        let Ok(result) = receiver.recv().await else {
-            return;
-        };
-        let Some(window) = weak_window.upgrade() else {
-            return;
-        };
-        match result {
-            Ok(data) => {
-                // Text mode falls back to a hex dump by itself for binary data.
-                *state.data.borrow_mut() = data;
-                render();
-            }
-            Err(error) => {
-                window.close();
-                if let Some(parent) = weak_parent.upgrade() {
-                    show_error(
-                        &parent,
-                        &format!(
-                            "Nelze přečíst {}: {error}",
-                            error_path.to_string_lossy()
-                        ),
-                    );
-                }
-            }
-        }
-    });
-
+    // Text mode falls back to a hex dump by itself for binary data.
+    render();
     window.present();
     text_view.grab_focus();
 }

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
     SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Registry::{
@@ -21,7 +21,10 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::cloud;
@@ -83,6 +86,8 @@ pub struct DiskSpace {
 }
 
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
+    // An empty card reader must not make Windows ask for a disk.
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) };
     let mut space = DiskSpace { available: 0, total: 0 };
     let ok = unsafe {
         GetDiskFreeSpaceExW(
@@ -95,53 +100,46 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     (ok != 0).then_some(space)
 }
 
-pub struct Drive {
-    pub root: PathBuf,
-    pub label: String,
-    pub icon: &'static str,
-}
-
-/// Drives with their volume names. An empty card reader or DVD drive has no name, and
-/// Windows must not ask the user to insert a disk.
-pub fn drives() -> Vec<Drive> {
-    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) };
+/// Roots of all drives; does not touch the drives themselves.
+pub fn drives() -> Vec<PathBuf> {
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8)
         .filter(|index| mask & (1 << index) != 0)
-        .map(|index| {
-            let letter = char::from(b'A' + index);
-            let root = format!("{letter}:\\");
-            let root_wide = wide(OsStr::new(&root));
-            let (kind, icon) = match unsafe { GetDriveTypeW(root_wide.as_ptr()) } {
-                2 => ("Vyměnitelný disk", "drive-removable-media-symbolic"),
-                4 => ("Síťový disk", "folder-remote-symbolic"),
-                5 => ("Optická mechanika", "media-optical-symbolic"),
-                _ => ("Místní disk", "drive-harddisk-symbolic"),
-            };
-            let mut name = [0u16; 261];
-            let named = kind != "Síťový disk"
-                && unsafe {
-                    GetVolumeInformationW(
-                        root_wide.as_ptr(),
-                        name.as_mut_ptr(),
-                        name.len() as u32,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                } != 0;
-            let length = name.iter().position(|unit| *unit == 0).unwrap_or(0);
-            let name = OsString::from_wide(&name[..length]).to_string_lossy().into_owned();
-            let name = if named && !name.is_empty() { name } else { kind.to_owned() };
-            Drive {
-                root: PathBuf::from(root),
-                label: format!("{name} ({letter}:)"),
-                icon,
-            }
-        })
+        .map(|index| PathBuf::from(format!("{}:\\", char::from(b'A' + index))))
         .collect()
+}
+
+/// Name and icon of a drive. A sleeping or network drive may take long to answer.
+pub fn describe_drive(root: &Path) -> (String, &'static str) {
+    // An empty card reader or DVD drive has no name, and Windows must not ask the user to
+    // insert a disk.
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) };
+    let root_wide = wide(root.as_os_str());
+    let (kind, icon) = match unsafe { GetDriveTypeW(root_wide.as_ptr()) } {
+        2 => ("Vyměnitelný disk", "drive-removable-media-symbolic"),
+        4 => ("Síťový disk", "folder-remote-symbolic"),
+        5 => ("Optická mechanika", "media-optical-symbolic"),
+        _ => ("Místní disk", "drive-harddisk-symbolic"),
+    };
+    let mut name = [0u16; 261];
+    let named = kind != "Síťový disk"
+        && unsafe {
+            GetVolumeInformationW(
+                root_wide.as_ptr(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0;
+    let length = name.iter().position(|unit| *unit == 0).unwrap_or(0);
+    let name = OsString::from_wide(&name[..length]).to_string_lossy().into_owned();
+    let name = if named && !name.is_empty() { name } else { kind.to_owned() };
+    let letter = root.to_string_lossy();
+    (format!("{name} ({})", letter.trim_end_matches('\\')), icon)
 }
 
 /// A registry key of the current user, open for reading.
@@ -232,7 +230,7 @@ pub fn cloud_folders() -> cloud::Folders {
     for variable in ["OneDriveConsumer", "OneDriveCommercial", "OneDrive"] {
         sources.accounts.extend(std::env::var_os(variable).map(PathBuf::from));
     }
-    cloud::folders(sources, Path::is_dir)
+    cloud::folders(sources)
 }
 
 fn cloud_sources(software: &str) -> cloud::Sources {
@@ -309,21 +307,36 @@ pub fn format_attributes(attributes: u32) -> String {
         .collect()
 }
 
-/// Runs `verb` ("open", "edit", "openas") on a file like a double click in Explorer.
+/// Reading the file would first download it from the cloud (or recall it from an archive).
+pub fn is_online_only(attributes: Option<u32>) -> bool {
+    const REMOTE: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes.is_some_and(|attributes| attributes & REMOTE != 0)
+}
+
+/// Runs `verb` ("open", "edit", "openas") on a file like a double click in Explorer. Blocks
+/// until the program starts, which may include downloading the file from the cloud, so it is
+/// meant for a thread of its own.
 pub fn shell_execute(verb: &str, path: &Path) -> Result<(), String> {
     let verb = wide(OsStr::new(verb));
     let file = wide(path.as_os_str());
     let directory = wide(path.parent().unwrap_or(path).as_os_str());
-    let code = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            directory.as_ptr(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The thread has no message loop and may end right after the call.
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpDirectory: directory.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // Extensions of the shell need COM.
+    let com = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+    unsafe { ShellExecuteExW(&mut info) };
+    if com >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    let code = info.hInstApp as isize;
     match code {
         33.. => Ok(()),
         31 => Err("k tomuto typu souboru není přiřazená aplikace".to_owned()),
@@ -354,7 +367,8 @@ mod tests {
     fn disk_space_and_drives_are_reported() {
         let space = disk_space(Path::new("C:\\")).unwrap();
         assert!(space.total > 0 && space.available <= space.total);
-        assert!(drives().iter().any(|drive| drive.root == Path::new("C:\\")));
+        let drive = drives().into_iter().find(|drive| drive == Path::new("C:\\")).unwrap();
+        assert!(describe_drive(&drive).0.ends_with(" (C:)"));
     }
 
     #[test]

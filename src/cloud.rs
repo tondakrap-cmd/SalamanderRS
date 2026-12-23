@@ -36,12 +36,12 @@ impl Mount {
     }
 }
 
-/// Sorts the existing folders by service, each of them once.
-pub fn folders(sources: Sources, exists: impl Fn(&Path) -> bool) -> Folders {
+/// Sorts the folders by service, each of them once. Whether they still exist is not checked.
+pub fn folders(sources: Sources) -> Folders {
     let key = |path: &Path| path.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
     let mut seen = Vec::new();
     let mut is_new = |path: &Path| {
-        let new = !path.as_os_str().is_empty() && !seen.contains(&key(path)) && exists(path);
+        let new = !path.as_os_str().is_empty() && !seen.contains(&key(path));
         if new {
             seen.push(key(path));
         }
@@ -89,10 +89,9 @@ mod tests {
                 mount(r"C:\U\Firma\Obchod - Dokumenty", "teamsite", "https://firma.sharepoint.com/sites/obchod/"),
                 mount(r"C:\U\Firma\IT - Navody", "teamsite", ""),
                 mount(r"C:\U\Firma\Kolega", "", "https://firma-my.sharepoint.com/personal/kolega/"),
-                mount(r"C:\U\smazana", "teamsite", ""),
             ],
         };
-        let folders = folders(sources, |path| !path.ends_with(r"C:\U\smazana"));
+        let folders = folders(sources);
         let expected = Folders {
             onedrive: vec![r"C:\U\OneDrive".into(), r"C:\U\OneDrive - Firma".into(), r"C:\U\Firma\Kolega".into()],
             sharepoint: vec![r"C:\U\Firma\IT - Navody".into(), r"C:\U\Firma\Obchod - Dokumenty".into()],

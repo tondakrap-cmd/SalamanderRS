@@ -2,7 +2,6 @@
 //! vault, transfers and file operations on SFTP panels.
 
 use std::cell::RefCell;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +28,7 @@ use crate::remote_ui;
 use crate::sodium::{Key, Secret};
 use crate::vault::{self, Vault};
 use crate::viewer;
+use crate::wait;
 
 pub(super) const REMOTE_UNSUPPORTED: &str =
     "Na vzdáleném serveru tato operace není podporována. K dispozici je procházení, F3 a F4, \
@@ -486,17 +486,10 @@ fn panel_connection(window: &gtk::ApplicationWindow, panel: &Panel) -> Option<(A
 }
 
 fn with_download(window: &gtk::ApplicationWindow, connection: Arc<Connection>, remote: PathBuf, then: impl FnOnce(&gtk::ApplicationWindow, PathBuf) + 'static) {
-    let (sender, receiver) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = sender.send_blocking(transfer::download_to_temp(&connection, &remote));
-    });
-    let weak_window = window.downgrade();
-    glib::spawn_future_local(async move {
-        let (Ok(result), Some(window)) = (receiver.recv().await, weak_window.upgrade()) else { return };
-        match result {
-            Ok(path) => then(&window, path),
-            Err(error) => show_error(&window, &format!("Nelze stáhnout: {error}")),
-        }
+    let text = format!("Stahuji {}…", wait::name(&remote));
+    wait::then(window, text, move || transfer::download_to_temp(&connection, &remote), |window, result| match result {
+        Ok(path) => then(window, path),
+        Err(error) => show_error(window, &format!("Nelze stáhnout: {error}")),
     });
 }
 
@@ -711,14 +704,16 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
         if let Err(message) = validate_name(&name) {
             return show_error(&window, &message);
         }
-        if !try_begin_busy(&state) {
-            return;
-        }
         let path = dir.join(&name);
         let focus = remote::virtual_path(&connection.server.id, &path);
-        run_path_mutation(&window, &state, panel, focus, if file { "Vytvoření souboru selhalo" } else { "Vytvoření složky selhalo" }, move || {
-            if file { transfer::create_file(&connection, &path) } else { transfer::mkdir(&connection, &path) }.map_err(io::Error::other)
-        });
+        run_path_mutation(&window, &state, panel, focus, if file { "Vytvářím soubor" } else { "Vytvářím složku" }, move || {
+            let (created, title) = if file {
+                (transfer::create_file(&connection, &path), "Vytvoření souboru selhalo")
+            } else {
+                (transfer::mkdir(&connection, &path), "Vytvoření složky selhalo")
+            };
+            created.map_err(|error| format!("{title} {}: {error}", remote::path_text(&path)))
+        }, |_| {});
     });
 }
 
@@ -734,13 +729,14 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
             return show_error(&window, &message);
         }
         let new = old.parent().unwrap_or(Path::new("/")).join(&name);
-        if new == old || !try_begin_busy(&state) {
+        if new == old {
             return;
         }
         let focus = remote::virtual_path(&connection.server.id, &new);
-        run_path_mutation(&window, &state, panel, focus, "Přejmenování selhalo", move || {
-            transfer::rename(&connection, &old, &new).map_err(io::Error::other)
-        });
+        run_path_mutation(&window, &state, panel, focus, "Přejmenovávám", move || {
+            transfer::rename(&connection, &old, &new)
+                .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))
+        }, |_| {});
     });
 }
 

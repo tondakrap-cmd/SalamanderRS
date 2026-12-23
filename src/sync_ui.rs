@@ -36,6 +36,7 @@ struct SyncUi {
     cells: RefCell<Vec<(glib::WeakRef<gtk::ListItem>, Column)>>,
     items: RefCell<Vec<Item>>,
     status: gtk::Label,
+    spinner: gtk::Spinner,
     compare: gtk::Button,
     run: gtk::Button,
     cancel: RefCell<Option<Arc<AtomicBool>>>,
@@ -199,6 +200,7 @@ impl SyncUi {
         self.run.set_sensitive(false);
         self.compare.set_label("Zastavit");
         self.status.set_text("Porovnávám…");
+        self.spinner.set_spinning(true);
         let options = Options {
             hidden: self.hidden.is_active(),
             content: self.content.is_active(),
@@ -228,6 +230,7 @@ impl SyncUi {
                     Err(path) => ui.status.set_text(&format!("Porovnávám {}", path.to_string_lossy())),
                     Ok(result) => {
                         ui.cancel.borrow_mut().take();
+                        ui.spinner.set_spinning(false);
                         ui.compare.set_label("Porovnat znovu");
                         match result {
                             Ok(items) => ui.show(items),
@@ -360,7 +363,11 @@ pub fn open(parent: &gtk::ApplicationWindow, left: Place, right: Place, on_run: 
     let status = gtk::Label::new(None);
     status.set_xalign(0.0);
     status.set_ellipsize(pango::EllipsizeMode::Middle);
-    content.append(&status);
+    let spinner = gtk::Spinner::new();
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    status_row.append(&spinner);
+    status_row.append(&status);
+    content.append(&status_row);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let hint = gtk::Label::new(Some("Směr změníte kliknutím na šipku nebo mezerníkem."));
     hint.set_xalign(0.0);
@@ -388,6 +395,7 @@ pub fn open(parent: &gtk::ApplicationWindow, left: Place, right: Place, on_run: 
         cells: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
         status,
+        spinner,
         compare,
         run,
         cancel: RefCell::new(None),
@@ -427,6 +435,7 @@ pub fn open(parent: &gtk::ApplicationWindow, left: Place, right: Place, on_run: 
         if ui.cancel.borrow().is_some() {
             ui.stop();
             ui.compare.set_label("Porovnat znovu");
+            ui.spinner.set_spinning(false);
             ui.status.set_text("Porovnání bylo zastaveno.");
         } else {
             ui.start();

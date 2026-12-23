@@ -190,6 +190,11 @@ pub struct DiskSpace {
     pub total: u64,
 }
 
+/// Files that are only in the cloud are a matter of Windows.
+pub fn is_online_only(_attributes: Option<u32>) -> bool {
+    false
+}
+
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     let path = c_path(path).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };

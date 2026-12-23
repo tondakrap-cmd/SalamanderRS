@@ -41,6 +41,8 @@ popisuje kapitola [Sestavení](#sestavení).
 - Alt+F1 / Alt+F2 nebo tlačítko před cestou v panelu: místa, připojené i nepřipojené svazky
   (připojí se po Enter), záložky GTK, klávesové cesty a historie; na Windows i složky OneDrive
   a knihovny SharePoint synchronizované do počítače
+- pomalý disk, síťová složka nebo cloud program nezablokuje: ukáže se zpráva s animací, na co
+  se čeká, a čekání lze zrušit (Esc)
 
 **Soubory**
 - kopírování a přesun s řešením konfliktů a průběhem (zachovává práva i časy)

@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::ops;
 use crate::sys;
+use crate::wait;
 #[cfg(not(windows))]
 use crate::xattr;
 
@@ -27,7 +28,7 @@ use crate::xattr;
 #[path = "props_extended.rs"]
 mod extended;
 #[cfg(not(windows))]
-use extended::build_extended_page;
+use extended::{build_extended_page, Extended};
 
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const UNCHANGED: &str = "(neměnit)";
@@ -167,13 +168,17 @@ fn describe_type(entry: &FileEntry) -> String {
             _ => return "Speciální soubor".to_owned(),
         },
         EntryKind::File => {
-            // Sniff the first bytes so files without a telling name are recognised too.
+            // Sniff the first bytes so files without a telling name are recognised too. A file
+            // that is only in the cloud would be downloaded by that, so its name has to do.
             let mut head = vec![0u8; 4096];
-            let read = File::open(&entry.path)
-                .and_then(|mut file| file.read(&mut head))
-                .unwrap_or(0);
+            let read = if sys::is_online_only(entry.attributes) {
+                0
+            } else {
+                File::open(&entry.path).and_then(|mut file| file.read(&mut head)).unwrap_or(0)
+            };
             head.truncate(read);
-            gio::content_type_guess(Some(&entry.path), Some(head.as_slice())).0.to_string()
+            let head = (read > 0).then_some(head.as_slice());
+            gio::content_type_guess(Some(&entry.path), head).0.to_string()
         }
     };
     let description = gio::content_type_get_description(&content_type);
@@ -277,20 +282,61 @@ fn bit_checks() -> (gtk::Grid, Vec<(u32, gtk::CheckButton)>) {
     (grid, bits)
 }
 
+/// What is read from the disk before the window opens.
+struct Examined {
+    entries: Vec<FileEntry>,
+    errors: Vec<String>,
+    /// The rest is about a single item only.
+    kind: String,
+    link_is_valid: bool,
+    space: Option<sys::DiskSpace>,
+    #[cfg(not(windows))]
+    extended: Option<Extended>,
+}
+
+/// Reads the properties (blocking).
+fn examine(paths: &[PathBuf]) -> Examined {
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match model::stat_entry(path) {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errors.push(format!("{}: {error}", path.to_string_lossy())),
+        }
+    }
+    let single = match entries.as_slice() {
+        [entry] => Some(entry),
+        _ => None,
+    };
+    Examined {
+        kind: single.map(describe_type).unwrap_or_default(),
+        link_is_valid: single.is_some_and(|entry| entry.path.exists()),
+        space: single.and_then(|entry| entry.path.parent()).and_then(sys::disk_space),
+        #[cfg(not(windows))]
+        extended: single.map(|entry| Extended::read(&entry.path)),
+        entries,
+        errors,
+    }
+}
+
 pub fn open(
     parent: &gtk::ApplicationWindow,
     paths: Vec<PathBuf>,
     page: Page,
     on_apply: impl FnOnce(Vec<PathBuf>, AttrChange) + 'static,
 ) {
-    let mut entries = Vec::new();
-    let mut errors = Vec::new();
-    for path in &paths {
-        match model::stat_entry(path) {
-            Ok(entry) => entries.push(entry),
-            Err(error) => errors.push(format!("{}: {error}", path.to_string_lossy())),
-        }
-    }
+    wait::then(parent, "Načítám vlastnosti…".to_owned(), move || examine(&paths), move |parent, examined| {
+        show(parent, examined, page, on_apply);
+    });
+}
+
+fn show(
+    parent: &gtk::ApplicationWindow,
+    examined: Examined,
+    page: Page,
+    on_apply: impl FnOnce(Vec<PathBuf>, AttrChange) + 'static,
+) {
+    let Examined { entries, errors, .. } = examined;
     if entries.is_empty() {
         gtk::AlertDialog::builder()
             .modal(true)
@@ -338,9 +384,9 @@ pub fn open(
                 .map(|parent| parent.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
-        add_info_row(&general, &mut row, "Typ:", &describe_type(entry));
+        add_info_row(&general, &mut row, "Typ:", &examined.kind);
         if let Some(target) = &entry.link_target {
-            let state = if entry.path.exists() { "" } else { " (neplatný odkaz)" };
+            let state = if examined.link_is_valid { "" } else { " (neplatný odkaz)" };
             add_info_row(
                 &general,
                 &mut row,
@@ -377,7 +423,7 @@ pub fn open(
         }
         #[cfg(not(windows))]
         if entry.kind != EntryKind::Symlink {
-            if let Ok(flags) = xattr::get_flags(&entry.path) {
+            if let Some(&Ok(flags)) = examined.extended.as_ref().map(|extended| &extended.flags) {
                 let letters = xattr::format_flags(flags);
                 add_info_row(
                     &general,
@@ -407,7 +453,7 @@ pub fn open(
             "Změna i-uzlu:",
             &format_time(entry.changed, TIME_FORMAT),
         );
-        if let Some(space) = entry.path.parent().and_then(sys::disk_space) {
+        if let Some(space) = examined.space {
             add_info_row(
                 &general,
                 &mut row,
@@ -667,7 +713,7 @@ pub fn open(
     times.attach(&ctime_note, 0, 3, 2, 1);
     notebook.append_page(&times, Some(&gtk::Label::with_mnemonic("Č_asy")));
     #[cfg(not(windows))]
-    let extended = single.then(|| build_extended_page(&notebook, &window, &entries[0]));
+    let extended = examined.extended.map(|extended| build_extended_page(&notebook, &window, &entries[0], extended));
 
     if page == Page::Permissions {
         notebook.set_current_page(Some(1));

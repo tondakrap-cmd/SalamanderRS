@@ -51,6 +51,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Wed Dec 23 2026 Salamander RS contributors - 0.7.5-1
+- Button opening places and volumes before the path of each panel
+- Windows: places offer OneDrive folders and synchronized SharePoint libraries
+
 * Wed Dec 23 2026 Salamander RS contributors - 0.7.4-1
 - The size map is shown in the place of the other panel and follows the cursor
 - Check marks of the size map and hidden items in the menu

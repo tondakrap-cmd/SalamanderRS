@@ -153,6 +153,8 @@ pub fn build(app: &gtk::Application, open_dir: Option<PathBuf>) {
 
     left.place_map_in(&right);
     right.place_map_in(&left);
+    left.set_places_action(&right, "win.places-left", "Místa a svazky (Alt+F1)");
+    right.set_places_action(&left, "win.places-right", "Místa a svazky (Alt+F2)");
 
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_start_child(Some(&left.root));
@@ -475,6 +477,7 @@ fn install_style() {
          .panel-info, .panel-status { font-size: smaller; }
          .sync-list button { padding: 0 6px; min-height: 0; }
          .sync-list button.error { color: @error_color; }
+         .places-button { padding: 2px 6px; min-width: 0; min-height: 0; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {

@@ -38,8 +38,9 @@ popisuje kapitola [Sestavení](#sestavení).
 - volitelná položka `..` na prvním řádku panelu pro přechod do nadřazené složky
   (Nástroje → Nastavení…, Ctrl+,)
 - klávesové cesty Ctrl+Shift+0–9 (uložit) a Ctrl+0–9 (skok); fungují i s českým rozložením
-- Alt+F1 / Alt+F2: místa, připojené i nepřipojené svazky (připojí se po Enter),
-  záložky GTK, klávesové cesty a historie
+- Alt+F1 / Alt+F2 nebo tlačítko před cestou v panelu: místa, připojené i nepřipojené svazky
+  (připojí se po Enter), záložky GTK, klávesové cesty a historie; na Windows i složky OneDrive
+  a knihovny SharePoint synchronizované do počítače
 
 **Soubory**
 - kopírování a přesun s řešením konfliktů a průběhem (zachovává práva i časy)

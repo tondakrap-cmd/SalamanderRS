@@ -7,6 +7,8 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod archive;
+#[cfg(any(windows, test))]
+mod cloud;
 mod model;
 mod ops;
 mod portable;

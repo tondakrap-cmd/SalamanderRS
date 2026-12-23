@@ -151,6 +151,7 @@ struct MapState {
 /// its map are visible together.
 struct MapPage {
     root: gtk::Box,
+    places_button: gtk::Button,
     title: gtk::Label,
     map: SizeMap,
     info: gtk::Label,
@@ -165,18 +166,37 @@ impl MapPage {
         title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         let map = SizeMap::new();
         let (info, status) = bottom_labels();
-        root.append(&title);
+        title.set_hexpand(true);
+        let places_button = places_button();
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        heading.append(&places_button);
+        heading.append(&title);
+        root.append(&heading);
         root.append(&map);
         root.append(&info);
         root.append(&status);
         MapPage {
             root,
+            places_button,
             title,
             map,
             info,
             status,
         }
     }
+}
+
+/// Opens the places and volumes of the panel it stands in.
+fn places_button() -> gtk::Button {
+    let button = gtk::Button::from_icon_name("drive-harddisk-symbolic");
+    // Clicking must not steal keyboard focus from the active panel.
+    button.set_focusable(false);
+    button.set_focus_on_click(false);
+    // The divider of the panels takes clicks in several pixels next to it.
+    button.set_margin_start(7);
+    button.add_css_class("flat");
+    button.add_css_class("places-button");
+    button
 }
 
 /// Labels under the list or the map: the item under the cursor and totals.
@@ -205,6 +225,7 @@ struct Columns {
 #[derive(Clone)]
 pub struct Panel {
     pub root: gtk::Box,
+    places_button: gtk::Button,
     pub path_entry: gtk::Entry,
     /// The list with its labels, and the size map of the other panel.
     pages: gtk::Stack,
@@ -221,6 +242,7 @@ pub struct Panel {
 
 struct WeakPanel {
     root: glib::WeakRef<gtk::Box>,
+    places_button: glib::WeakRef<gtk::Button>,
     path_entry: glib::WeakRef<gtk::Entry>,
     pages: glib::WeakRef<gtk::Stack>,
     map_page: Weak<MapPage>,
@@ -238,6 +260,7 @@ impl WeakPanel {
     fn upgrade(&self) -> Option<Panel> {
         Some(Panel {
             root: self.root.upgrade()?,
+            places_button: self.places_button.upgrade()?,
             path_entry: self.path_entry.upgrade()?,
             pages: self.pages.upgrade()?,
             map_page: self.map_page.upgrade()?,
@@ -290,7 +313,12 @@ impl Panel {
         let path_entry = gtk::Entry::new();
         path_entry.set_text(&start_dir.to_string_lossy());
         path_entry.set_tooltip_text(Some("Cesta k adresáři (Ctrl+L)"));
-        page.append(&path_entry);
+        path_entry.set_hexpand(true);
+        let places_button = places_button();
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        heading.append(&places_button);
+        heading.append(&path_entry);
+        page.append(&heading);
 
         let store = gio::ListStore::new::<EntryObject>();
         let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
@@ -415,6 +443,7 @@ impl Panel {
 
         let panel = Panel {
             root,
+            places_button,
             path_entry,
             pages,
             map_page: Rc::new(map_page),
@@ -500,6 +529,14 @@ impl Panel {
 
     pub fn view(&self) -> &gtk::ColumnView {
         &self.view
+    }
+
+    /// Sets what the button before the path does, also while the map of `other` covers the panel.
+    pub fn set_places_action(&self, other: &Panel, action: &str, tooltip: &str) {
+        for button in [&self.places_button, &other.map_page.places_button] {
+            button.set_action_name(Some(action));
+            button.set_tooltip_text(Some(tooltip));
+        }
     }
 
     /// Gives keyboard focus to the list, or to its size map when the user works there.
@@ -1387,6 +1424,7 @@ impl Panel {
     fn downgrade(&self) -> WeakPanel {
         WeakPanel {
             root: self.root.downgrade(),
+            places_button: self.places_button.downgrade(),
             path_entry: self.path_entry.downgrade(),
             pages: self.pages.downgrade(),
             map_page: Rc::downgrade(&self.map_page),

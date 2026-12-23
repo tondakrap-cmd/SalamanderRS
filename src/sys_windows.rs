@@ -16,10 +16,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RRF_RT_REG_SZ,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::cloud;
 use crate::portable::wide;
 
 pub fn user_name(_uid: u32) -> Option<String> {
@@ -139,6 +144,128 @@ pub fn drives() -> Vec<Drive> {
         .collect()
 }
 
+/// A registry key of the current user, open for reading.
+struct RegistryKey(HKEY);
+
+impl RegistryKey {
+    fn open(path: &str) -> Option<RegistryKey> {
+        let mut key = std::ptr::null_mut();
+        let path = wide(OsStr::new(path));
+        let error = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+        (error == 0).then_some(RegistryKey(key))
+    }
+
+    /// A text value; environment variables in it are expanded.
+    fn text(&self, name: &str) -> Option<OsString> {
+        let name = wide(OsStr::new(name));
+        let mut text = vec![0u16; 32768];
+        let mut size = (text.len() * 2) as u32;
+        let error = unsafe {
+            RegGetValueW(
+                self.0,
+                std::ptr::null(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                text.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        let length = text.iter().position(|unit| *unit == 0)?;
+        (error == 0 && length > 0).then(|| OsString::from_wide(&text[..length]))
+    }
+
+    fn subkeys(&self) -> Vec<String> {
+        self.names(|index, name, length| unsafe {
+            RegEnumKeyExW(
+                self.0,
+                index,
+                name,
+                length,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    fn value_names(&self) -> Vec<OsString> {
+        self.names(|index, name, length| unsafe {
+            RegEnumValueW(
+                self.0,
+                index,
+                name,
+                length,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    fn names(&self, read: impl Fn(u32, *mut u16, *mut u32) -> u32) -> Vec<OsString> {
+        // The longest name of a value, with the terminating zero.
+        let mut name = vec![0u16; 16384];
+        (0..)
+            .map_while(|index| {
+                let mut length = name.len() as u32;
+                (read(index, name.as_mut_ptr(), &mut length) == 0).then(|| OsString::from_wide(&name[..length as usize]))
+            })
+            .collect()
+    }
+}
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// OneDrive folders and SharePoint libraries synchronized to this computer.
+pub fn cloud_folders() -> cloud::Folders {
+    let mut sources = cloud_sources("Software");
+    for variable in ["OneDriveConsumer", "OneDriveCommercial", "OneDrive"] {
+        sources.accounts.extend(std::env::var_os(variable).map(PathBuf::from));
+    }
+    cloud::folders(sources, Path::is_dir)
+}
+
+fn cloud_sources(software: &str) -> cloud::Sources {
+    let mut sources = cloud::Sources::default();
+    let each = |path: String, found: &mut dyn FnMut(&str, RegistryKey)| {
+        for name in RegistryKey::open(&path).map(|key| key.subkeys()).unwrap_or_default() {
+            let path = format!("{path}\\{name}");
+            if let Some(key) = RegistryKey::open(&path) {
+                found(&path, key);
+            }
+        }
+    };
+    each(format!("{software}\\Microsoft\\OneDrive\\Accounts"), &mut |account, key| {
+        sources.accounts.extend(key.text("UserFolder").map(PathBuf::from));
+        // Names of the values are the synchronized folders of an organization.
+        each(format!("{account}\\Tenants"), &mut |_, tenant| {
+            sources.mounts.extend(tenant.value_names().into_iter().map(|path| cloud::Mount {
+                path: path.into(),
+                ..Default::default()
+            }));
+        });
+    });
+    each(format!("{software}\\SyncEngines\\Providers\\OneDrive"), &mut |_, key| {
+        let text = |name| key.text(name).unwrap_or_default();
+        sources.mounts.push(cloud::Mount {
+            path: text("MountPoint").into(),
+            library: text("LibraryType").to_string_lossy().into_owned(),
+            url: text("UrlNamespace").to_string_lossy().into_owned(),
+        });
+    });
+    sources
+}
+
 /// The attributes a user can change, as `(bit, letter, label, tooltip)`.
 pub const ATTRIBUTES: [(u32, char, &str, &str); 4] = [
     (FILE_ATTRIBUTE_READONLY, 'R', "_Jen pro čtení", "Soubor nelze změnit ani přepsat"),
@@ -228,6 +355,31 @@ mod tests {
         let space = disk_space(Path::new("C:\\")).unwrap();
         assert!(space.total > 0 && space.available <= space.total);
         assert!(drives().iter().any(|drive| drive.root == Path::new("C:\\")));
+    }
+
+    #[test]
+    fn cloud_folders_are_read_from_the_registry() {
+        let software = format!("Software\\SalamanderRS-test-{}", std::process::id());
+        let reg = |arguments: &[&str]| {
+            assert!(std::process::Command::new("reg").args(arguments).output().unwrap().status.success());
+        };
+        let add = |key: &str, name: &str, kind: &str, data: &str| {
+            let key = format!("HKCU\\{software}\\{key}");
+            reg(&["add", &key, "/v", name, "/t", kind, "/d", data, "/f"]);
+        };
+        let account = "Microsoft\\OneDrive\\Accounts\\Business1";
+        add(account, "UserFolder", "REG_SZ", "C:\\U\\OneDrive - Žluťák");
+        add(&format!("{account}\\Tenants\\Žluťák"), "C:\\U\\Žluťák\\Obchod", "REG_DWORD", "1");
+        let provider = "SyncEngines\\Providers\\OneDrive\\abc";
+        add(provider, "MountPoint", "REG_SZ", "C:\\U\\Žluťák\\IT");
+        add(provider, "LibraryType", "REG_SZ", "teamsite");
+        let sources = cloud_sources(&software);
+        reg(&["delete", &format!("HKCU\\{software}"), "/f"]);
+
+        assert_eq!(sources.accounts, [PathBuf::from("C:\\U\\OneDrive - Žluťák")]);
+        let mounts: Vec<_> = sources.mounts.iter().map(|mount| (mount.path.to_str().unwrap(), &*mount.library)).collect();
+        assert_eq!(mounts, [("C:\\U\\Žluťák\\Obchod", ""), ("C:\\U\\Žluťák\\IT", "teamsite")]);
+        assert!(cloud_sources("Software\\neexistuje").mounts.is_empty());
     }
 
     #[test]

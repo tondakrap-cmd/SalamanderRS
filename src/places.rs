@@ -41,6 +41,17 @@ fn path_place(icon: &'static str, label: impl Into<String>, path: PathBuf) -> Pl
     }
 }
 
+/// A folder in the cloud; free space of the local disk would be misleading there.
+#[cfg(windows)]
+fn folder_place(icon: &'static str, path: PathBuf) -> Place {
+    Place {
+        icon,
+        label: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        detail: path.to_string_lossy().into_owned(),
+        target: Target::Path(path),
+    }
+}
+
 /// Bookmarks shared with Nautilus/GTK file choosers: `file:///path optional label` lines.
 fn gtk_bookmarks() -> Vec<(String, PathBuf)> {
     let file = glib::user_config_dir().join("gtk-3.0").join("bookmarks");
@@ -127,6 +138,18 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
         sys::drives().into_iter().map(|drive| path_place(drive.icon, drive.label, drive.root)).collect(),
     ));
     sections.push(("Místa".to_owned(), basic));
+    #[cfg(windows)]
+    {
+        let cloud = sys::cloud_folders();
+        for (title, icon, folders) in [
+            ("OneDrive", "weather-overcast-symbolic", cloud.onedrive),
+            ("SharePoint", "folder-publicshare-symbolic", cloud.sharepoint),
+        ] {
+            if !folders.is_empty() {
+                sections.push((title.to_owned(), folders.into_iter().map(|path| folder_place(icon, path)).collect()));
+            }
+        }
+    }
 
     let (volumes, seen) = if cfg!(windows) { Default::default() } else { mounted_volumes() };
     if !volumes.is_empty() {

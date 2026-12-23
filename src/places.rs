@@ -226,7 +226,7 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
         })
         .collect();
     if !hot.is_empty() {
-        sections.push(("Klávesové cesty (Ctrl+Shift+číslo uloží)".to_owned(), hot));
+        sections.push(("Rychlé složky (Ctrl+Shift+číslo uloží)".to_owned(), hot));
     }
 
     let mut recent: Vec<PathBuf> = Vec::new();

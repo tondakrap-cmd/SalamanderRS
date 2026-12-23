@@ -248,6 +248,42 @@ fn normalize_inner(path: &Path) -> PathBuf {
     normalized
 }
 
+/// What the text typed in the filter lets through. `*` and `?` stand for any characters.
+struct NameFilter {
+    pattern: String,
+    wildcard: bool,
+    anywhere: bool,
+}
+
+impl NameFilter {
+    /// `anywhere` looks for the text in the whole name, otherwise the name starts with it.
+    /// Nothing is filtered without a text.
+    fn new(text: &str, anywhere: bool) -> Option<NameFilter> {
+        if text.is_empty() {
+            return None;
+        }
+        // The same as in the masks of groups: every name, also one without a dot.
+        let text = if text == "*.*" { "*".to_owned() } else { text.to_lowercase() };
+        let wildcard = text.contains(['*', '?']);
+        let pattern = match (wildcard, anywhere) {
+            (false, _) => text,
+            (true, false) => format!("{text}*"),
+            (true, true) => format!("*{text}*"),
+        };
+        Some(NameFilter { pattern, wildcard, anywhere })
+    }
+
+    fn matches(&self, folded_name: &str) -> bool {
+        if self.wildcard {
+            wildcard_match(&self.pattern, folded_name)
+        } else if self.anywhere {
+            folded_name.contains(&self.pattern)
+        } else {
+            folded_name.starts_with(&self.pattern)
+        }
+    }
+}
+
 struct PanelState {
     location: Location,
     /// Target of the load in flight, so repeated Backspace climbs from where it is going.
@@ -261,6 +297,9 @@ struct PanelState {
     history: Vec<PathBuf>,
     history_pos: usize,
     quick_search: String,
+    /// Text of the filter; only matching names are listed. Empty when nothing is filtered.
+    filter: String,
+    filter_anywhere: bool,
     monitor: Option<gio::FileMonitor>,
     monitored_dir: Option<PathBuf>,
     refresh_pending: bool,
@@ -288,6 +327,7 @@ struct MapState {
 struct MapPage {
     root: gtk::Box,
     places_button: gtk::Button,
+    hotpaths_button: gtk::Button,
     title: gtk::Label,
     map: SizeMap,
     info: gtk::Label,
@@ -303,9 +343,10 @@ impl MapPage {
         let map = SizeMap::new();
         let (info, status) = bottom_labels();
         title.set_hexpand(true);
-        let places_button = places_button();
+        let (places_button, hotpaths_button) = heading_buttons();
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         heading.append(&places_button);
+        heading.append(&hotpaths_button);
         heading.append(&title);
         root.append(&heading);
         root.append(&map);
@@ -314,6 +355,7 @@ impl MapPage {
         MapPage {
             root,
             places_button,
+            hotpaths_button,
             title,
             map,
             info,
@@ -322,17 +364,21 @@ impl MapPage {
     }
 }
 
-/// Opens the places and volumes of the panel it stands in.
-fn places_button() -> gtk::Button {
-    let button = gtk::Button::from_icon_name("drive-harddisk-symbolic");
-    // Clicking must not steal keyboard focus from the active panel.
-    button.set_focusable(false);
-    button.set_focus_on_click(false);
+/// Buttons with the places and volumes, and with the hot paths of the panel they stand in.
+fn heading_buttons() -> (gtk::Button, gtk::Button) {
+    let button = |icon| {
+        let button = gtk::Button::from_icon_name(icon);
+        // Clicking must not steal keyboard focus from the active panel.
+        button.set_focusable(false);
+        button.set_focus_on_click(false);
+        button.add_css_class("flat");
+        button.add_css_class("places-button");
+        button
+    };
+    let (places, hotpaths) = (button("drive-harddisk-symbolic"), button("starred-symbolic"));
     // The divider of the panels takes clicks in several pixels next to it.
-    button.set_margin_start(7);
-    button.add_css_class("flat");
-    button.add_css_class("places-button");
-    button
+    places.set_margin_start(7);
+    (places, hotpaths)
 }
 
 /// Labels under the list or the map: the item under the cursor and totals.
@@ -362,13 +408,17 @@ struct Columns {
 pub struct Panel {
     pub root: gtk::Box,
     places_button: gtk::Button,
+    hotpaths_button: gtk::Button,
     pub path_entry: gtk::Entry,
     /// The list with its labels, and the size map of the other panel.
     pages: gtk::Stack,
     map_page: Rc<MapPage>,
     waiting: Rc<WaitingCard>,
     view: gtk::ColumnView,
+    /// Everything in the directory; what the filter lets through is in `filtered`, and
+    /// `sorted` is that in the displayed order.
     store: gio::ListStore,
+    filtered: gtk::FilterListModel,
     sorted: gtk::SortListModel,
     selection: gtk::SingleSelection,
     info_label: gtk::Label,
@@ -380,12 +430,14 @@ pub struct Panel {
 struct WeakPanel {
     root: glib::WeakRef<gtk::Box>,
     places_button: glib::WeakRef<gtk::Button>,
+    hotpaths_button: glib::WeakRef<gtk::Button>,
     path_entry: glib::WeakRef<gtk::Entry>,
     pages: glib::WeakRef<gtk::Stack>,
     map_page: Weak<MapPage>,
     waiting: Weak<WaitingCard>,
     view: glib::WeakRef<gtk::ColumnView>,
     store: glib::WeakRef<gio::ListStore>,
+    filtered: glib::WeakRef<gtk::FilterListModel>,
     sorted: glib::WeakRef<gtk::SortListModel>,
     selection: glib::WeakRef<gtk::SingleSelection>,
     info_label: glib::WeakRef<gtk::Label>,
@@ -399,12 +451,14 @@ impl WeakPanel {
         Some(Panel {
             root: self.root.upgrade()?,
             places_button: self.places_button.upgrade()?,
+            hotpaths_button: self.hotpaths_button.upgrade()?,
             path_entry: self.path_entry.upgrade()?,
             pages: self.pages.upgrade()?,
             map_page: self.map_page.upgrade()?,
             waiting: self.waiting.upgrade()?,
             view: self.view.upgrade()?,
             store: self.store.upgrade()?,
+            filtered: self.filtered.upgrade()?,
             sorted: self.sorted.upgrade()?,
             selection: self.selection.upgrade()?,
             info_label: self.info_label.upgrade()?,
@@ -464,14 +518,16 @@ impl Panel {
         path_entry.set_text(&start_dir.to_string_lossy());
         path_entry.set_tooltip_text(Some("Cesta k adresáři (Ctrl+L)"));
         path_entry.set_hexpand(true);
-        let places_button = places_button();
+        let (places_button, hotpaths_button) = heading_buttons();
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         heading.append(&places_button);
+        heading.append(&hotpaths_button);
         heading.append(&path_entry);
         page.append(&heading);
 
         let store = gio::ListStore::new::<EntryObject>();
-        let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+        let filtered = gtk::FilterListModel::new(Some(store.clone()), None::<gtk::Filter>);
+        let sorted = gtk::SortListModel::new(Some(filtered.clone()), None::<gtk::Sorter>);
         let section_sorter = gtk::CustomSorter::new(|left, right| {
             let rank = |object: &glib::Object| {
                 // `..` first in either sort direction, then directories, then files.
@@ -598,12 +654,14 @@ impl Panel {
         let panel = Panel {
             root,
             places_button,
+            hotpaths_button,
             path_entry,
             pages,
             map_page: Rc::new(map_page),
             waiting,
             view,
             store,
+            filtered,
             sorted,
             selection,
             info_label,
@@ -627,6 +685,8 @@ impl Panel {
                 history: Vec::new(),
                 history_pos: 0,
                 quick_search: String::new(),
+                filter: String::new(),
+                filter_anywhere: true,
                 monitor: None,
                 monitored_dir: None,
                 refresh_pending: false,
@@ -692,11 +752,26 @@ impl Panel {
         &self.view
     }
 
-    /// Sets what the button before the path does, also while the map of `other` covers the panel.
-    pub fn set_places_action(&self, other: &Panel, action: &str, tooltip: &str) {
-        for button in [&self.places_button, &other.map_page.places_button] {
+    /// Sets what the buttons before the path do, also while the map of `other` covers the
+    /// panel: an action and a tooltip for the places and for the hot paths.
+    pub fn set_heading_actions(&self, other: &Panel, places: (&str, &str), hotpaths: (&str, &str)) {
+        for (button, (action, tooltip)) in [
+            (&self.places_button, places),
+            (&other.map_page.places_button, places),
+            (&self.hotpaths_button, hotpaths),
+            (&other.map_page.hotpaths_button, hotpaths),
+        ] {
             button.set_action_name(Some(action));
             button.set_tooltip_text(Some(tooltip));
+        }
+    }
+
+    /// The visible button with the hot paths of this panel; see [`Panel::set_heading_actions`].
+    pub fn hotpaths_button<'a>(&'a self, other: &'a Panel) -> &'a gtk::Button {
+        if other.map_active() {
+            &other.map_page.hotpaths_button
+        } else {
+            &self.hotpaths_button
         }
     }
 
@@ -925,11 +1000,9 @@ impl Panel {
         if self.map_targeted() {
             return self.map_entry().into_iter().collect();
         }
-        // In the displayed order: a batch rename numbers the files by it.
-        let marked: Vec<EntryObject> = (0..self.sorted.n_items())
-            .filter_map(|position| self.sorted.item(position).and_downcast::<EntryObject>())
-            .filter(EntryObject::is_marked)
-            .collect();
+        // In the displayed order: a batch rename numbers the files by it. What the filter hides
+        // is left out: nobody would expect an operation on it.
+        let marked: Vec<EntryObject> = entries(&self.sorted).filter(EntryObject::is_marked).collect();
         if marked.is_empty() {
             self.cursor_entry().into_iter().collect()
         } else {
@@ -1016,21 +1089,27 @@ impl Panel {
         self.restore_path_entry();
     }
 
+    /// Clears all marks, also of what the filter hides.
     pub fn clear_marks(&self) {
-        self.set_marks(|_| false);
+        self.set_marks(&self.store, |_| false);
+    }
+
+    /// Clears the marks an operation has just used; what the filter hides was not a part of it.
+    pub fn clear_shown_marks(&self) {
+        self.set_marks(&self.filtered, |_| false);
     }
 
     pub(crate) fn mark_all(&self) {
-        self.set_marks(|_| true);
+        self.set_marks(&self.filtered, |_| true);
     }
 
     pub fn invert_marks(&self) {
-        self.set_marks(|entry| !entry.is_marked());
+        self.set_marks(&self.filtered, |entry| !entry.is_marked());
     }
 
     /// Marks (or unmarks) entries matching the mask; directories only when `include_dirs`.
     pub fn mark_matching(&self, mask: &Mask, include_dirs: bool, mark: bool) {
-        self.set_marks(|entry| {
+        self.set_marks(&self.filtered, |entry| {
             let matches = entry.with_entry(|item| {
                 (include_dirs || !item.is_dir_like()) && mask.matches(&item.name.to_string_lossy())
             });
@@ -1044,11 +1123,11 @@ impl Panel {
 
     /// Marks exactly the entries whose names are in `names`.
     pub fn mark_names(&self, names: &HashSet<OsString>) {
-        self.set_marks(|entry| entry.with_entry(|item| names.contains(&item.name)));
+        self.set_marks(&self.store, |entry| entry.with_entry(|item| names.contains(&item.name)));
     }
 
-    fn set_marks(&self, decide: impl Fn(&EntryObject) -> bool) {
-        for entry in self.store.iter::<EntryObject>().flatten() {
+    fn set_marks(&self, model: &impl IsA<gio::ListModel>, decide: impl Fn(&EntryObject) -> bool) {
+        for entry in entries(model) {
             if entry.with_entry(FileEntry::is_parent) {
                 continue;
             }
@@ -1528,6 +1607,95 @@ impl Panel {
         }
     }
 
+    // ---- Filter ----
+
+    pub fn filter(&self) -> String {
+        self.state.borrow().filter.clone()
+    }
+
+    /// Nothing is listed: the directory is empty or the filter lets nothing through.
+    pub fn is_empty(&self) -> bool {
+        self.sorted.n_items() == 0
+    }
+
+    /// Lists only names with `text`; everything when it is empty. The cursor stays on its item,
+    /// or goes to the first one listed.
+    pub fn set_filter(&self, text: &str) {
+        if self.state.borrow().filter != text {
+            self.state.borrow_mut().filter = text.to_owned();
+            self.update_filter();
+        }
+    }
+
+    /// The filter looks for its text anywhere in names, or at their beginning.
+    pub fn set_filter_anywhere(&self, anywhere: bool) {
+        self.state.borrow_mut().filter_anywhere = anywhere;
+        if !self.filter().is_empty() {
+            self.update_filter();
+        }
+    }
+
+    /// Runs when the filter changes, also when the panel drops it on the way to another directory.
+    pub fn connect_filter_changed(&self, changed: impl Fn() + 'static) {
+        self.filtered.connect_filter_notify(move |_| changed());
+    }
+
+    /// Drops the filter when the item `path` would not be listed, because the user is to see it.
+    pub fn show_despite_filter(&self, path: &Path) {
+        let hidden = {
+            let state = self.state.borrow();
+            let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+            match (NameFilter::new(&state.filter, state.filter_anywhere), name) {
+                (Some(filter), Some(name)) => !filter.matches(&name),
+                _ => false,
+            }
+        };
+        if hidden {
+            self.set_filter("");
+        }
+    }
+
+    fn update_filter(&self) {
+        self.quick_search_end();
+        let had_focus = self.has_focus();
+        let cursor = self.list_cursor_path();
+        let on_parent = self.list_row().is_some_and(|entry| entry.with_entry(FileEntry::is_parent));
+        self.state.borrow_mut().map.frozen = true;
+        self.install_filter();
+        // The `..` row is always listed, but it is not what the user looks for.
+        let kept = cursor.filter(|_| self.filter().is_empty() || !on_parent);
+        let position = kept.and_then(|path| self.find_sorted_path(&path)).or_else(|| {
+            let rows = self.sorted.n_items();
+            let first = self.sorted.item(0).and_downcast::<EntryObject>()?;
+            Some(u32::from(rows > 1 && first.with_entry(FileEntry::is_parent)))
+        });
+        if let Some(position) = position {
+            self.move_cursor_focus(position, had_focus);
+        }
+        // The focused row may have been removed.
+        if had_focus && !self.has_focus() {
+            self.view.grab_focus();
+        }
+        self.state.borrow_mut().map.frozen = false;
+        self.follow_cursor();
+        self.update_info();
+        self.update_status();
+    }
+
+    fn install_filter(&self) {
+        let filter = {
+            let state = self.state.borrow();
+            NameFilter::new(&state.filter, state.filter_anywhere)
+        };
+        let filter = filter.map(|filter| {
+            gtk::CustomFilter::new(move |object| {
+                let entry = object.downcast_ref::<EntryObject>().expect("entry object");
+                entry.with_entry(|item| item.is_parent() || filter.matches(&item.folded_name))
+            })
+        });
+        self.filtered.set_filter(filter.as_ref());
+    }
+
     // ---- Cursor and focus ----
 
     /// The list has keyboard focus (also in a window that is not active).
@@ -1569,12 +1737,14 @@ impl Panel {
         WeakPanel {
             root: self.root.downgrade(),
             places_button: self.places_button.downgrade(),
+            hotpaths_button: self.hotpaths_button.downgrade(),
             path_entry: self.path_entry.downgrade(),
             pages: self.pages.downgrade(),
             map_page: Rc::downgrade(&self.map_page),
             waiting: Rc::downgrade(&self.waiting),
             view: self.view.downgrade(),
             store: self.store.downgrade(),
+            filtered: self.filtered.downgrade(),
             sorted: self.sorted.downgrade(),
             selection: self.selection.downgrade(),
             info_label: self.info_label.downgrade(),
@@ -1642,6 +1812,7 @@ impl Panel {
                     if let Some(name) = arrival.focus {
                         let dir = location.display();
                         let path = dir.join(name);
+                        panel.show_despite_filter(&path);
                         panel.state.borrow_mut().pending_cursor = Some((dir, path));
                     }
                     panel.apply_listing(location, listing, arrival.history, arrival.quiet);
@@ -1704,6 +1875,13 @@ impl Panel {
             }))
             .collect();
         self.state.borrow_mut().map.frozen = true;
+        if !same_directory && !self.filter().is_empty() {
+            // The filter belongs to the directory left. Its list is emptied first, so that it is
+            // not sorted whole again.
+            self.store.remove_all();
+            self.state.borrow_mut().filter.clear();
+            self.install_filter();
+        }
         self.store.splice(0, self.store.n_items(), &items);
 
         {
@@ -1885,7 +2063,7 @@ impl Panel {
 
     fn update_status(&self) {
         let mut totals = Totals::default();
-        for entry in self.store.iter::<EntryObject>().flatten() {
+        for entry in entries(&self.filtered) {
             if entry.with_entry(FileEntry::is_parent) {
                 continue;
             }
@@ -1924,6 +2102,19 @@ impl Panel {
                 format_bytes(totals.bytes)
             )
         };
+        let filter = self.filter();
+        if !filter.is_empty() {
+            let (mut all, mut marked) = (0, 0);
+            for entry in self.store.iter::<EntryObject>().flatten() {
+                all += u64::from(!entry.with_entry(FileEntry::is_parent));
+                marked += u64::from(entry.is_marked());
+            }
+            let hidden_marks = match marked - totals.marked_files - totals.marked_dirs {
+                0 => String::new(),
+                count => format!(", skryté označené: {count}"),
+            };
+            text.insert_str(0, &format!("Filtr „{filter}“: {} z {all}{hidden_marks}   |   ", totals.files + totals.dirs));
+        }
         if let Some(note) = &self.state.borrow().note {
             text.insert_str(0, &format!("{note}   |   "));
         }
@@ -2049,6 +2240,12 @@ fn scan_location(
     batch.borrow_mut().1 = counts;
     flush(true);
     result
+}
+
+/// Rows of a model over the list. The models filtering and sorting it do not tell the type of
+/// their items, so the typed iterator of GIO refuses them.
+fn entries(model: &impl IsA<gio::ListModel>) -> impl Iterator<Item = EntryObject> + '_ {
+    (0..model.n_items()).filter_map(|position| model.item(position).and_downcast())
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
@@ -2246,6 +2443,31 @@ fn update_cell(kind: CellKind, child: &gtk::Widget, entry: &EntryObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_of_names() {
+        let matches = |text: &str, anywhere: bool, name: &str| {
+            NameFilter::new(text, anywhere).expect("filter").matches(&name.to_lowercase())
+        };
+        assert!(NameFilter::new("", true).is_none());
+        // Anywhere in the name, whatever the case.
+        assert!(matches("ROK", true, "zpráva-rok-2025.pdf"));
+        assert!(matches("Žluť", true, "moje ŽLUŤOUČKÝ.txt"));
+        assert!(!matches("rok", true, "zpráva.pdf"));
+        // At the beginning.
+        assert!(matches("zpr", false, "Zpráva.pdf"));
+        assert!(!matches("rok", false, "zpráva-rok-2025.pdf"));
+        // Wildcards in both.
+        assert!(matches("rok*.pdf", true, "zpráva-rok-2025.pdf"));
+        assert!(!matches("rok*.pdf", false, "zpráva-rok-2025.pdf"));
+        assert!(matches("*rok", false, "zpráva-rok-2025.pdf"));
+        assert!(matches("img_???.", false, "IMG_001.jpg"));
+        assert!(!matches("img_???.", false, "IMG_01.jpg"));
+        assert!(matches("*.*", true, "Makefile"));
+        // Nothing else is special.
+        assert!(matches("[a]", true, "x[a].txt"));
+        assert!(!matches("[a]", true, "a.txt"));
+    }
 
     #[test]
     fn parent_locations() {

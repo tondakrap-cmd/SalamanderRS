@@ -50,12 +50,17 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
 - stavový řádek se součty výběru a volným místem na svazku
 - automatická obnova při změnách na disku (inotify přes GIO)
 - rychlé hledání: stačí začít psát jméno (podporuje `*` a `?`)
+- filtr (Ctrl+F, pole vedle menu): s každým znakem omezí seznam aktivního panelu na jména se
+  zadaným textem, i s `*` a `?`; hledá kdekoli ve jménu, nebo od začátku (Nástroje → Nastavení…).
+  Každý panel má svůj filtr, Esc nebo přechod do jiné složky ho zruší. Operace i výběr se týkají
+  jen toho, co je vidět
 - historie (Alt+←/→); Backspace vrátí kurzor na adresář, ze kterého jste přišli
 - volitelná položka `..` na prvním řádku panelu pro přechod do nadřazené složky
   (Nástroje → Nastavení…, Ctrl+,)
-- klávesové cesty Ctrl+Shift+0–9 (uložit) a Ctrl+0–9 (skok); fungují i s českým rozložením
+- až 10 rychlých složek: tlačítko s hvězdičkou před cestou v panelu je ukáže, uloží i odebere;
+  z klávesnice Ctrl+Shift+0–9 (uložit) a Ctrl+0–9 (skok), i s českým rozložením
 - Alt+F1 / Alt+F2 nebo tlačítko před cestou v panelu: místa, připojené i nepřipojené svazky
-  (připojí se po Enter), záložky GTK, klávesové cesty a historie; na Windows i složky OneDrive
+  (připojí se po Enter), záložky GTK, rychlé složky a historie; na Windows i složky OneDrive
   a knihovny SharePoint synchronizované do počítače
 - pomalý disk, síťová složka nebo cloud program nezablokuje: ukáže se zpráva s animací, na co
   se čeká, a čekání lze zrušit (Esc)
@@ -219,7 +224,7 @@ potřeba. Binárka sestavená na Ubuntu 24.04 běží i s glibc 2.34 z AlmaLinux
 symboly používá Rust jen jako volitelné).
 
 Nastavení (okno Nástroje → Nastavení…, poslední adresáře, velikost okna, sloupce,
-klávesové cesty) se ukládá
+rychlé složky, filtr) se ukládá
 do `~/.config/salamander-rs/config`.
 
 ### Windows

@@ -38,6 +38,14 @@ use crate::wait::{self, Dismiss};
 mod remote_actions;
 use remote_actions::*;
 
+#[path = "window_filter.rs"]
+mod filter_actions;
+use filter_actions::*;
+
+#[path = "window_hotpaths.rs"]
+mod hotpath_actions;
+use hotpath_actions::*;
+
 #[path = "window_update.rs"]
 mod update_actions;
 use update_actions::*;
@@ -78,6 +86,7 @@ struct WindowState {
     /// The last batch rename, for undoing it; written by the worker thread.
     last_rename: Arc<Mutex<Option<BatchRename>>>,
     updates: Updates,
+    filter: FilterEntry,
 }
 
 /// Renamed files, old and new paths, on this computer or on a server.
@@ -140,12 +149,14 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         panel.set_column_visible(OptionalColumn::Extension, config.show_ext_column);
         panel.set_column_visible(OptionalColumn::Permissions, config.show_permissions_column);
         panel.set_column_visible(OptionalColumn::Owner, config.show_owner_column);
+        panel.set_filter_anywhere(config.filter_anywhere);
     }
 
     left.place_map_in(&right);
     right.place_map_in(&left);
-    left.set_places_action(&right, "win.places-left", "Místa a svazky (Alt+F1)");
-    right.set_places_action(&left, "win.places-right", "Místa a svazky (Alt+F2)");
+    let hotpaths = "Rychlé složky (skok Ctrl+číslo, uložení Ctrl+Shift+číslo)";
+    left.set_heading_actions(&right, ("win.places-left", "Místa a svazky (Alt+F1)"), ("win.hotpaths-left", hotpaths));
+    right.set_heading_actions(&left, ("win.places-right", "Místa a svazky (Alt+F2)"), ("win.hotpaths-right", hotpaths));
 
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_start_child(Some(&left.root));
@@ -180,10 +191,16 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         remote_edits: RefCell::new(Vec::new()),
         last_rename: Arc::default(),
         updates: Updates::new(),
+        filter: FilterEntry::new(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&build_menu_bar(&state.config.borrow()));
+    let menu_bar = build_menu_bar(&state.config.borrow());
+    menu_bar.set_hexpand(true);
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    top.append(&menu_bar);
+    top.append(&state.filter.entry);
+    content.append(&top);
     content.append(&paned);
     content.append(&build_button_bar(&state.message, &state.updates.button));
     window.set_child(Some(&content));
@@ -194,6 +211,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     connect_panel(&window, &state, WhichPanel::Right);
     install_actions(app, &window, &state);
     install_vault_autolock(&state);
+    install_filter(&window, &state);
     install_update_check(&window, &state);
 
     // The window owns the shared state for its whole lifetime. Other callbacks
@@ -365,7 +383,14 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Prohodit panely", "win.swap-panels", None),
             ("Stejný adresář v druhém panelu", "win.same-dir", None),
-            ("Uložit klávesovou cestu…", "win.hotpath-set", Some("<Control><Shift>1")),
+        ]),
+    );
+    go_menu.append_section(
+        None,
+        &section(&[
+            ("Levý panel: rychlé složky…", "win.hotpaths-left", None),
+            ("Pravý panel: rychlé složky…", "win.hotpaths-right", None),
+            ("Uložit rychlou složku…", "win.hotpath-set", Some("<Control><Shift>1")),
         ]),
     );
 
@@ -374,6 +399,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         None,
         &section(&[
             ("Přepnout panel", "win.switch-panel", Some("Tab")),
+            ("Filtr jmen", "win.filter", None),
             ("Mapa velikostí", "win.size-map", None),
             ("Zobrazit skryté položky", "win.toggle-hidden", None),
             ("Obnovit panel", "win.reload", None),
@@ -487,6 +513,9 @@ fn install_style() {
          .sync-list button.error { color: @error_color; }
          .waiting-card { padding: 14px 18px; border-radius: 8px; border: 1px solid alpha(currentColor, 0.25);
                          background-color: @theme_bg_color; box-shadow: 0 2px 8px alpha(black, 0.25); }
+         .filter-entry { min-height: 0; padding-top: 2px; padding-bottom: 2px; }
+         .hotpaths row { padding: 2px 4px; min-height: 34px; }
+         .hotpaths button { padding: 2px 4px; min-width: 0; min-height: 0; }
          .places-button { padding: 2px 6px; min-width: 0; min-height: 0; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
@@ -508,6 +537,7 @@ fn set_active_panel(state: &WindowState, active: WhichPanel) {
     }
     highlight_active(state);
     update_checks(state);
+    show_filter(state);
 }
 
 /// Highlights the half of the window the user works in: the active panel, or its size map.
@@ -648,13 +678,18 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             panel.quick_search_end();
         }
 
+        if key == Key::Escape && plain && !panel.filter().is_empty() {
+            panel.set_filter("");
+            return glib::Propagation::Stop;
+        }
+
         // Hot paths use hardware keycodes of the digit row, so they also work on layouts
         // such as Czech where the unshifted row produces accented letters.
         if let Some(index) = digit_of_keycode(keycode).filter(|_| ctrl && !alt) {
             if shift {
-                set_hotpath(&state, index);
+                set_hotpath(&window, &state, &panel, index);
             } else {
-                go_hotpath(&window, &state, index);
+                go_hotpath(&window, &state, &panel, index);
             }
             return glib::Propagation::Stop;
         }
@@ -747,7 +782,7 @@ fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
         let alt = modifiers.contains(ModifierType::ALT_MASK);
         let plain = !ctrl && !shift && !alt;
         if let Some(index) = digit_of_keycode(keycode).filter(|_| ctrl && !alt && !shift) {
-            go_hotpath(&window, &state, index);
+            go_hotpath(&window, &state, &panel, index);
             return glib::Propagation::Stop;
         }
         let step = match key {
@@ -945,12 +980,14 @@ fn install_actions(
     action("places-right", &["<Alt>F2"], |window, state| {
         open_places(window, state, WhichPanel::Right)
     });
+    action("hotpaths-left", &[], |window, state| open_hotpaths(window, state, WhichPanel::Left));
+    action("hotpaths-right", &[], |window, state| open_hotpaths(window, state, WhichPanel::Right));
     action("hotpath-set", &[], |window, state| {
         let weak_state = Rc::downgrade(state);
         let weak_window = window.downgrade();
         dialogs::prompt(
             window,
-            "Uložit klávesovou cestu",
+            "Uložit rychlou složku",
             "Číslo 0–9 (pak skok Ctrl+číslo):",
             "1",
             "Uložit",
@@ -960,7 +997,9 @@ fn install_actions(
                     return;
                 };
                 match text.trim().parse::<usize>() {
-                    Ok(index) if index < HOTPATH_COUNT => set_hotpath(&state, index),
+                    Ok(index) if index < HOTPATH_COUNT => {
+                        set_hotpath(&window, &state, state.active_panel(), index)
+                    }
                     _ => show_error(&window, "Zadejte číslo 0–9"),
                 }
             },
@@ -980,6 +1019,7 @@ fn install_actions(
     action("sync", &["<Control>s"], begin_sync);
 
     // View.
+    action("filter", &["<Control>f"], |_, state| focus_filter(state));
     action("toggle-hidden", &["<Control>h"], |_, state| {
         state.active_panel().toggle_hidden();
         update_checks(state);
@@ -1175,8 +1215,9 @@ Panely
   Alt+F1 / Alt+F2 — místa a svazky pro levý / pravý panel
   Ctrl+← / Ctrl+→ — otevřít adresář pod kurzorem v levém / pravém panelu
   Ctrl+L, Shift+F7 — upravit cestu
-  Ctrl+1…0 — klávesová cesta, Ctrl+Shift+1…0 — uložit klávesovou cestu
+  Ctrl+1…0 — rychlá složka, Ctrl+Shift+1…0 — uložit rychlou složku; seznam je pod hvězdičkou
   psaní písmen — rychlé hledání (↑/↓ další shoda, Esc konec)
+  Ctrl+F — filtr: ukáže jen jména se zadaným textem (Enter do seznamu, Esc zruší filtr)
 
 Výběr
   Insert, mezerník — označit a posunout   Shift+↑/↓ — označovat
@@ -1289,7 +1330,7 @@ fn run_job(
                         state.left.reload();
                         state.right.reload();
                         if let Some(panel) = &clear_marks {
-                            panel.clear_marks();
+                            panel.clear_shown_marks();
                         }
                         state.flash(&format!(
                             "Hotovo, položek: {}{}",
@@ -1709,33 +1750,6 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
             }
         },
     );
-}
-
-fn set_hotpath(state: &Rc<WindowState>, index: usize) {
-    let dir = state.active_panel().dir();
-    let result = {
-        let mut config = state.config.borrow_mut();
-        config.hotpaths[index] = Some(dir.clone());
-        config.save()
-    };
-    match result {
-        Ok(()) => state.flash(&format!(
-            "Klávesová cesta Ctrl+{index} = {}",
-            dir.to_string_lossy()
-        )),
-        Err(error) => state.flash(&format!("Nelze uložit nastavení: {error}")),
-    }
-}
-
-fn go_hotpath(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, index: usize) {
-    let path = state.config.borrow().hotpaths[index].clone();
-    match path {
-        Some(path) => state.active_panel().navigate(&path),
-        None => show_error(
-            window,
-            &format!("Klávesová cesta Ctrl+{index} není nastavena (uložíte ji Ctrl+Shift+{index})"),
-        ),
-    }
 }
 
 fn begin_mark_group(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, mark: bool) {
@@ -2197,6 +2211,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         let worker_path = new_path.clone();
         if file {
+            panel.show_despite_filter(&new_path);
             // The editor opens only after the file really exists.
             let edited = new_path.clone();
             run_path_mutation(
@@ -2223,6 +2238,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
                 || PathBuf::from(&name),
                 |component| PathBuf::from(component.as_os_str()),
             ));
+        panel.show_despite_filter(&focus);
         run_path_mutation(
             &window,
             &state,
@@ -2813,7 +2829,7 @@ fn run_copy_move(
                         state.left.reload();
                         state.right.reload();
                         if let Some(panel) = &source_panel {
-                            panel.clear_marks();
+                            panel.clear_shown_marks();
                         }
                         if result.outcome == ops::Outcome::Cancelled {
                             state.flash("Operace přerušena");

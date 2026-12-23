@@ -8,7 +8,8 @@ use gtk::prelude::*;
 use crate::dialogs::dialog_window;
 use crate::panel::PERMISSIONS_TITLE;
 
-/// One section of the window: a title and its check buttons as `(label, action, hint)`.
+/// One section of the window: a title and its check buttons as `(label, action, hint)`. An
+/// action with a target (`win.<name>::<target>`) is one of several choices.
 struct Section {
     id: &'static str,
     title: &'static str,
@@ -44,6 +45,22 @@ const PANELS: Section = Section {
             )],
         ),
         (
+            "Filtr",
+            &[
+                (
+                    "Hledat kdekoli ve jménu",
+                    "win.filter-mode::anywhere",
+                    "Filtr (Ctrl+F) „rok“ ukáže i „zpráva-rok-2025.pdf“.",
+                ),
+                (
+                    "Hledat od začátku jména",
+                    "win.filter-mode::start",
+                    "Filtr „rok“ ukáže jen jména, která tak začínají; „*rok“ i ostatní. Znaky * a ? \
+                     fungují v obou případech.",
+                ),
+            ],
+        ),
+        (
             "Sloupce",
             &[
                 ("Přípona", "win.column-ext", ""),
@@ -58,7 +75,7 @@ const PANELS: Section = Section {
 pub fn open(parent: &gtk::ApplicationWindow) {
     let (window, content) = dialog_window(parent, "Nastavení", 620);
     window.set_resizable(true);
-    window.set_default_height(380);
+    window.set_default_height(480);
     // The check buttons drive the main window's actions.
     window.insert_action_group("win", Some(parent));
 
@@ -102,7 +119,7 @@ fn section_page(section: &Section) -> gtk::Widget {
         page.append(&label);
         for (text, action, hint) in options.iter() {
             let check = gtk::CheckButton::with_label(text);
-            check.set_action_name(Some(action));
+            check.set_detailed_action_name(action);
             check.set_margin_start(12);
             page.append(&check);
             if !hint.is_empty() {

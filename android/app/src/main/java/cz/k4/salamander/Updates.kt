@@ -1,10 +1,14 @@
 package cz.k4.salamander
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -15,6 +19,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -22,6 +27,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 private const val REPOSITORY = "tondakrap-cmd/SalamanderRS"
+
+/**
+ * SHA-256 of the certificate the releases are signed with. Android installs an update only over
+ * a package with the same one. release.yml compares it with the key it signs with.
+ */
+private const val RELEASE_CERTIFICATE = "7bb42be1cf4e5698e28feb08789b5d3ee7ef83a77a43e05e9f93fe4ddf2a4e68"
+
 private const val CHECK_INTERVAL = 24 * 60 * 60 * 1000L
 
 /** A package larger than this is not a package of this application. */
@@ -41,35 +53,73 @@ class Version private constructor(private val numbers: List<Int>) : Comparable<V
     }
 }
 
+private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+/** Whether this package is signed as the releases are, so that they can be installed over it. */
+@Suppress("DEPRECATION")
+@SuppressLint("PackageManagerGetSignatures") // There is no other way before Android 9.
+private fun isRelease(context: Context): Boolean {
+    val signatures = if (Build.VERSION.SDK_INT >= 28) {
+        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        info.signingInfo?.apkContentsSigners
+    } else {
+        context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures
+    }
+    return isReleaseCertificate(signatures.orEmpty().map { it.toByteArray() })
+}
+
+internal fun isReleaseCertificate(certificates: List<ByteArray>) =
+    certificates.singleOrNull()?.let { MessageDigest.getInstance("SHA-256").digest(it).hex() } == RELEASE_CERTIFICATE
+
+/**
+ * Saves `input` as `target` if it has the expected size and digest; false when cancelled.
+ * Until it is whole and checked it is in another file, which never stays behind.
+ */
+internal fun receive(
+    input: InputStream,
+    target: File,
+    size: Long,
+    sha256: String,
+    cancelled: () -> Boolean,
+    progress: (Long, Long) -> Unit,
+): Boolean {
+    val part = File(target.path + ".part")
+    val digest = MessageDigest.getInstance("SHA-256")
+    var done = 0L
+    try {
+        part.outputStream().use { output ->
+            val buffer = ByteArray(1 shl 16)
+            while (done <= size) {
+                if (cancelled()) return false
+                val read = input.read(buffer)
+                if (read < 0) break
+                done += read
+                digest.update(buffer, 0, read)
+                output.write(buffer, 0, read)
+                progress(done, size)
+            }
+        }
+        if (done != size || digest.digest().hex() != sha256) {
+            throw IOException("Stažený balíček je poškozený, nesouhlasí kontrolní součet. Zkuste to znovu.")
+        }
+        if (cancelled()) return false
+        if (!part.renameTo(target)) throw IOException("Stažený balíček nejde uložit.")
+        return true
+    } finally {
+        part.delete()
+    }
+}
+
 /** The last release on GitHub. Like all of the network not for the UI thread. */
 class Release private constructor(val version: Version, val notes: String, private val size: Long, private val sha256: String) {
     val page get() = "https://github.com/$REPOSITORY/releases/tag/v$version"
     val hasPackage get() = size > 0
 
     /** Downloads the package and checks it; false when cancelled. */
-    fun download(target: File, cancelled: () -> Boolean, progress: (Long, Long) -> Unit): Boolean {
-        val digest = MessageDigest.getInstance("SHA-256")
-        var done = 0L
+    fun download(target: File, cancelled: () -> Boolean, progress: (Long, Long) -> Unit) =
         connect("https://github.com/$REPOSITORY/releases/download/v$version/${packageName(version)}") { connection ->
-            target.outputStream().use { output ->
-                val buffer = ByteArray(1 shl 16)
-                while (true) {
-                    if (cancelled()) return false
-                    val read = connection.inputStream.read(buffer)
-                    if (read < 0) break
-                    done += read
-                    if (done > size) break
-                    digest.update(buffer, 0, read)
-                    output.write(buffer, 0, read)
-                    progress(done, size)
-                }
-            }
+            receive(connection.inputStream, target, size, sha256, cancelled, progress)
         }
-        if (done != size || digest.digest().joinToString("") { "%02x".format(it) } != sha256) {
-            throw IOException("Stažený balíček je poškozený, nesouhlasí kontrolní součet. Zkuste to znovu.")
-        }
-        return true
-    }
 
     companion object {
         /** As published by .github/workflows/release.yml. */
@@ -180,10 +230,10 @@ class Updates(private val activity: Activity, version: String, private val jobs:
     fun checkWhenDue() {
         // A time in the future comes from a clock that was wrong.
         val age = System.currentTimeMillis() - preferences.getLong("checked", 0)
-        if (!automatic || checking || age in 0 until CHECK_INTERVAL) return
+        if (!automatic || checking || jobs.running || age in 0 until CHECK_INTERVAL) return
         checking = true
         thread(name = "update") {
-            // The package that installed this version, or an older one.
+            // The package that installed this version, an older one or what was left of a download.
             directory.listFiles()?.filter { file ->
                 Version.parse(file.name.removePrefix("salamander-rs-").removeSuffix(".apk"))?.let { isNew(it) } != true
             }?.forEach { it.delete() }
@@ -217,12 +267,17 @@ class Updates(private val activity: Activity, version: String, private val jobs:
     }
 
     private fun offer(release: Release) {
+        val possible = isRelease(activity)
+        val explanation = if (possible) "" else {
+            " Tato kopie není podepsaná jako oficiální vydání, takže ji Android nedovolí aktualizovat. " +
+                "Novou verzi najdete na stránce vydání."
+        }
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Nová verze ${release.version}")
-            .setMessage("Nyní používáte verzi $current.\n\n${release.notes}")
+            .setMessage("Nyní používáte verzi $current.$explanation\n\n${release.notes}")
             .setNegativeButton("Později", null)
             .setNeutralButton("Stránka vydání") { _, _ -> start(Intent(Intent.ACTION_VIEW, Uri.parse(release.page))) }
-        if (release.hasPackage) dialog.setPositiveButton("Aktualizovat") { _, _ -> download(release) }
+        if (possible && release.hasPackage) dialog.setPositiveButton("Aktualizovat") { _, _ -> download(release) }
         dialog.show()
     }
 
@@ -233,15 +288,22 @@ class Updates(private val activity: Activity, version: String, private val jobs:
             try {
                 directory.deleteRecursively()
                 directory.mkdirs()
-                val whole = release.download(target, cancelled::get) { done, total -> callback.progress(target.path, done, total) }
-                if (whole) "" else "Zrušeno"
+                release.download(target, cancelled::get) { done, total -> callback.progress(target.path, done, total) }
+                ""
             } catch (error: IOException) {
-                target.delete()
                 error.message ?: error.toString()
             }
         }, cancel = { cancelled.set(true) }) { answer ->
             val error = answer.joinToString(" ").trim()
-            if (error.isEmpty()) install(target) else toast(error)
+            when {
+                // Also when the cancel came after the download had ended.
+                cancelled.get() -> {
+                    target.delete()
+                    toast("Zrušeno")
+                }
+                error.isEmpty() -> install(target)
+                else -> toast(error)
+            }
         }
     }
 

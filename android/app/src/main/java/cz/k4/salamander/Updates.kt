@@ -276,8 +276,12 @@ class Updates(private val activity: Activity, version: String, private val jobs:
             .setTitle("Nová verze ${release.version}")
             .setMessage("Nyní používáte verzi $current.$explanation\n\n${release.notes}")
             .setNegativeButton("Později", null)
-            .setNeutralButton("Stránka vydání") { _, _ -> start(Intent(Intent.ACTION_VIEW, Uri.parse(release.page))) }
-        if (possible && release.hasPackage) dialog.setPositiveButton("Aktualizovat") { _, _ -> download(release) }
+        // Only one of them, three buttons do not fit on a phone.
+        if (possible && release.hasPackage) {
+            dialog.setPositiveButton("Aktualizovat") { _, _ -> download(release) }
+        } else {
+            dialog.setPositiveButton("Stránka vydání") { _, _ -> start(Intent(Intent.ACTION_VIEW, Uri.parse(release.page))) }
+        }
         dialog.show()
     }
 

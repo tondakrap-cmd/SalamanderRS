@@ -20,7 +20,7 @@ Requires:       gtk4 >= 4.12
 Requires:       glib2 >= 2.68
 Requires:       libarchive >= 3.5
 Requires:       openssh-clients
-# A file, because AlmaLinux has it in curl-minimal, which conflicts with curl.
+# A file, because AlmaLinux 9 has it in curl-minimal, which conflicts with curl.
 Requires:       /usr/bin/curl
 Recommends:     polkit
 Requires:       hicolor-icon-theme

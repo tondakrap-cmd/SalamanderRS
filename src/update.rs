@@ -432,6 +432,14 @@ mod tests {
         assert_eq!(last_lines("", 2), "");
     }
 
+    /// Run from the directory of an installed program by `.github/workflows/windows.yml`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn installed_program_is_recognized() {
+        assert_eq!(Method::detect(), Some(Method::Installer));
+    }
+
     /// Needs the network: `cargo test -- --ignored real_release`.
     #[test]
     #[ignore]

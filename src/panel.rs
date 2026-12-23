@@ -132,15 +132,65 @@ struct PanelState {
     map: MapState,
 }
 
-/// The size map shown instead of the list.
+/// The size map of the directory shown in the panel.
 #[derive(Default)]
 struct MapState {
     active: bool,
+    /// Operations act on the item selected in the map instead of the list.
+    targeted: bool,
+    /// The list is being replaced, so its cursor means nothing.
+    frozen: bool,
     /// Directory at the root of the tree; the panel may show one of its subdirectories.
     root: Option<Location>,
     /// Stops the running scan.
     cancel: Option<Arc<AtomicBool>>,
     counts: Counts,
+}
+
+/// The size map with its labels. It takes the place of the other panel, so that the list and
+/// its map are visible together.
+struct MapPage {
+    root: gtk::Box,
+    title: gtk::Label,
+    map: SizeMap,
+    info: gtk::Label,
+    status: gtk::Label,
+}
+
+impl MapPage {
+    fn new() -> MapPage {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let title = gtk::Label::new(None);
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let map = SizeMap::new();
+        let (info, status) = bottom_labels();
+        root.append(&title);
+        root.append(&map);
+        root.append(&info);
+        root.append(&status);
+        MapPage {
+            root,
+            title,
+            map,
+            info,
+            status,
+        }
+    }
+}
+
+/// Labels under the list or the map: the item under the cursor and totals.
+fn bottom_labels() -> (gtk::Label, gtk::Label) {
+    let info = gtk::Label::new(None);
+    info.set_xalign(0.0);
+    info.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    info.add_css_class("panel-info");
+    let status = gtk::Label::new(None);
+    status.set_xalign(0.0);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.add_css_class("dim-label");
+    status.add_css_class("panel-status");
+    (info, status)
 }
 
 struct Columns {
@@ -156,8 +206,9 @@ struct Columns {
 pub struct Panel {
     pub root: gtk::Box,
     pub path_entry: gtk::Entry,
-    stack: gtk::Stack,
-    map: SizeMap,
+    /// The list with its labels, and the size map of the other panel.
+    pages: gtk::Stack,
+    map_page: Rc<MapPage>,
     view: gtk::ColumnView,
     store: gio::ListStore,
     sorted: gtk::SortListModel,
@@ -171,8 +222,8 @@ pub struct Panel {
 struct WeakPanel {
     root: glib::WeakRef<gtk::Box>,
     path_entry: glib::WeakRef<gtk::Entry>,
-    stack: glib::WeakRef<gtk::Stack>,
-    map: glib::WeakRef<SizeMap>,
+    pages: glib::WeakRef<gtk::Stack>,
+    map_page: Weak<MapPage>,
     view: glib::WeakRef<gtk::ColumnView>,
     store: glib::WeakRef<gio::ListStore>,
     sorted: glib::WeakRef<gtk::SortListModel>,
@@ -188,8 +239,8 @@ impl WeakPanel {
         Some(Panel {
             root: self.root.upgrade()?,
             path_entry: self.path_entry.upgrade()?,
-            stack: self.stack.upgrade()?,
-            map: self.map.upgrade()?,
+            pages: self.pages.upgrade()?,
+            map_page: self.map_page.upgrade()?,
             view: self.view.upgrade()?,
             store: self.store.upgrade()?,
             sorted: self.sorted.upgrade()?,
@@ -231,11 +282,15 @@ impl Panel {
         root.set_margin_bottom(4);
         root.set_margin_start(6);
         root.set_margin_end(6);
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let pages = gtk::Stack::new();
+        pages.add_child(&page);
+        root.append(&pages);
 
         let path_entry = gtk::Entry::new();
         path_entry.set_text(&start_dir.to_string_lossy());
         path_entry.set_tooltip_text(Some("Cesta k adresáři (Ctrl+L)"));
-        root.append(&path_entry);
+        page.append(&path_entry);
 
         let store = gio::ListStore::new::<EntryObject>();
         let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
@@ -347,29 +402,22 @@ impl Panel {
         scrolled.set_vexpand(true);
         scrolled.set_hexpand(true);
         scrolled.set_child(Some(&view));
-        let map = SizeMap::new();
-        let stack = gtk::Stack::new();
-        stack.add_child(&scrolled);
-        stack.add_child(&map);
-        root.append(&stack);
+        page.append(&scrolled);
+        let (info_label, status_label) = bottom_labels();
+        page.append(&info_label);
+        page.append(&status_label);
 
-        let info_label = gtk::Label::new(None);
-        info_label.set_xalign(0.0);
-        info_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        info_label.add_css_class("panel-info");
-        root.append(&info_label);
-        let status_label = gtk::Label::new(None);
-        status_label.set_xalign(0.0);
-        status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        status_label.add_css_class("dim-label");
-        status_label.add_css_class("panel-status");
-        root.append(&status_label);
+        let map_page = MapPage::new();
+        // The map starts at the same height as the list next to it.
+        let heading = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+        heading.add_widget(&path_entry);
+        heading.add_widget(&map_page.title);
 
         let panel = Panel {
             root,
             path_entry,
-            stack,
-            map,
+            pages,
+            map_page: Rc::new(map_page),
             view,
             store,
             sorted,
@@ -417,6 +465,7 @@ impl Panel {
         panel.selection.connect_selected_item_notify(move |_| {
             if let Some(panel) = weak.upgrade() {
                 panel.update_info();
+                panel.follow_cursor();
             }
         });
         let weak = panel.downgrade();
@@ -427,9 +476,16 @@ impl Panel {
         });
 
         let weak = panel.downgrade();
-        panel.map.connect_select(move || {
+        panel.map().connect_select(move || {
             if let Some(panel) = weak.upgrade() {
-                panel.update_info();
+                panel.update_map_labels();
+            }
+        });
+        let weak = panel.downgrade();
+        panel.map().connect_picked(move || {
+            if let Some(panel) = weak.upgrade() {
+                panel.set_map_targeted(true);
+                panel.follow_map();
             }
         });
         let view_sorter = panel.view.sorter();
@@ -446,12 +502,14 @@ impl Panel {
         &self.view
     }
 
-    /// Gives keyboard focus to the list or the size map.
+    /// Gives keyboard focus to the list, or to its size map when the user works there.
     pub fn focus(&self) {
-        if self.map_active() {
-            self.map.grab_focus();
+        if self.map_targeted() {
+            self.map().grab_focus();
         } else {
             self.view.grab_focus();
+            // The row focused last may differ from the cursor, which the map moves too.
+            self.move_cursor_focus(self.selection.selected(), true);
         }
     }
 
@@ -639,13 +697,13 @@ impl Panel {
     }
 
     fn cursor_row(&self) -> Option<EntryObject> {
-        if self.map_active() {
+        if self.map_targeted() {
             return self.map_entry();
         }
         self.list_row()
     }
 
-    /// Path under the cursor of the list, also while the list is hidden by the size map.
+    /// Path under the cursor of the list, also while the user works with the size map.
     fn list_cursor_path(&self) -> Option<PathBuf> {
         self.list_row()
             .map(|entry| entry.with_entry(|item| item.path.clone()))
@@ -664,10 +722,10 @@ impl Panel {
             .collect()
     }
 
-    /// Marked entries, or the one under the cursor. With the size map shown it is always the
-    /// item selected there: marks in the hidden list must not be acted upon.
+    /// Marked entries, or the one under the cursor. While the user works with the size map it
+    /// is always the item selected there, whatever is marked in the list.
     pub fn selected_entries(&self) -> Vec<EntryObject> {
-        if self.map_active() {
+        if self.map_targeted() {
             return self.map_entry().into_iter().collect();
         }
         // In the displayed order: a batch rename numbers the files by it.
@@ -697,7 +755,7 @@ impl Panel {
         }
         if self.map_active() {
             if let Ok(relative) = path.strip_prefix(self.location().display()) {
-                self.map.select(Some(relative.to_path_buf()));
+                self.map().select(Some(relative.to_path_buf()));
             }
         }
         self.reload();
@@ -844,7 +902,7 @@ impl Panel {
 
     /// Toggles the mark under the cursor and moves the cursor by `delta` rows.
     pub fn mark_and_move(&self, delta: i32) {
-        if self.map_active() {
+        if self.map_targeted() {
             return;
         }
         // On the `..` row only the cursor moves.
@@ -931,53 +989,107 @@ impl Panel {
 
     // ---- Size map ----
 
+    /// The map of this panel is shown (in the place of the other panel).
     pub fn map_active(&self) -> bool {
         self.state.borrow().map.active
     }
 
+    /// The user works with the item selected in the map rather than with the list.
+    pub fn map_targeted(&self) -> bool {
+        self.state.borrow().map.targeted
+    }
+
+    pub fn set_map_targeted(&self, targeted: bool) {
+        {
+            let map = &mut self.state.borrow_mut().map;
+            if map.targeted == (targeted && map.active) {
+                return;
+            }
+            map.targeted = !map.targeted;
+        }
+        self.follow_cursor();
+    }
+
     pub fn map(&self) -> &SizeMap {
-        &self.map
+        &self.map_page.map
     }
 
     pub fn map_step(&self, step: Step) {
-        self.map.step(step);
+        self.map().step(step);
     }
 
-    /// Switches between the list and the size map.
-    pub fn toggle_map(&self) {
-        let had_focus = self.has_focus();
-        self.quick_search_end();
-        let show = !self.map_active();
-        if show {
-            let cursor = self.cursor_entry().map(|entry| PathBuf::from(entry.with_entry(|item| item.name.clone())));
-            self.state.borrow_mut().map.active = true;
-            self.stack.set_visible_child(&self.map);
-            self.map.select(cursor);
-            self.update_map(false);
-        } else {
-            let selected = self.map.selected().and_then(|item| item.path.iter().next().map(PathBuf::from));
-            self.stop_scan();
-            {
-                // The tree may be large; it is read again next time.
-                let map = &mut self.state.borrow_mut().map;
-                *map = MapState::default();
-            }
-            self.map.set_tree(Node::directory(OsString::new()));
-            self.stack.set_visible_child(&self.stack.first_child().expect("list"));
-            let path = selected.map(|name| self.location().display().join(name));
-            if let Some(position) = path.and_then(|path| self.find_sorted_path(&path)) {
-                self.move_cursor_focus(position, had_focus);
-            }
-        }
-        if had_focus {
+    /// The map of this panel will be shown in the place of `host`.
+    pub fn place_map_in(&self, host: &Panel) {
+        host.pages.add_child(&self.map_page.root);
+    }
+
+    fn map_host(&self) -> Option<gtk::Stack> {
+        self.map_page.root.parent().and_downcast()
+    }
+
+    pub fn show_map(&self) {
+        let Some(host) = self.map_host().filter(|_| !self.map_active()) else {
+            return;
+        };
+        self.state.borrow_mut().map.active = true;
+        host.set_visible_child(&self.map_page.root);
+        self.map().select(self.list_cursor_name());
+        self.update_map(false);
+        self.update_map_labels();
+    }
+
+    pub fn hide_map(&self) {
+        let Some(host) = self.map_host().filter(|_| self.map_active()) else {
+            return;
+        };
+        let targeted = self.map_targeted();
+        self.stop_scan();
+        self.state.borrow_mut().map = MapState::default();
+        // The tree may be large; it is read again next time.
+        self.map().set_tree(Node::directory(OsString::new()));
+        host.set_visible_child(&host.first_child().expect("page with the list"));
+        if targeted {
             self.focus();
         }
-        self.update_info();
-        self.update_status();
+    }
+
+    /// Selects the item under the cursor of the list in the map.
+    fn follow_cursor(&self) {
+        {
+            let map = &self.state.borrow().map;
+            if !map.active || map.targeted || map.frozen {
+                return;
+            }
+        }
+        // Something inside the directory under the cursor may stay selected.
+        let name = self.list_cursor_name();
+        let selected = self.map().selected_path();
+        let top = selected.as_ref().and_then(|path| path.iter().next());
+        if top != name.as_ref().map(|name| name.as_os_str()) {
+            self.map().select(name);
+        }
+    }
+
+    /// Moves the cursor of the list to the item selected in the map, or to the directory
+    /// with it.
+    fn follow_map(&self) {
+        let Some(selected) = self.map().selected_path() else { return };
+        let Some(top) = selected.iter().next() else { return };
+        let path = self.location().display().join(top);
+        if let Some(position) = self.find_sorted_path(&path) {
+            self.move_cursor_focus(position, false);
+        }
+    }
+
+    /// Name of the item under the cursor of the list; the `..` row has none.
+    fn list_cursor_name(&self) -> Option<PathBuf> {
+        self.list_row()
+            .filter(|entry| !entry.with_entry(FileEntry::is_parent))
+            .map(|entry| entry.with_entry(|item| PathBuf::from(&item.name)))
     }
 
     fn map_entry(&self) -> Option<EntryObject> {
-        let selected = self.map.selected()?;
+        let selected = self.map().selected()?;
         let location = self.location();
         let path = location.display().join(&selected.path);
         let entry = match location {
@@ -991,14 +1103,18 @@ impl Panel {
     }
 
     fn map_info(&self) -> String {
-        let Some(selected) = self.map.selected() else {
-            return String::new();
+        let Some(selected) = self.map().selected() else {
+            // Links, items joined with other small ones, or not read yet.
+            return match self.map().selected_path() {
+                Some(path) => format!("{}   (v mapě není)", path.to_string_lossy()),
+                None => String::new(),
+            };
         };
         let mut text = format!(
             "{}   {}   {}",
             selected.path.to_string_lossy(),
             format_bytes(selected.size),
-            self.map.share(selected.size)
+            self.map().share(selected.size)
         );
         if selected.is_dir {
             text.push_str(&format!("   souborů: {}", selected.files));
@@ -1008,7 +1124,7 @@ impl Panel {
 
     fn map_status(&self) -> String {
         let state = self.state.borrow();
-        let (size, files) = self.map.totals();
+        let (size, files) = self.map().totals();
         let mut text = if state.map.cancel.is_some() {
             format!(
                 "Počítám velikosti… {} v {} souborech",
@@ -1031,6 +1147,15 @@ impl Panel {
         text
     }
 
+    fn update_map_labels(&self) {
+        if self.map_active() {
+            let page = &self.map_page;
+            page.title.set_text(&format!("Mapa velikostí: {}", self.location().entry_text()));
+            page.info.set_text(&self.map_info());
+            page.status.set_text(&self.map_status());
+        }
+    }
+
     /// Shows the current directory in the map. It is read only when the tree does not have it
     /// yet, or when `again` is set.
     fn update_map(&self, again: bool) {
@@ -1043,7 +1168,7 @@ impl Panel {
                 .as_ref()
                 .and_then(|root| location.display().strip_prefix(root.display()).map(Path::to_path_buf).ok())
         };
-        if !again && relative.is_some_and(|relative| self.map.show_directory(&relative)) {
+        if !again && relative.is_some_and(|relative| self.map().show_directory(&relative)) {
             return;
         }
         self.scan(location, again);
@@ -1069,8 +1194,8 @@ impl Panel {
             }
         }
         if !keep {
-            self.map.set_placeholder("Počítám velikosti…");
-            self.map.set_tree(Node::directory(OsString::new()));
+            self.map().set_placeholder("Počítám velikosti…");
+            self.map().set_tree(Node::directory(OsString::new()));
         }
 
         type Batch = (Vec<Node>, Counts);
@@ -1102,8 +1227,8 @@ impl Panel {
                             Some(tree) => nodes.into_iter().for_each(|node| tree.insert(node)),
                             None if nodes.is_empty() => {}
                             None => {
-                                panel.map.insert(nodes);
-                                panel.map.refresh();
+                                panel.map().insert(nodes);
+                                panel.map().refresh();
                             }
                         }
                     }
@@ -1113,19 +1238,18 @@ impl Panel {
                             map.cancel = None;
                             map.root = Some(location.clone());
                         }
-                        panel.map.set_placeholder(&match error {
+                        panel.map().set_placeholder(&match error {
                             Some(error) => format!("Nelze spočítat velikosti: {error}"),
                             None => "Žádné soubory s nenulovou velikostí".to_owned(),
                         });
                         if let Some(tree) = fresh.take() {
-                            panel.map.set_tree(tree);
+                            panel.map().set_tree(tree);
                             // The panel may show another directory by now.
                             panel.update_map(false);
                         }
                     }
                 }
-                panel.update_info();
-                panel.update_status();
+                panel.update_map_labels();
             }
         });
     }
@@ -1225,17 +1349,17 @@ impl Panel {
 
     // ---- Cursor and focus ----
 
-    /// The list or the size map has keyboard focus (also in a window that is not active).
+    /// The list has keyboard focus (also in a window that is not active).
     fn has_focus(&self) -> bool {
-        self.stack
+        self.view
             .root()
             .and_then(|root| root.focus())
-            .is_some_and(|focus| focus.is_ancestor(&self.stack))
+            .is_some_and(|focus| focus == self.view || focus.is_ancestor(&self.view))
     }
 
     /// Moves the cursor (selection and keyboard focus) to `position` and scrolls to it.
     pub fn move_cursor(&self, position: u32) {
-        self.move_cursor_focus(position, self.has_focus() && !self.map_active());
+        self.move_cursor_focus(position, self.has_focus());
     }
 
     fn move_cursor_focus(&self, position: u32, focus: bool) {
@@ -1264,8 +1388,8 @@ impl Panel {
         WeakPanel {
             root: self.root.downgrade(),
             path_entry: self.path_entry.downgrade(),
-            stack: self.stack.downgrade(),
-            map: self.map.downgrade(),
+            pages: self.pages.downgrade(),
+            map_page: Rc::downgrade(&self.map_page),
             view: self.view.downgrade(),
             store: self.store.downgrade(),
             sorted: self.sorted.downgrade(),
@@ -1377,6 +1501,7 @@ impl Panel {
                 object
             }))
             .collect();
+        self.state.borrow_mut().map.frozen = true;
         self.store.splice(0, self.store.n_items(), &items);
 
         {
@@ -1430,18 +1555,21 @@ impl Panel {
             })
             .or_else(|| (count > 0).then_some(0));
         if let Some(position) = position {
-            self.move_cursor_focus(position, had_focus && !self.map_active());
+            self.move_cursor_focus(position, had_focus);
         }
         if had_focus && !self.has_focus() {
-            self.focus();
+            self.view.grab_focus();
         }
+        self.state.borrow_mut().map.frozen = false;
         if self.map_active() {
-            // The directory the user came from stays selected, as in the list.
-            if !same_directory {
-                let cursor = self.list_cursor_path();
-                self.map.select(cursor.and_then(|path| path.file_name().map(PathBuf::from)));
+            // The directory the user came from is selected, as in the list.
+            if same_directory {
+                self.follow_cursor();
+            } else {
+                self.map().select(self.list_cursor_name());
             }
             self.update_map(same_directory && !quiet);
+            self.update_map_labels();
         }
         self.update_info();
         self.update_status();
@@ -1526,16 +1654,12 @@ impl Panel {
                 .set_markup(&format!("Rychlé hledání: <b>{}</b>", glib::markup_escape_text(&query)));
             return;
         }
-        if self.map_active() {
-            self.info_label.set_text(&self.map_info());
-            return;
-        }
-        if self.cursor_is_parent() {
+        let row = self.list_row();
+        if row.as_ref().is_some_and(|entry| entry.with_entry(FileEntry::is_parent)) {
             self.info_label.set_text("..   (nadřazená složka)");
             return;
         }
-        let text = self
-            .cursor_entry()
+        let text = row
             .map(|entry| {
                 let size = entry.display_size();
                 entry.with_entry(|item| {
@@ -1557,10 +1681,6 @@ impl Panel {
     }
 
     fn update_status(&self) {
-        if self.map_active() {
-            self.status_label.set_text(&self.map_status());
-            return;
-        }
         let mut totals = Totals::default();
         for entry in self.store.iter::<EntryObject>().flatten() {
             if entry.with_entry(FileEntry::is_parent) {

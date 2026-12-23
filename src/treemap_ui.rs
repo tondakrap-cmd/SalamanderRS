@@ -1,4 +1,4 @@
-//! Widget drawing the size map of a directory (see `treemap.rs`) in place of the file list.
+//! Widget drawing the size map of a directory (see `treemap.rs`).
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::ffi::OsString;
@@ -12,6 +12,8 @@ use crate::model::format_bytes;
 use crate::treemap::{cell_at, cell_path, layout, Category, Cell, Metrics, Node, NodeKind, Rect};
 
 const PADDING: f32 = 4.0;
+/// Smallest side of the frame around the selection.
+const MIN_FRAME: f32 = 14.0;
 
 fn category_color(category: Category) -> gdk::RGBA {
     let (red, green, blue) = match category {
@@ -65,6 +67,7 @@ mod imp {
         /// Everything except the selection and the item under the pointer.
         pub drawing: RefCell<Option<gsk::RenderNode>>,
         pub on_select: Callback,
+        pub on_pick: Callback,
         pub on_activate: Callback,
     }
 
@@ -79,6 +82,7 @@ mod imp {
                 placeholder: RefCell::default(),
                 drawing: RefCell::default(),
                 on_select: RefCell::default(),
+                on_pick: RefCell::default(),
                 on_activate: RefCell::default(),
             }
         }
@@ -162,7 +166,7 @@ impl SizeMap {
                     cell_at(&cells, x as f32, y as f32).and_then(|index| cell_path(&cells, index))
                 };
                 let Some(path) = path else { return };
-                map.select(Some(path));
+                map.pick(path);
                 if presses == 2 {
                     map.activate_selected();
                 }
@@ -238,6 +242,11 @@ impl SizeMap {
         *self.imp().on_select.borrow_mut() = Some(Box::new(callback));
     }
 
+    /// Called when the user selects an item in the map itself.
+    pub fn connect_picked(&self, callback: impl Fn() + 'static) {
+        *self.imp().on_pick.borrow_mut() = Some(Box::new(callback));
+    }
+
     /// Called on a double click.
     pub fn connect_activated(&self, callback: impl Fn() + 'static) {
         *self.imp().on_activate.borrow_mut() = Some(Box::new(callback));
@@ -301,14 +310,23 @@ impl SizeMap {
         (0..cells.len()).find(|&index| cells[index].name == name && cell_path(cells, index).as_ref() == Some(selected))
     }
 
+    /// Path of the selection, even when the tree does not have it.
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        self.imp().selected.borrow().clone()
+    }
+
+    /// The selected item, also when it is too small to be drawn.
     pub fn selected(&self) -> Option<Selected> {
-        let cells = self.imp().cells.borrow();
-        let index = self.selected_index(&cells)?;
+        let path = self.selected_path()?;
+        let name = path.file_name()?;
+        let tree = self.imp().tree.borrow();
+        let parent = tree.find(&self.imp().shown.borrow())?.find(path.parent()?)?;
+        let node = parent.children.iter().find(|child| child.kind != NodeKind::Rest && child.name == name)?;
         Some(Selected {
-            path: cell_path(&cells, index)?,
-            is_dir: cells[index].kind == NodeKind::Directory,
-            size: cells[index].size,
-            files: cells[index].files,
+            is_dir: node.kind == NodeKind::Directory,
+            size: node.size,
+            files: node.files,
+            path,
         })
     }
 
@@ -316,6 +334,14 @@ impl SizeMap {
         *self.imp().selected.borrow_mut() = path;
         self.queue_draw();
         if let Some(callback) = self.imp().on_select.borrow().as_ref() {
+            callback();
+        }
+    }
+
+    /// Selects on behalf of the user.
+    fn pick(&self, path: PathBuf) {
+        self.select(Some(path));
+        if let Some(callback) = self.imp().on_pick.borrow().as_ref() {
             callback();
         }
     }
@@ -340,7 +366,7 @@ impl SizeMap {
             .and_then(|index| cell_path(&cells, index))
         };
         if let Some(path) = next {
-            self.select(Some(path));
+            self.pick(path);
         }
     }
 
@@ -513,7 +539,10 @@ impl SizeMap {
         if let Some(index) = self.selected_index(&cells) {
             // Two frames, so that the selection is visible on any colour.
             let rect = bounds(&cells[index].rect);
-            let strong = if self.has_focus() { 1.0 } else { 0.55 };
+            // A tiny item gets a larger frame, or it could not be found in the map.
+            let grow = |side: f32| ((MIN_FRAME - side) / 2.0).max(0.0);
+            let rect = rect.inset_r(-grow(rect.width()), -grow(rect.height()));
+            let strong = if self.has_focus() { 1.0 } else { 0.8 };
             let frame = |inset: f32, width: f32, color: gdk::RGBA| {
                 let outline = gsk::RoundedRect::from_rect(rect.inset_r(inset, inset), 0.0);
                 snapshot.append_border(&outline, &[width; 4], &[color; 4]);

@@ -65,10 +65,13 @@ popisuje kapitola [Sestavení](#sestavení).
   porovnání se nepřepíšou a když se nezkopíruje vše, nic se nesmaže
 - symbolické odkazy a nečitelné složky se vynechají a v seznamu je to vidět
 
-**Mapa velikostí** (Ctrl+G) místo seznamu v panelu: čím větší soubor nebo složka, tím větší plocha
+**Mapa velikostí** (Ctrl+G) aktivního panelu se zobrazí v místě druhého: čím větší soubor nebo
+složka, tím větší plocha
+- sleduje kurzor v seznamu, klepnutí v mapě naopak přesune kurzor v seznamu; Tab přejde do
+  mapy a zpět
 - barvy podle druhu souborů s legendou, po najetí myší jméno, velikost a podíl
-- dvojklik nebo Enter otevře složku, Backspace jde ven, šipky vybírají, F3, F5, F6 a F8
-  pracují s vybranou položkou, Esc vrátí seznam
+- v mapě dvojklik nebo Enter otevře složku, Backspace jde ven, šipky vybírají, F3, F5, F6 a F8
+  pracují s položkou vybranou v mapě, i hluboko ve složkách; Esc mapu zavře
 - velikosti se počítají na pozadí a mapa se průběžně doplňuje; funguje i v archivech a na serveru
 
 **Vlastnosti a oprávnění (Alt+Enter, Ctrl+F2)**

@@ -51,6 +51,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Wed Dec 23 2026 Salamander RS contributors - 0.7.4-1
+- The size map is shown in the place of the other panel and follows the cursor
+- Check marks of the size map and hidden items in the menu
+
 * Tue Dec 22 2026 Salamander RS contributors - 0.7.3-1
 - Synchronization keeps directories with content changed since the comparison
 - Windows: refuse server names with a drive, fix batch renames differing in case

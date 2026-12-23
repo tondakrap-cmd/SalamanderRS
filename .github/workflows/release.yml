@@ -174,36 +174,3 @@ jobs:
             packages/linux/debian/*.deb packages/linux/rpm/*.rpm \
             packages/windows/*-setup.exe packages/android/*.apk
           echo "Koncept vydání $VERSION je připravený: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
-
-  # Temporary: tries the instructions for the signing key in README.md on real Windows.
-  key:
-    if: github.event_name == 'push'
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Follow the instructions
-        shell: powershell
-        run: |
-          $readme = Get-Content README.md -Raw -Encoding UTF8
-          $commands = [regex]::Match($readme, '(?s)```powershell\r?\n(.*?)```').Groups[1].Value
-          Invoke-Expression $commands
-          Get-ChildItem "$HOME\SalamanderRS-klic" | Select-Object Name, Length
-          "left in the store: $(@(Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Salamander RS').Count)"
-      - name: Read the key as the release does
-        shell: bash
-        run: |
-          folder=$(cygpath "$USERPROFILE")/SalamanderRS-klic
-          KEYSTORE=$(cat "$folder/ANDROID_KEYSTORE_BASE64.txt")
-          base64 -di <<< "$KEYSTORE" > release.keystore
-          cmp release.keystore "$folder/salamander-rs.pfx"
-          PASSWORD=$(tr -d '\r\n' < "$folder/ANDROID_KEYSTORE_PASSWORD.txt")
-          export PASSWORD
-          alias=$(LC_ALL=C keytool -list -v -keystore release.keystore -storepass:env PASSWORD | tr -d '\r' | sed -n 's/^Alias name: //p' | head -1)
-          echo "alias: $alias"
-          LC_ALL=C keytool -list -v -keystore release.keystore -storepass:env PASSWORD | grep -E "Entry type|Valid from|Signature algorithm|Public Key"
-          echo test > test.txt
-          jar cf test.jar test.txt
-          jarsigner -keystore release.keystore -storepass:env PASSWORD test.jar "$alias"

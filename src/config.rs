@@ -21,6 +21,8 @@ pub struct Config {
     /// Shows the `..` row leading to the parent directory.
     pub show_parent_entry: bool,
     pub hotpaths: [Option<PathBuf>; HOTPATH_COUNT],
+    /// The filter looks for its text anywhere in names, otherwise at their beginning.
+    pub filter_anywhere: bool,
     /// Looks for new versions by itself.
     pub update_check: bool,
 }
@@ -40,6 +42,7 @@ impl Default for Config {
             show_owner_column: false,
             show_parent_entry: false,
             hotpaths: Default::default(),
+            filter_anywhere: true,
             update_check: true,
         }
     }
@@ -138,6 +141,7 @@ impl Config {
                 "column_permissions" => config.show_permissions_column = flag(),
                 "column_owner" => config.show_owner_column = flag(),
                 "parent_entry" => config.show_parent_entry = flag(),
+                "filter_anywhere" => config.filter_anywhere = flag(),
                 "update_check" => config.update_check = flag(),
                 _ => {
                     if let Some(index) = key
@@ -171,7 +175,7 @@ impl Config {
         output.push_str(&format!(
             "show_hidden={}\nwidth={}\nheight={}\nmaximized={}\npaned_position={}\n\
              column_ext={}\ncolumn_permissions={}\ncolumn_owner={}\nparent_entry={}\n\
-             update_check={}\n",
+             filter_anywhere={}\nupdate_check={}\n",
             self.show_hidden,
             self.width,
             self.height,
@@ -181,6 +185,7 @@ impl Config {
             self.show_permissions_column,
             self.show_owner_column,
             self.show_parent_entry,
+            self.filter_anywhere,
             self.update_check,
         ));
         output
@@ -206,6 +211,7 @@ mod tests {
             show_owner_column: true,
             show_parent_entry: true,
             hotpaths: Default::default(),
+            filter_anywhere: false,
             update_check: false,
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));

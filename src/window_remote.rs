@@ -706,6 +706,7 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
         }
         let path = dir.join(&name);
         let focus = remote::virtual_path(&connection.server.id, &path);
+        panel.show_despite_filter(&focus);
         run_path_mutation(&window, &state, panel, focus, if file { "Vytvářím soubor" } else { "Vytvářím složku" }, move || {
             let (created, title) = if file {
                 (transfer::create_file(&connection, &path), "Vytvoření souboru selhalo")

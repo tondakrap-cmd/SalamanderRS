@@ -171,7 +171,7 @@ fn describe_type(entry: &FileEntry) -> String {
             // Sniff the first bytes so files without a telling name are recognised too. A file
             // that is only in the cloud would be downloaded by that, so its name has to do.
             let mut head = vec![0u8; 4096];
-            let read = if sys::is_online_only(entry.attributes) {
+            let read = if std::fs::metadata(&entry.path).is_ok_and(|metadata| sys::is_online_only(&metadata)) {
                 0
             } else {
                 File::open(&entry.path).and_then(|mut file| file.read(&mut head)).unwrap_or(0)

@@ -205,7 +205,7 @@ pub struct DiskSpace {
 }
 
 /// Files that are only in the cloud are a matter of Windows.
-pub fn is_online_only(_attributes: Option<u32>) -> bool {
+pub fn is_online_only(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 

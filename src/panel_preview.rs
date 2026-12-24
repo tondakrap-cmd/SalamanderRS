@@ -12,7 +12,6 @@ use gtk::prelude::*;
 use super::{bottom_labels, heading_buttons, Location, Panel};
 use crate::model::{format_modified, EntryKind, FileEntry};
 use crate::preview::{self, Content, Preview, Source};
-use crate::sys;
 use crate::wait::NOTICE_DELAY;
 
 /// Files the cursor only passes are not read.
@@ -312,9 +311,6 @@ impl Panel {
                 return Err("Nadřazená složka".to_owned());
             }
             match location {
-                Location::Dir(_) if item.kind == EntryKind::File && sys::is_online_only(item.attributes) => {
-                    Err("Soubor je jen v cloudu a náhled by ho stáhl.\nZobrazí ho F3.".to_owned())
-                }
                 Location::Dir(_) => Ok(Source::Local(item.path.clone())),
                 Location::Archive { archive, .. } => match item.kind {
                     EntryKind::File | EntryKind::Directory => {

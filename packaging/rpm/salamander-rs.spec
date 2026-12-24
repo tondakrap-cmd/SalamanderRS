@@ -54,6 +54,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Thu Dec 24 2026 Salamander RS contributors - 0.10.0-1
+- Preview of the file under the cursor in the place of the other panel (Ctrl+P)
+- The viewer recognizes Windows-1250, ISO 8859-2 and UTF-16, and the encoding can be chosen
+
 * Thu Dec 24 2026 Salamander RS contributors - 0.9.0-1
 - Filter of names in the active panel next to the menu (Ctrl+F)
 - Hot paths are opened, saved and removed under a star in the heading of each panel

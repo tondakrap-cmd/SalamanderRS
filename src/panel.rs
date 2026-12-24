@@ -1721,6 +1721,7 @@ impl Panel {
         }
         self.state.borrow_mut().map.frozen = false;
         self.follow_cursor();
+        self.update_preview(false);
         self.update_info();
         self.update_status();
     }

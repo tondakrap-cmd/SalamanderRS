@@ -54,6 +54,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Fri Dec 25 2026 Salamander RS contributors - 0.12.0-1
+- OneDrive, Google Drive and SFTP servers in the Android application
+- An archive that cannot be created no longer leaks memory
+
 * Thu Dec 24 2026 Salamander RS contributors - 0.11.0-1
 - Tree of directories in the preview, with the files of the selected one below it
 - Typing a name in the tree finds a directory or a file

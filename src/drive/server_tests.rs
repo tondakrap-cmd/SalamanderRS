@@ -597,3 +597,25 @@ fn connects_again_and_browses_during_a_transfer() {
     // An operation that still holds the old connection must not open it again.
     assert!(service.list(&path, &NO).is_err());
 }
+
+#[test]
+fn unreadable_names_never_lead_to_another_file() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(world) = World::connected() else { return };
+    let (service, root) = (world.service(), world.root());
+    let unreadable = root.join("dir").join(std::ffi::OsStr::from_bytes(b"\xff"));
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(&unreadable, "").unwrap();
+    fs::write(root.join("dir/\u{fffd}"), "").unwrap();
+    let items = service.list(root.join("dir").to_str().unwrap(), &NO).unwrap();
+    assert_eq!((items.len(), items[0].name.as_str(), items[1].kind), (2, "\u{fffd}", ItemKind::Special));
+    let shown = world.remote("dir").join(&items[1].name);
+    let deleted = transfer::delete(&world.drives, &[shown.clone()], &NO, &mut Overwrite);
+    assert!(errors(&deleted)[0].contains("UTF-8"));
+    assert!(errors(&world.run(true, &[shown], &world.local()))[0].contains("UTF-8"));
+    // A directory with it is copied with an error and stays when it is moved.
+    assert_eq!(errors(&world.run(true, &[world.remote("dir")], &world.local())).len(), 1);
+    assert!(unreadable.exists() && world.local().join("dir/\u{fffd}").exists());
+    assert!(!errors(&transfer::delete(&world.drives, &[world.remote("dir")], &NO, &mut Overwrite)).is_empty());
+    assert!(unreadable.exists());
+}

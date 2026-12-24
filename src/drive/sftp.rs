@@ -62,6 +62,17 @@ fn absolute(path: std::ffi::OsString) -> Result<String> {
     }
 }
 
+/// Ends the shown name of an entry whose real name is not in UTF-8. Such a name leads nowhere:
+/// without the mark it could be the name of another file, which would then be deleted instead.
+const UNREADABLE: &str = " (nečitelné jméno)";
+
+fn check(path: &str) -> Result<()> {
+    if path.split('/').any(|name| name.ends_with(UNREADABLE)) {
+        return other("jméno není v UTF-8, aplikace s ním neumí pracovat");
+    }
+    Ok(())
+}
+
 fn stamp(attrs: &Attrs) -> String {
     format!("{:?} {:?} {:?}", attrs.mtime, attrs.size, attrs.permissions)
 }
@@ -249,6 +260,7 @@ fn put_in_place(sftp: &mut Sftp, part: &Path, target: &Path, replace: bool) -> A
 
 impl Service for Remote {
     fn list(&self, directory: &str, cancel: &AtomicBool) -> Result<Vec<Item>> {
+        check(directory)?;
         self.run(true, cancel, |sftp| {
             let mut items = Vec::new();
             for entry in sftp.read_dir(Path::new(directory))? {
@@ -257,9 +269,9 @@ impl Service for Remote {
                 }
                 match entry.name.to_str() {
                     Some(name) => items.push(item(sftp, &join(directory, name), name.to_owned(), &entry.attrs)?),
-                    // It can be seen, but there is no way to name it.
+                    // It can be seen, but not used.
                     None => items.push(Item {
-                        name: entry.name.to_string_lossy().into_owned(),
+                        name: entry.name.to_string_lossy().into_owned() + UNREADABLE,
                         kind: ItemKind::Special,
                         size: 0,
                         modified: entry.attrs.mtime.map(i64::from),
@@ -274,6 +286,7 @@ impl Service for Remote {
     }
 
     fn stat(&self, path: &str, cancel: &AtomicBool) -> Result<Option<Item>> {
+        check(path)?;
         self.run(true, cancel, |sftp| match sftp.try_lstat(Path::new(path))? {
             Some(attrs) => item(sftp, path, split(path).1.to_owned(), &attrs).map(Some),
             None => Ok(None),
@@ -281,6 +294,7 @@ impl Service for Remote {
     }
 
     fn download(&self, path: &str, output: &Path, control: &mut Control) -> Result<()> {
+        check(path)?;
         let result = self.run(false, control.cancel, |sftp| {
             if !sftp.stat(Path::new(path))?.is_file() {
                 return Err(failure("není to soubor"));
@@ -297,6 +311,7 @@ impl Service for Remote {
     }
 
     fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+        check(path)?;
         let local = |error: std::io::Error| failure(&error.to_string());
         let mut random = [0; 6];
         getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
@@ -354,6 +369,7 @@ impl Service for Remote {
     }
 
     fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+        check(path)?;
         self.change("MKDIR", path, cancel, |sftp| {
             if exists(sftp, path)? {
                 return Err(failure("cíl již existuje"));
@@ -363,6 +379,7 @@ impl Service for Remote {
     }
 
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
+        check(path)?;
         self.run(true, cancel, |sftp| {
             let own = sftp.lstat(Path::new(path))?;
             let target = if own.is_symlink() { stamp(&sftp.stat(Path::new(path))?) } else { String::new() };
@@ -372,6 +389,7 @@ impl Service for Remote {
 
     /// There is no trash, everything is deleted for good.
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()> {
+        check(path)?;
         if path == "/" {
             return other("celý server smazat nejde");
         }
@@ -389,6 +407,7 @@ impl Service for Remote {
     }
 
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()> {
+        check(from).and_then(|()| check(to))?;
         let mut between_disks = false;
         let result = self.change("RENAME", &format!("{from} -> {to}"), cancel, |sftp| {
             if exists(sftp, to)? {
@@ -422,6 +441,7 @@ impl Service for Remote {
     }
 
     fn canonical(&self, path: &str, follow: bool, cancel: &AtomicBool) -> Result<String> {
+        check(path)?;
         if follow {
             return absolute(self.run(true, cancel, |sftp| sftp.realpath(Path::new(path)))?);
         }

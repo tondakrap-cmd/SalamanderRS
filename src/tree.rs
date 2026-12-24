@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::archive::Index;
-use crate::model::{format_bytes, EntryKind};
+use crate::model::{format_bytes, quick_match, EntryKind};
 use crate::sys;
 
 /// The cursor of the list only stops at the directory, so the disk is not read for long because
@@ -342,6 +342,38 @@ impl Tree {
         rows
     }
 
+    /// Lines with a directory of the typed name, in the order of the tree and also those that are
+    /// now collapsed. The number says which is the first one from the line of `start` on.
+    pub fn search(&self, typed: &str, start: usize) -> (Vec<usize>, usize) {
+        let is_match = quick_match(typed);
+        let is_match = |folder: usize| is_match(&self.folders[folder].name.to_string_lossy().to_lowercase());
+        let start = self.joined(start);
+        let mut before = start != 0;
+        let mut first = 0;
+        let mut found = Vec::new();
+        for row in self.rows(Row::ROOT, &vec![true; self.folders.len()]) {
+            before &= row.folder != start;
+            let mut folder = row.first;
+            while folder != row.folder && !is_match(folder) {
+                folder = self.folders[folder].children[0];
+            }
+            if is_match(folder) {
+                found.push(row.folder);
+                first += usize::from(before);
+            }
+        }
+        // After the last one it goes on from the beginning.
+        let first = if first < found.len() { first } else { 0 };
+        (found, first)
+    }
+
+    /// Expands everything above the directory.
+    pub fn reveal(&self, folder: usize, expanded: &mut [bool]) {
+        for above in self.way(folder) {
+            expanded[self.folders[above].parent] = true;
+        }
+    }
+
     /// A small tree is shown whole and a large one only to the level that is still easy to
     /// survey.
     pub fn open(&self) -> Vec<bool> {
@@ -495,6 +527,33 @@ z.txt 1
         assert_eq!(opened(&tree), "├ A ?\n├ b ?\n└ c ?\nz.txt 1\n");
         assert!(tree.unfinished);
         assert_eq!(tree.status(), "Nejméně 1 souborů, 3 adresářů — 1 B, strom není celý");
+    }
+
+    #[test]
+    fn searching_by_name() {
+        let dir = sample();
+        fs::create_dir_all(dir.path().join("c/Dee")).unwrap();
+        fs::write(dir.path().join("c/file"), "").unwrap();
+        let tree = read(dir.path(), Duration::MAX);
+        let at = |path: &str| tree.nearest(Path::new(path));
+        // Also in the middle of a line.
+        assert_eq!(tree.search("dee", 0), (vec![at("b/deep/er"), at("c/Dee")], 0));
+        assert_eq!(tree.search("DEEP", 0), (vec![at("b/deep/er")], 0));
+        assert_eq!(tree.search("er", 0), (vec![at("b/deep/er")], 0));
+        assert_eq!(tree.search("?e", 0).0.len(), 2);
+        assert_eq!(tree.search("file", 0), (vec![], 0));
+        // From where the user is, and then from the beginning.
+        assert_eq!(tree.search("dee", at("b/deep")).1, 0);
+        assert_eq!(tree.search("dee", at("c")).1, 1);
+        assert_eq!(tree.search("a", at("c")), (vec![at("A")], 0));
+
+        let mut expanded = vec![false; expanded_len(&tree)];
+        tree.reveal(at("b/deep/er"), &mut expanded);
+        assert_eq!(drawing(&tree, &expanded), "├ A 100 B\n├ b 23 B\n│ └ deep/er 3 B\n└ c+ 0 B\nz.txt 1\n");
+    }
+
+    fn expanded_len(tree: &Tree) -> usize {
+        tree.open().len()
     }
 
     #[test]

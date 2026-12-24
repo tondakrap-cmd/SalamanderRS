@@ -629,6 +629,15 @@ fn digit_of_keycode(keycode: u32) -> Option<usize> {
     digit.map(|digit| digit as usize)
 }
 
+fn is_modifier(key: gtk::gdk::Key) -> bool {
+    use gtk::gdk::Key;
+    matches!(
+        key,
+        Key::Shift_L | Key::Shift_R | Key::Caps_Lock | Key::Control_L | Key::Control_R | Key::Alt_L | Key::Alt_R
+            | Key::ISO_Level3_Shift | Key::Super_L | Key::Super_R
+    )
+}
+
 /// Character typed without Ctrl/Alt/Super, used for quick search.
 fn typed_char(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> Option<char> {
     use gtk::gdk::ModifierType;
@@ -719,6 +728,8 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
                     panel.quick_search_next(false);
                     return glib::Propagation::Stop;
                 }
+                // Shift comes before the character typed with it.
+                _ if is_modifier(key) => return glib::Propagation::Proceed,
                 _ => {}
             }
             if let Some(ch) = typed_char(key, modifiers) {
@@ -900,6 +911,23 @@ fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, whi
         let panel = state.panel(which);
         if panel.tree_targeted() {
             let (ctrl, shift, alt) = (ModifierType::CONTROL_MASK, ModifierType::SHIFT_MASK, ModifierType::ALT_MASK);
+            let tree = panel.folder_tree();
+            if tree.search_active() {
+                match key {
+                    Key::Escape if held.is_empty() => tree.search_end(),
+                    Key::BackSpace if held.is_empty() => tree.search_pop(),
+                    Key::Down | Key::KP_Down if held.is_empty() => tree.search_next(true),
+                    Key::Up | Key::KP_Up if held.is_empty() => tree.search_next(false),
+                    _ if is_modifier(key) => return glib::Propagation::Proceed,
+                    _ => match typed_char(key, modifiers) {
+                        Some(typed) => tree.search_push(typed),
+                        None => tree.search_end(),
+                    },
+                }
+                if tree.search_active() || matches!(key, Key::Escape | Key::BackSpace) {
+                    return glib::Propagation::Stop;
+                }
+            }
             let step = step_for_key(key).filter(|_| (held & !shift).is_empty() && !panel.tree_in_files());
             if let Some(step) = step {
                 panel.tree_step(step);
@@ -929,6 +957,10 @@ fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, whi
             };
             if let Some(action) = action {
                 activate(&window, action);
+                return glib::Propagation::Stop;
+            }
+            if let Some(typed) = typed_char(key, modifiers).filter(|typed| *typed != ' ') {
+                tree.search_push(typed);
                 return glib::Propagation::Stop;
             }
         }
@@ -1374,6 +1406,7 @@ Zobrazení a nástroje
   Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, strom složky a archivu
     Tab do náhledu a zpět (šipky posouvají), Esc v náhledu ho zavře
     Ve stromu: →/← rozbalit / sbalit, + - * rozbalit, sbalit, rozbalit vše, Enter otevřít v panelu,
+    psaní písmen — hledání složky i ve sbalených větvích (↑/↓ další shoda, Esc konec),
     Tab na soubory pod stromem; F3, F5, F8 a další pracují s tím, co je vybrané ve stromu
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
@@ -3182,6 +3215,7 @@ fn show_error(window: &gtk::ApplicationWindow, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_ui::TreeStep;
 
     /// Handles events until `done`.
     fn wait_for(what: &str, done: impl Fn() -> bool) {
@@ -3310,5 +3344,70 @@ mod tests {
         assert!(panel.tree_targeted());
         wait_for("another tree", || panel.selected_or_cursor() == [root.join("b")]);
         assert_eq!(panel.dir(), root);
+
+        searching_in_the_tree();
+    }
+
+    fn searching_in_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap().join("root");
+        for path in ["a/x/deep/1.txt", "a/x/2.txt", "b/x/dee/3.txt", "b/x/dee/4.txt", "b/5.txt", "c/6.txt"] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "").unwrap();
+        }
+        let panel = Panel::new(root.parent(), None, false, false);
+        let other = Panel::new(root.parent(), None, false, false);
+        panel.place_pages_in(&other);
+        wait_for("directory", || panel.shown_names() == ["root"]);
+        panel.show_preview();
+        panel.set_preview_reading(true);
+        wait_for("tree", || panel.tree_targeted());
+        let tree = panel.folder_tree();
+        let is_at = |path: &str| assert_eq!(panel.selected_or_cursor(), [root.join(path)], "{:?}", tree.search_text());
+        tree.step(TreeStep::Collapse);
+        let collapsed = tree.shown_rows();
+        assert_eq!(collapsed, 4);
+
+        // Only the way to the one found is expanded.
+        tree.search_push('D');
+        is_at("a/x/deep");
+        assert_eq!(tree.shown_rows(), 5);
+        tree.search_next(true);
+        is_at("b/x/dee");
+        assert_eq!(tree.shown_rows(), 5);
+        tree.search_next(true);
+        is_at("a/x/deep");
+        tree.search_next(false);
+        is_at("b/x/dee");
+        // Nothing has such a name.
+        tree.search_push('x');
+        is_at("b/x/dee");
+        assert!(tree.search_text().unwrap().contains("<b>D</b>   2. z 2"));
+
+        // The tree read again meanwhile does not stop it.
+        fs::create_dir(root.join("a/d")).unwrap();
+        panel.reload();
+        wait_for("read again", || tree.search_text().is_some_and(|text| text.contains("3. z 3")));
+        is_at("b/x/dee");
+        assert_eq!(tree.shown_rows(), 5);
+
+        // Without the last character it is where it was.
+        tree.search_pop();
+        assert!(!tree.search_active());
+        is_at("");
+        assert_eq!(tree.shown_rows(), 4);
+
+        // When it ends, the one found stays, and its files can be searched.
+        tree.search_push('?');
+        tree.search_push('e');
+        tree.search_push('e');
+        tree.search_next(true);
+        tree.search_end();
+        is_at("b/x/dee");
+        assert!(panel.tree_go_to_files(true));
+        tree.search_push('4');
+        is_at("b/x/dee/4.txt");
+        tree.search_end();
+        is_at("b/x/dee/4.txt");
     }
 }

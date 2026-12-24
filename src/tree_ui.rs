@@ -9,7 +9,7 @@ use gtk::glib::{self, BoxedAnyObject};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, pango};
 
-use crate::model::format_bytes;
+use crate::model::{format_bytes, quick_match};
 use crate::tree::{printable, Row, Tree};
 
 /// Width of one level.
@@ -51,6 +51,20 @@ struct Shown {
     expanded: Vec<bool>,
 }
 
+/// A name is being typed and the first item with it is selected.
+struct Search {
+    typed: String,
+    in_files: bool,
+    /// Where it began: the directory, or the position of the file.
+    start: usize,
+    /// What was expanded then. Directories expanded on the way to one found are collapsed again
+    /// when the search goes elsewhere.
+    expanded: Vec<bool>,
+    found: Vec<usize>,
+    /// Which of them is selected.
+    at: usize,
+}
+
 type Callback = RefCell<Option<Rc<dyn Fn()>>>;
 
 pub struct Inner {
@@ -72,6 +86,7 @@ pub struct Inner {
     in_files: Cell<bool>,
     /// Relative path to select in the next tree that has it, after a rename.
     awaited: RefCell<Option<PathBuf>>,
+    search: RefCell<Option<Search>>,
     /// The rows are being replaced.
     changing: Cell<bool>,
     on_select: Callback,
@@ -242,6 +257,7 @@ impl FolderTree {
             branches: RefCell::default(),
             in_files: Cell::default(),
             awaited: RefCell::default(),
+            search: RefCell::default(),
             changing: Cell::default(),
             on_select: RefCell::default(),
             on_open: RefCell::default(),
@@ -270,6 +286,7 @@ impl FolderTree {
         inner.selection.connect_selected_notify(move |_| {
             if let Some(tree) = upgrade(&weak).filter(|tree| !tree.0.changing.get()) {
                 tree.0.awaited.take();
+                tree.0.search.take();
                 tree.show_files(None);
                 tree.notify_select();
             }
@@ -278,6 +295,7 @@ impl FolderTree {
         inner.files_selection.connect_selected_notify(move |_| {
             if let Some(tree) = upgrade(&weak).filter(|tree| !tree.0.changing.get()) {
                 tree.0.awaited.take();
+                tree.0.search.take();
                 tree.notify_select();
             }
         });
@@ -286,7 +304,9 @@ impl FolderTree {
             let weak = Rc::downgrade(inner);
             focus.connect_enter(move |_| {
                 if let Some(tree) = upgrade(&weak) {
-                    tree.0.in_files.set(in_files);
+                    if tree.0.in_files.replace(in_files) != in_files {
+                        tree.0.search.take();
+                    }
                     tree.notify_select();
                 }
             });
@@ -444,6 +464,7 @@ impl FolderTree {
         inner.shown.take();
         inner.in_files.set(false);
         inner.awaited.take();
+        inner.search.take();
         inner.changing.set(false);
     }
 
@@ -460,6 +481,13 @@ impl FolderTree {
         let old = inner.shown.take().filter(|old| old.root == root);
         let old_folder = self.selected_row().filter(|_| old.is_some()).map_or(0, |row| row.folder);
         let old_file = inner.files_selection.selected();
+        let mut search = inner.search.take().filter(|_| old.is_some());
+        if let (Some(search), Some(old)) = (&mut search, &old) {
+            search.expanded = tree.open_like(&old.tree, &search.expanded);
+            if !search.in_files {
+                search.start = tree.nearest(&old.tree.path(search.start));
+            }
+        }
         let (expanded, mut selected) = match &old {
             Some(old) => (tree.open_like(&old.tree, &old.expanded), tree.nearest(&old.tree.path(old_folder))),
             None => (tree.open(), 0),
@@ -503,6 +531,9 @@ impl FolderTree {
             self.focus();
         }
         *inner.awaited.borrow_mut() = awaited;
+        if let Some(search) = search {
+            self.search_again(search);
+        }
         self.notify_select();
     }
 
@@ -561,6 +592,7 @@ impl FolderTree {
     /// Expands or collapses a row, with `all` also everything in it.
     fn set_expanded(&self, position: u32, expand: bool, all: bool) {
         let inner = &self.0;
+        inner.search.take();
         let Some(row) = self.row(position) else { return };
         let below = (position + 1..inner.rows.n_items())
             .take_while(|below| self.row(*below).is_some_and(|below| below.depth > row.depth))
@@ -609,6 +641,161 @@ impl FolderTree {
             TreeStep::Expand => self.set_expanded(position, true, false),
             TreeStep::Collapse => self.set_expanded(position, false, row.depth == 0),
             TreeStep::ExpandAll => self.set_expanded(position, true, true),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shown_rows(&self) -> u32 {
+        self.0.rows.n_items()
+    }
+
+    // ---- Search by typing a name, like in the list ----
+
+    pub fn search_active(&self) -> bool {
+        self.0.search.borrow().is_some()
+    }
+
+    /// For the user, with markup.
+    pub fn search_text(&self) -> Option<String> {
+        let search = self.0.search.borrow();
+        let Search { typed, in_files, found, at, .. } = search.as_ref()?;
+        let what = if *in_files { "souboru" } else { "složky" };
+        let more = if found.len() > 1 { format!("   {}. z {} (↑/↓)", at + 1, found.len()) } else { String::new() };
+        Some(format!("Hledání {what}: <b>{}</b>{more}", glib::markup_escape_text(typed)))
+    }
+
+    /// Adds a character, unless there would be nothing with such a name.
+    pub fn search_push(&self, typed: char) {
+        let inner = &self.0;
+        let in_files = inner.in_files.get();
+        let mut search = inner.search.take().unwrap_or_else(|| Search {
+            typed: String::new(),
+            in_files,
+            start: match inner.files_selection.selected() {
+                _ if !in_files => self.selected_row().map_or(0, |row| row.folder),
+                gtk::INVALID_LIST_POSITION => 0,
+                position => position as usize,
+            },
+            expanded: inner.shown.borrow().as_ref().map(|shown| shown.expanded.clone()).unwrap_or_default(),
+            found: Vec::new(),
+            at: 0,
+        });
+        search.typed.push(typed);
+        let (found, at) = self.find(&search);
+        if found.is_empty() {
+            inner.paned.error_bell();
+            search.typed.pop();
+            if !search.typed.is_empty() {
+                *inner.search.borrow_mut() = Some(search);
+            }
+            return;
+        }
+        self.go_to_found(Search { found, at, ..search });
+    }
+
+    /// Takes the last character back; without the first one everything is as it was before.
+    pub fn search_pop(&self) {
+        let Some(mut search) = self.0.search.take() else { return };
+        search.typed.pop();
+        let (found, at) = if search.typed.is_empty() { (vec![search.start], 0) } else { self.find(&search) };
+        let is_over = search.typed.is_empty();
+        self.go_to_found(Search { found, at, ..search });
+        if is_over {
+            self.search_end();
+        }
+    }
+
+    /// Goes to another one with the name, after the last one to the first.
+    pub fn search_next(&self, forward: bool) {
+        let Some(search) = self.0.search.take() else { return };
+        let count = search.found.len();
+        let at = (search.at + if forward { 1 } else { count - 1 }) % count;
+        self.go_to_found(Search { at, ..search });
+    }
+
+    pub fn search_end(&self) {
+        if self.0.search.take().is_some() {
+            self.notify_select();
+        }
+    }
+
+    fn find(&self, search: &Search) -> (Vec<usize>, usize) {
+        let shown = self.0.shown.borrow();
+        let (Some(Shown { tree, .. }), Some(row)) = (shown.as_ref(), self.selected_row()) else { return Default::default() };
+        if !search.in_files {
+            return tree.search(&search.typed, search.start);
+        }
+        let is_match = quick_match(&search.typed);
+        let files = tree.folder(row.folder).files.iter().enumerate();
+        let found: Vec<usize> =
+            files.filter(|(_, file)| is_match(&file.name.to_string_lossy().to_lowercase())).map(|(index, _)| index).collect();
+        let at = found.iter().position(|index| *index >= search.start).unwrap_or(0);
+        (found, at)
+    }
+
+    /// The tree was read again, and what is selected stays.
+    fn search_again(&self, search: Search) {
+        let selected = if search.in_files {
+            Some(self.0.files_selection.selected() as usize)
+        } else {
+            self.selected_row().map(|row| row.folder)
+        };
+        let (found, _) = self.find(&search);
+        if let Some(at) = found.iter().position(|found| Some(*found) == selected) {
+            *self.0.search.borrow_mut() = Some(Search { found, at, ..search });
+        }
+    }
+
+    fn go_to_found(&self, search: Search) {
+        let inner = &self.0;
+        let Some(&found) = search.found.get(search.at) else { return };
+        inner.awaited.take();
+        // The user has not chosen anything else meanwhile.
+        inner.changing.set(true);
+        if search.in_files {
+            let flags = gtk::ListScrollFlags::SELECT | gtk::ListScrollFlags::FOCUS;
+            inner.files_list.scroll_to(found as u32, flags, None);
+        } else {
+            let (both, wanted) = {
+                let shown = inner.shown.borrow();
+                let Some(Shown { tree, expanded, .. }) = shown.as_ref() else { return inner.changing.set(false) };
+                let mut wanted = search.expanded.clone();
+                tree.reveal(found, &mut wanted);
+                (expanded.iter().zip(&wanted).map(|(now, wanted)| *now || *wanted).collect(), wanted)
+            };
+            // The row with the keyboard must not disappear before the keyboard is elsewhere.
+            self.show_expanded(both);
+            self.select(found, true);
+            self.show_expanded(wanted);
+            self.select(found, true);
+        }
+        inner.changing.set(false);
+        if !search.in_files {
+            self.show_files(None);
+        }
+        *inner.search.borrow_mut() = Some(search);
+        self.notify_select();
+    }
+
+    /// Changes only the rows that differ.
+    fn show_expanded(&self, wanted: Vec<bool>) {
+        let inner = &self.0;
+        let rows = {
+            let mut shown = inner.shown.borrow_mut();
+            let Some(Shown { tree, expanded, .. }) = shown.as_mut().filter(|shown| shown.expanded != wanted) else { return };
+            *expanded = wanted;
+            let mut rows = vec![Row::ROOT];
+            rows.extend(tree.rows(Row::ROOT, expanded));
+            rows
+        };
+        let count = inner.rows.n_items() as usize;
+        let shorter = count.min(rows.len());
+        let same = |position: usize, row: &Row| self.row(position as u32).as_ref() == Some(row);
+        let start = (0..shorter).take_while(|index| same(*index, &rows[*index])).count();
+        let end = (0..shorter - start).take_while(|index| same(count - 1 - index, &rows[rows.len() - 1 - index])).count();
+        inner.rows.splice(start as u32, (count - start - end) as u32, &objects(&rows[start..rows.len() - end]));
+        for branch in inner.branches.borrow().values() {
+            branch.queue_draw();
         }
     }
 
@@ -665,6 +852,7 @@ impl FolderTree {
         if files && self.0.files.n_items() == 0 {
             return false;
         }
+        self.0.search.take();
         self.0.in_files.set(files);
         self.focus();
         true

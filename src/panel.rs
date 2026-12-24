@@ -15,7 +15,7 @@ use gtk::prelude::*;
 
 use crate::archive;
 use crate::model::{
-    format_bytes, format_modified, read_archive_directory, read_directory, wildcard_match,
+    format_bytes, format_modified, read_archive_directory, read_directory, quick_match, wildcard_match,
     CompareItem, DirectoryListing, EntryKind, EntryObject, FileEntry, Mask,
 };
 use crate::ops;
@@ -1632,22 +1632,13 @@ impl Panel {
     }
 
     fn find_quick_match(&self, query: &str, start: u32, forward: bool) -> Option<u32> {
-        let pattern = format!("{}*", query.to_lowercase());
-        let wildcard = query.contains(['*', '?']);
+        let is_match = quick_match(query);
         let matches = |position: u32| {
             self.sorted
                 .item(position)
                 .and_downcast::<EntryObject>()
                 .is_some_and(|entry| {
-                    entry.with_entry(|item| {
-                        if item.is_parent() {
-                            false
-                        } else if wildcard {
-                            wildcard_match(&pattern, &item.folded_name)
-                        } else {
-                            item.folded_name.starts_with(&pattern[..pattern.len() - 1])
-                        }
-                    })
+                    entry.with_entry(|item| !item.is_parent() && is_match(&item.folded_name))
                 })
         };
         let count = self.sorted.n_items();

@@ -502,6 +502,17 @@ impl Mask {
     }
 }
 
+/// What typing the beginning of a name finds; `*` and `?` stand for any characters. The names it
+/// is asked about are in lower case.
+pub fn quick_match(typed: &str) -> impl Fn(&str) -> bool {
+    let start = typed.to_lowercase();
+    let pattern = typed.contains(['*', '?']).then(|| format!("{start}*"));
+    move |name| match &pattern {
+        Some(pattern) => wildcard_match(pattern, name),
+        None => name.starts_with(&start),
+    }
+}
+
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
@@ -749,6 +760,8 @@ mod tests {
 
     #[test]
     fn wildcard_and_mask_matching() {
+        assert!(quick_match("No")("notes.txt") && !quick_match("tes")("notes.txt"));
+        assert!(quick_match("*T?s")("notes.txt") && !quick_match("?t")("notes.txt"));
         assert!(wildcard_match("*.txt", "notes.txt"));
         assert!(!wildcard_match("*.txt", "notes.txt.bak"));
         assert!(wildcard_match("a?c*", "abcdef"));

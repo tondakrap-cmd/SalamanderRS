@@ -1003,6 +1003,7 @@ fn copy_local(
         done,
         errors,
         cancelled: result.outcome == Outcome::Cancelled,
+        ..Default::default()
     }
 }
 

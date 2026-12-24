@@ -731,6 +731,8 @@ pub struct JobResult {
     pub done: u64,
     pub errors: Vec<OpError>,
     pub cancelled: bool,
+    /// Stopped by the limit of [`extract_within`].
+    pub over_limit: bool,
 }
 
 impl JobResult {
@@ -743,6 +745,8 @@ impl JobResult {
     }
 }
 
+const OVER_LIMIT: &str = "rozbalená data jsou větší než povolený limit";
+
 fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -753,11 +757,20 @@ fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
     }
 }
 
-pub fn extract(
+pub fn extract(request: &ExtractRequest, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> JobResult {
+    extract_within(request, u64::MAX, cancel, progress)
+}
+
+/// Like [`extract`], but ends before more than `limit` bytes are written. All the members count:
+/// an archive can hold several of the same name, though its listing shows only the last one.
+pub fn extract_within(
     request: &ExtractRequest,
+    limit: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
 ) -> JobResult {
+    let mut remaining = limit;
+    let mut over_limit = false;
     let mut result = JobResult::default();
     let mut reader = match Reader::open(request.archive) {
         Ok(reader) => reader,
@@ -843,6 +856,10 @@ pub fn extract(
             EntryKind::File if info.encrypted => {
                 Err("položka je zašifrovaná (heslo není podporováno)".to_owned())
             }
+            EntryKind::File if info.size > remaining => {
+                over_limit = true;
+                Err(OVER_LIMIT.to_owned())
+            }
             EntryKind::File => remove_existing(&target, request.overwrite).and_then(|_| {
                 let mut output = fs::OpenOptions::new()
                     .write(true)
@@ -855,7 +872,13 @@ pub fn extract(
                     }
                     match reader.read(&mut buffer) {
                         Ok(0) => break Ok(()),
+                        // Not every format says the size beforehand.
+                        Ok(read) if read as u64 > remaining => {
+                            over_limit = true;
+                            break Err(OVER_LIMIT.to_owned());
+                        }
                         Ok(read) => {
+                            remaining -= read as u64;
                             if let Err(error) = output.write_all(&buffer[..read]) {
                                 break Err(error.to_string());
                             }
@@ -878,6 +901,10 @@ pub fn extract(
         match outcome {
             Ok(()) => result.done += 1,
             Err(error) => result.fail(source, Some(target), error),
+        }
+        if over_limit {
+            result.over_limit = true;
+            break;
         }
     }
     // A link may precede its target in the archive.
@@ -1326,7 +1353,7 @@ pub fn modify(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn tree(root: &Path) -> bool {
@@ -1423,7 +1450,9 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
     }
 
-    fn raw_archive(path: &Path, members: &[(&str, u32, &str)]) {
+    pub const REGULAR: u32 = AE_IFREG;
+
+    pub fn raw_archive(path: &Path, members: &[(&str, u32, &str)]) {
         let mut writer = Writer::create(path, &PackFormat::Tar.write_format()).unwrap();
         for (name, kind, content) in members {
             let entry = NewEntry::new();

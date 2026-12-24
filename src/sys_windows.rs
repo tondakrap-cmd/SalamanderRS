@@ -13,7 +13,8 @@ use std::time::SystemTime;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
     SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Registry::{
@@ -323,10 +324,19 @@ pub fn format_attributes(attributes: u32) -> String {
         .collect()
 }
 
-/// Reading the file would first download it from the cloud (or recall it from an archive).
-pub fn is_online_only(attributes: Option<u32>) -> bool {
-    const REMOTE: u32 = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    attributes.is_some_and(|attributes| attributes & REMOTE != 0)
+/// Reading the file or listing the directory would first download it from the cloud (or recall
+/// it from an archive). [`attributes_of`] does not tell, it keeps only what the user can change.
+pub fn is_online_only(metadata: &std::fs::Metadata) -> bool {
+    const REMOTE: u32 =
+        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    metadata.file_attributes() & REMOTE != 0
+}
+
+/// Makes the file or directory look as if its data were elsewhere.
+#[cfg(test)]
+pub fn test_set_offline(path: &Path) {
+    let name = wide(path.as_os_str());
+    assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_OFFLINE) }, 0);
 }
 
 /// Runs `verb` ("open", "edit", "openas") on a file like a double click in Explorer. Blocks

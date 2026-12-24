@@ -45,6 +45,9 @@ pub fn decode(data: &[u8], truncated: bool) -> Option<Decoded> {
 }
 
 fn decode_utf16(data: &[u8], truncated: bool, unit: fn([u8; 2]) -> u16) -> Option<String> {
+    if data.len() % 2 != 0 && !truncated {
+        return None;
+    }
     let units = data.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
     let mut decoded = char::decode_utf16(units).peekable();
     let mut text = String::with_capacity(data.len() / 2);
@@ -63,8 +66,7 @@ fn decode_utf16(data: &[u8], truncated: bool, unit: fn([u8; 2]) -> u16) -> Optio
 /// a text in a language with Latin letters is refused.
 fn decode_legacy(data: &[u8]) -> Option<Decoded> {
     let is_control = |byte: u8| byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) || byte == 0x7f;
-    let accented = data.iter().filter(|byte| **byte >= 0x80).count();
-    if data.iter().any(|byte| is_control(*byte)) || accented * 2 > data.len() {
+    if data.iter().any(|byte| is_control(*byte)) {
         return None;
     }
     let (table, first, encoding) = if is_iso_8859_2(data) {
@@ -80,30 +82,72 @@ fn decode_legacy(data: &[u8]) -> Option<Decoded> {
             _ => table.get(usize::from(byte.checked_sub(first)?)).copied().filter(|ch| *ch != '\u{fffd}'),
         })
         .collect::<Option<String>>()?;
+    // Short Czech words can consist mostly of accented letters. Many letters from other languages
+    // mean another alphabet, such as Cyrillic.
+    let accented = data.iter().filter(|byte| **byte >= 0x80).count();
+    let is_usual = |ch: char| ch.is_ascii() || CZECH_AND_SLOVAK.contains(ch) || !ch.is_alphabetic();
+    if accented * 2 > data.len() && !text.chars().all(is_usual) {
+        return None;
+    }
     Some(Decoded { text, encoding })
 }
 
+const CZECH_AND_SLOVAK: &str = "ÁÄČĎÉĚÍĹĽŇÓÔŔŘŠŤÚŮÝŽáäčďéěíĺľňóôŕřšťúůýž";
+
 /// The encodings differ in the letters š, ť and ž, which Windows-1250 has below 0xA0. What they
 /// are in ISO 8859-2 are mostly symbols in Windows-1250, which do not stand so in a word. Windows
-/// had far more users, so it wins when in doubt.
+/// had far more users, so it wins when in doubt: a file with the only word `žák` is `ľák`.
 fn is_iso_8859_2(data: &[u8]) -> bool {
     if data.iter().any(|byte| (0x80..0xa0).contains(byte)) {
         return false;
     }
-    let is_letter = |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphabetic() || *byte >= 0xc0);
-    data.iter().enumerate().any(|(index, byte)| {
-        let next = is_letter(data.get(index + 1));
+    // Below 0xC0 those which are letters in both encodings.
+    let is_letter = |byte: Option<&u8>| {
+        byte.is_some_and(|byte| {
+            byte.is_ascii_alphabetic()
+                || *byte >= 0xc0
+                || matches!(byte, 0xa3 | 0xa5 | 0xaa | 0xaf | 0xb3 | 0xb9 | 0xba | 0xbc | 0xbe | 0xbf)
+        })
+    };
+    // ě ř ů and their capitals, in both encodings; Slovak has none of them.
+    let is_czech = data.iter().any(|byte| matches!(byte, 0xcc | 0xd8 | 0xd9 | 0xec | 0xf8 | 0xf9));
+    // Bytes of Ť and ť, in Windows-1250 « »: how many there are outside words, how many of them
+    // begin a word and how many end one.
+    let (mut upper, mut upper_begins, mut upper_ends) = (0, 0, 0);
+    let (mut lower, mut lower_ends) = (0, 0);
+    for (index, byte) in data.iter().enumerate() {
+        let following = data.get(index + 1);
+        let next = is_letter(following);
         let previous = index > 0 && is_letter(data.get(index - 1));
-        match byte {
+        let is_iso = match byte {
             // Š Ž, in Windows-1250 © ®.
             0xa9 | 0xae => next,
+            // ľ, there µ, which begins a unit.
+            0xb5 => next && previous,
             // š, there ą.
             0xb9 => next || previous,
-            // Ť ť, there « ».
-            0xab | 0xbb => next && previous,
+            // ž, there ľ, which no Slovak word has before e, é, i, í, y and ý.
+            0xbe => is_czech || following.is_some_and(|byte| matches!(byte, b'e' | b'i' | b'y' | 0xe9 | 0xed | 0xfd)),
+            0xab | 0xbb if next && previous => true,
+            0xab => {
+                upper += 1;
+                upper_begins += usize::from(next);
+                upper_ends += usize::from(previous);
+                false
+            }
+            0xbb => {
+                lower += 1;
+                lower_ends += usize::from(previous);
+                false
+            }
             _ => false,
+        };
+        if is_iso {
+            return true;
         }
-    })
+    }
+    // Quotation marks come in pairs. A single » before a word can be an arrow.
+    upper_begins > lower || upper_ends > lower || lower_ends > upper
 }
 
 #[cfg(test)]
@@ -155,6 +199,19 @@ mod tests {
     }
 
     #[test]
+    fn short_texts() {
+        for text in ["žena", "život", "počítačová síť", "Ťuk na dveře", "SÍŤ DÁL", "šťastný", "může", "kůň", "říší", "veľký ťah, šum"] {
+            assert_eq!(decoded(&encode(text, WINDOWS_1250, 0x80)), Some((text.to_owned(), "Windows-1250")));
+            let (iso, _) = decoded(&encode(text, ISO_8859_2, 0xa0)).unwrap();
+            assert_eq!(iso, text);
+        }
+        // Only the other encoding would need a letter from below 0xA0.
+        for text in ["ľad", "«citát»", "«Ahoj!» a «nazdar», řekl", "»citát«", "» další", "cieľ", "učiteľ", "5 µm", "« zpět"] {
+            assert_eq!(decoded(&encode(text, WINDOWS_1250, 0x80)), Some((text.to_owned(), "Windows-1250")));
+        }
+    }
+
+    #[test]
     fn binary_data_are_no_text() {
         assert_eq!(decoded(b"ab\0c"), None);
         assert_eq!(decoded(&[0x41, 0x01, 0xe1]), None);
@@ -173,5 +230,10 @@ mod tests {
         let data = [0xff, 0xfe, 0x61, 0x00, 0x3d, 0xd8];
         assert_eq!(decode(&data, true).map(|decoded| decoded.text), Some("a".to_owned()));
         assert_eq!(decode(&data, false), None);
+        // Half of a unit.
+        for data in [[0xff, 0xfe, 0x41, 0x00, 0x42], [0xfe, 0xff, 0x00, 0x41, 0x00]] {
+            assert_eq!(decode(&data, true).map(|decoded| decoded.text), Some("A".to_owned()));
+            assert_eq!(decode(&data, false), None);
+        }
     }
 }

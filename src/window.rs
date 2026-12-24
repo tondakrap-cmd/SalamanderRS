@@ -2167,6 +2167,7 @@ fn run_batch_rename(
                 done: renamed.done.len() as u64,
                 errors: renamed.errors,
                 cancelled: renamed.cancelled,
+                ..Default::default()
             };
             // What an interrupted undo did not return can be tried again.
             let pairs = if undo {

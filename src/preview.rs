@@ -12,6 +12,7 @@ use gtk::prelude::*;
 
 use crate::archive::{self, ExtractRequest};
 use crate::model::{self, format_bytes, EntryKind};
+use crate::sys;
 use crate::text;
 use crate::viewer::hex_dump;
 
@@ -56,16 +57,34 @@ impl Preview {
 }
 
 pub fn load(source: &Source, show_hidden: bool, cancel: &AtomicBool) -> Preview {
+    // An archive could have been moved to the cloud since the panel opened it.
+    let (Source::Local(on_disk) | Source::Member { archive: on_disk, .. }) = source;
+    // The listing in the panel may be old, so the attributes are read now, before any data.
+    if let Some(message) = online_only(on_disk) {
+        return Preview::message(message);
+    }
     let result = match source {
         Source::Local(path) => load_local(path, show_hidden),
         Source::Member { archive, inner, is_dir: true, .. } => load_archive(archive, inner, show_hidden),
-        Source::Member { size, .. } if *size > MAX_MEMBER => Ok(Preview::message(format!(
-            "Soubor v archivu má {}, proto se nerozbaluje sám.\nZobrazí ho F3.",
-            format_bytes(*size)
-        ))),
+        Source::Member { size, .. } if *size > MAX_MEMBER => Ok(large_member()),
         Source::Member { archive, inner, .. } => load_member(archive, inner, cancel),
     };
     result.unwrap_or_else(|error| Preview::message(format!("Náhled nelze zobrazit: {error}")))
+}
+
+/// Why the item is not read, when that would download it. Links count as what they lead to.
+fn online_only(path: &Path) -> Option<&'static str> {
+    let metadata = fs::metadata(path).ok().filter(sys::is_online_only)?;
+    Some(if metadata.is_dir() {
+        "Složka je jen v cloudu a náhled by její obsah stahoval."
+    } else {
+        "Soubor je jen v cloudu a náhled by ho stáhl.\nZobrazí ho F3."
+    })
+}
+
+fn large_member() -> Preview {
+    let limit = format_bytes(MAX_MEMBER);
+    Preview::message(format!("Soubor v archivu má víc než {limit}, proto se nerozbaluje sám.\nZobrazí ho F3."))
 }
 
 fn load_local(path: &Path, show_hidden: bool) -> Result<Preview, String> {
@@ -102,9 +121,12 @@ fn load_member(archive: &Path, inner: &Path, cancel: &AtomicBool) -> Result<Prev
     let items = [inner.to_path_buf()];
     let base = inner.parent().unwrap_or(Path::new(""));
     let request = ExtractRequest { archive, items: &items, base, dest: &dest, overwrite: true };
-    let result = archive::extract(&request, cancel, &mut |_| {});
+    // The panel knows the size of only one of the members with this name, and the archive could
+    // have changed since.
+    let result = archive::extract_within(&request, MAX_MEMBER, cancel, &mut |_| {});
     let path = dest.join(inner.file_name().unwrap_or_default());
     let preview = match result.errors.first() {
+        _ if result.over_limit => Ok(large_member()),
         Some(error) => Err(error.error.clone()),
         // A link would lead to a file on this computer.
         None if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) => {
@@ -219,10 +241,12 @@ fn list(title: &str, mut rows: Vec<Row>) -> Preview {
 fn shorten_lines(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        match line.char_indices().nth(MAX_LINE) {
+        let content = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+        match content.char_indices().nth(MAX_LINE) {
             Some((end, _)) => {
-                result.push_str(&line[..end]);
-                result.push_str(" …\n");
+                result.push_str(&content[..end]);
+                result.push_str(" …");
+                result.push_str(&line[content.len()..]);
             }
             None => result.push_str(line),
         }
@@ -261,12 +285,69 @@ mod tests {
 
         fs::write(&file, "x".repeat(MAX_TEXT + 1)).unwrap();
         let preview = load_path(&file);
-        assert_eq!(text_of(&preview).chars().count(), MAX_LINE + 3);
+        assert_eq!(text_of(&preview).chars().count(), MAX_LINE + 2);
         assert!(preview.status.contains("prvních"));
 
         fs::write(&file, "").unwrap();
         assert!(matches!(load_path(&file).content, Content::Message(_)));
         assert!(matches!(load_path(&dir.path().join("missing")).content, Content::Message(_)));
+    }
+
+    #[test]
+    fn only_longer_lines_are_shortened() {
+        for ending in ["", "\n", "\r\n"] {
+            for length in [MAX_LINE - 1, MAX_LINE] {
+                let text = format!("{}{ending}", "ž".repeat(length));
+                assert_eq!(shorten_lines(&text), text);
+            }
+            let text = format!("{}{ending}", "ž".repeat(MAX_LINE + 1));
+            assert_eq!(shorten_lines(&text), format!("{} …{ending}", "ž".repeat(MAX_LINE)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn items_in_the_cloud_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let folder = dir.path().join("folder");
+        fs::write(&file, "obsah").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), "x").unwrap();
+        assert_eq!(text_of(&load_path(&file)), "obsah");
+        assert!(text_of(&load_path(&folder)).contains("inside.txt"));
+        for path in [&file, &folder] {
+            sys::test_set_offline(path);
+            assert!(text_of(&load_path(path)).contains("jen v cloudu"), "{path:?}");
+        }
+        let source = Source::Member { archive: file, inner: "a".into(), is_dir: true, size: 0 };
+        assert!(text_of(&load(&source, false, &AtomicBool::new(false))).contains("jen v cloudu"));
+    }
+
+    #[test]
+    fn limit_counts_what_is_really_unpacked() {
+        use crate::archive::tests::{raw_archive, REGULAR};
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar");
+        let large = "x".repeat(MAX_MEMBER as usize + 1);
+        let cancel = AtomicBool::new(false);
+        // The size as the panel knows it.
+        let member = || {
+            let source = Source::Member { archive: archive.clone(), inner: "report.txt".into(), is_dir: false, size: 5 };
+            load(&source, false, &cancel)
+        };
+        raw_archive(&archive, &[("report.txt", REGULAR, "first"), ("report.txt", REGULAR, "last")]);
+        assert_eq!(text_of(&member()), "last");
+        raw_archive(&archive, &[("report.txt", REGULAR, &large), ("report.txt", REGULAR, "small")]);
+        assert_eq!(archive::index(&archive).unwrap().children(Path::new("")).unwrap()[0].size, 5);
+        assert!(text_of(&member()).contains("víc než"));
+        // Each of them would fit, but not both.
+        let half = &large[..large.len() / 2 + 1];
+        raw_archive(&archive, &[("report.txt", REGULAR, half), ("report.txt", REGULAR, half)]);
+        assert!(text_of(&member()).contains("víc než"));
+        // The archive has changed since the panel listed it.
+        raw_archive(&archive, &[("report.txt", REGULAR, &large)]);
+        assert!(text_of(&member()).contains("víc než"));
     }
 
     #[test]

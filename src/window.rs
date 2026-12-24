@@ -75,6 +75,7 @@ struct WindowState {
     last_mask: RefCell<String>,
     /// Menu items with a check mark; see [`update_checks`].
     size_map_action: gio::SimpleAction,
+    preview_action: gio::SimpleAction,
     hidden_action: gio::SimpleAction,
     message: gtk::Label,
     message_generation: Cell<u64>,
@@ -152,8 +153,8 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         panel.set_filter_anywhere(config.filter_anywhere);
     }
 
-    left.place_map_in(&right);
-    right.place_map_in(&left);
+    left.place_pages_in(&right);
+    right.place_pages_in(&left);
     let hotpaths = "Rychlé složky (skok Ctrl+číslo, uložení Ctrl+Shift+číslo)";
     left.set_heading_actions(&right, ("win.places-left", "Místa a svazky (Alt+F1)"), ("win.hotpaths-left", hotpaths));
     right.set_heading_actions(&left, ("win.places-right", "Místa a svazky (Alt+F2)"), ("win.hotpaths-right", hotpaths));
@@ -183,6 +184,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         config: RefCell::new(config),
         last_mask: RefCell::new("*.*".to_owned()),
         size_map_action: gio::SimpleAction::new_stateful("size-map", None, &false.to_variant()),
+        preview_action: gio::SimpleAction::new_stateful("preview", None, &false.to_variant()),
         hidden_action: gio::SimpleAction::new_stateful("toggle-hidden", None, &false.to_variant()),
         message,
         message_generation: Cell::new(0),
@@ -400,6 +402,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Přepnout panel", "win.switch-panel", Some("Tab")),
             ("Filtr jmen", "win.filter", None),
+            ("Náhled souboru", "win.preview", None),
             ("Mapa velikostí", "win.size-map", None),
             ("Zobrazit skryté položky", "win.toggle-hidden", None),
             ("Obnovit panel", "win.reload", None),
@@ -530,20 +533,24 @@ fn install_style() {
 
 fn set_active_panel(state: &WindowState, active: WhichPanel) {
     state.active.set(active);
-    // The size map always belongs to the active panel and covers the other one.
+    // The size map and the preview always belong to the active panel and cover the other one.
     if state.other_panel().map_active() {
         state.other_panel().hide_map();
         state.active_panel().show_map();
+    } else if state.other_panel().preview_active() {
+        state.other_panel().hide_preview();
+        state.active_panel().show_preview();
     }
     highlight_active(state);
     update_checks(state);
     show_filter(state);
 }
 
-/// Highlights the half of the window the user works in: the active panel, or its size map.
+/// Highlights the half of the window the user works in: the active panel, or its size map or
+/// preview.
 fn highlight_active(state: &WindowState) {
     let (mut shown, mut other) = (state.active_panel(), state.other_panel());
-    if shown.map_targeted() {
+    if shown.map_targeted() || shown.preview_reading() {
         std::mem::swap(&mut shown, &mut other);
     }
     other.root.remove_css_class("active-panel");
@@ -554,6 +561,7 @@ fn highlight_active(state: &WindowState) {
 fn update_checks(state: &WindowState) {
     let panel = state.active_panel();
     state.size_map_action.set_state(&panel.map_active().to_variant());
+    state.preview_action.set_state(&panel.preview_active().to_variant());
     state.hidden_action.set_state(&panel.show_hidden().to_variant());
 }
 
@@ -566,6 +574,34 @@ fn show_size_map(state: &WindowState, show: bool) {
     }
     highlight_active(state);
     update_checks(state);
+}
+
+fn show_preview(state: &WindowState, show: bool) {
+    let panel = state.active_panel();
+    if show {
+        panel.show_preview();
+    } else {
+        panel.hide_preview();
+    }
+    highlight_active(state);
+    update_checks(state);
+}
+
+/// Shows the list of the other panel instead of what covers it.
+fn uncover_other(state: &WindowState) {
+    show_size_map(state, false);
+    show_preview(state, false);
+}
+
+/// The menu keeps keyboard focus after a click, but the map and the preview are there to follow
+/// the cursor of the list. It gets the focus later, because the menu is just closing.
+fn focus_active_later(state: &Rc<WindowState>) {
+    let weak_state = Rc::downgrade(state);
+    glib::idle_add_local_once(move || {
+        if let Some(state) = weak_state.upgrade() {
+            state.active_panel().focus();
+        }
+    });
 }
 
 fn activate(window: &gtk::ApplicationWindow, action: &str) {
@@ -600,6 +636,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
     panel.path_entry.connect_has_focus_notify(move |entry| {
         if entry.has_focus() {
             if let Some(state) = weak_state.upgrade() {
+                state.panel(which).set_preview_reading(false);
                 set_active_panel(&state, which);
             }
         }
@@ -618,11 +655,13 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
     focus.connect_enter(move |_| {
         if let Some(state) = weak_state.upgrade() {
             state.panel(which).set_map_targeted(false);
+            state.panel(which).set_preview_reading(false);
             highlight_active(&state);
         }
     });
     panel.view().add_controller(focus);
     connect_map(window, state, which);
+    connect_preview(window, state, which);
 
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -819,6 +858,43 @@ fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
     map.add_controller(keys);
 }
 
+/// Keyboard in the preview of a panel. The arrows and the like scroll it.
+fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: WhichPanel) {
+    let preview = state.panel(which).preview_widget();
+    let focus = gtk::EventControllerFocus::new();
+    let weak_state = Rc::downgrade(state);
+    focus.connect_enter(move |_| {
+        if let Some(state) = weak_state.upgrade() {
+            state.panel(which).set_preview_reading(true);
+            highlight_active(&state);
+        }
+    });
+    preview.add_controller(focus);
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    keys.connect_key_pressed(move |_, key, keycode, modifiers| {
+        use gtk::gdk::{Key, ModifierType};
+        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
+            return glib::Propagation::Proceed;
+        };
+        let held = modifiers & (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK | ModifierType::ALT_MASK);
+        if let Some(index) = digit_of_keycode(keycode).filter(|_| held == ModifierType::CONTROL_MASK) {
+            go_hotpath(&window, &state, state.panel(which), index);
+            return glib::Propagation::Stop;
+        }
+        match key {
+            Key::Tab | Key::ISO_Left_Tab => activate(&window, "switch-panel"),
+            Key::Escape if held.is_empty() => activate(&window, "preview"),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    preview.add_controller(keys);
+}
+
 fn add_window_action(
     app: &gtk::Application,
     window: &gtk::ApplicationWindow,
@@ -831,6 +907,7 @@ fn add_window_action(
     let weak_window = window.downgrade();
     let action = match name {
         "size-map" => state.size_map_action.clone(),
+        "preview" => state.preview_action.clone(),
         "toggle-hidden" => state.hidden_action.clone(),
         _ => gio::SimpleAction::new(name, None),
     };
@@ -938,10 +1015,16 @@ fn install_actions(
 
     // Panel and navigation.
     action("switch-panel", &[], |_, state| {
-        // The other panel is covered by the size map, so the keyboard goes there and back.
+        // The other panel is covered, so the keyboard goes to what covers it and back.
         let panel = state.active_panel();
         if panel.map_active() {
             panel.set_map_targeted(!panel.map_targeted());
+            panel.focus();
+            highlight_active(state);
+            return;
+        }
+        if panel.preview_active() {
+            panel.set_preview_reading(!panel.preview_reading());
             panel.focus();
             highlight_active(state);
             return;
@@ -971,7 +1054,7 @@ fn install_actions(
     });
     action("same-dir", &[], |_, state| {
         let dir = state.active_panel().location().display();
-        show_size_map(state, false);
+        uncover_other(state);
         state.other_panel().navigate(&dir);
     });
     action("places-left", &["<Alt>F1"], |window, state| {
@@ -1026,14 +1109,11 @@ fn install_actions(
     });
     action("size-map", &["<Control>g"], |_, state| {
         show_size_map(state, !state.active_panel().map_active());
-        // The menu keeps keyboard focus after a click, but the map is there to follow the
-        // cursor; later, because the menu is just closing.
-        let weak_state = Rc::downgrade(state);
-        glib::idle_add_local_once(move || {
-            if let Some(state) = weak_state.upgrade() {
-                state.active_panel().focus();
-            }
-        });
+        focus_active_later(state);
+    });
+    action("preview", &["<Control>p"], |_, state| {
+        show_preview(state, !state.active_panel().preview_active());
+        focus_active_later(state);
     });
     action("reload", &["<Control>r"], |_, state| state.active_panel().reload());
     action("sort-name", &["<Control>F3"], |_, state| {
@@ -1244,6 +1324,8 @@ Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
 
 Zobrazení a nástroje
   Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+F3…F6 řadit jméno/přípona/čas/velikost
+  Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, obsah archivu a složky
+    Tab do náhledu a zpět (šipky posouvají), Esc v náhledu ho zavře
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
@@ -1715,7 +1797,7 @@ fn open_in_panel(state: &Rc<WindowState>, target: WhichPanel) {
         .unwrap_or_else(|| active.location().display());
     // A directory opened in the other panel is to be seen.
     if state.active.get() != target {
-        show_size_map(state, false);
+        uncover_other(state);
     }
     state.panel(target).navigate(&path);
 }

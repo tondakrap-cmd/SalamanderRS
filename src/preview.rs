@@ -1,0 +1,331 @@
+//! What the preview of a file or a directory shows; see `panel_preview.rs` for its place in the
+//! window. Everything here blocks and runs in a thread.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use gtk::gdk;
+use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+use gtk::prelude::*;
+
+use crate::archive::{self, ExtractRequest};
+use crate::model::{self, format_bytes, EntryKind};
+use crate::text;
+use crate::viewer::hex_dump;
+
+const MAX_TEXT: usize = 256 * 1024;
+const MAX_HEX: usize = 16 * 1024;
+/// Laying out one very long line would hold up the window.
+const MAX_LINE: usize = 2000;
+const MAX_ROWS: usize = 2000;
+/// Larger files are not unpacked just because the cursor stands on them.
+const MAX_MEMBER: u64 = 20 * 1024 * 1024;
+/// Longer side of the picture kept in memory.
+const MAX_SIDE: i32 = 2048;
+/// Pictures with more pixels would take too much memory while they are read. JPEG can be read
+/// already reduced.
+const MAX_PIXELS: i64 = 100_000_000;
+const MAX_PIXELS_JPEG: i64 = 400_000_000;
+
+pub enum Source {
+    /// A file or a directory on this computer.
+    Local(PathBuf),
+    /// A file or a directory in an archive.
+    Member { archive: PathBuf, inner: PathBuf, is_dir: bool, size: u64 },
+}
+
+pub enum Content {
+    Text(String),
+    Image(gdk::Texture),
+    /// Why there is nothing to see.
+    Message(String),
+}
+
+pub struct Preview {
+    pub content: Content,
+    /// Kind of the content: format, encoding, counts.
+    pub status: String,
+}
+
+impl Preview {
+    pub fn message(text: impl Into<String>) -> Preview {
+        Preview { content: Content::Message(text.into()), status: String::new() }
+    }
+}
+
+pub fn load(source: &Source, show_hidden: bool, cancel: &AtomicBool) -> Preview {
+    let result = match source {
+        Source::Local(path) => load_local(path, show_hidden),
+        Source::Member { archive, inner, is_dir: true, .. } => load_archive(archive, inner, show_hidden),
+        Source::Member { size, .. } if *size > MAX_MEMBER => Ok(Preview::message(format!(
+            "Soubor v archivu má {}, proto se nerozbaluje sám.\nZobrazí ho F3.",
+            format_bytes(*size)
+        ))),
+        Source::Member { archive, inner, .. } => load_member(archive, inner, cancel),
+    };
+    result.unwrap_or_else(|error| Preview::message(format!("Náhled nelze zobrazit: {error}")))
+}
+
+fn load_local(path: &Path, show_hidden: bool) -> Result<Preview, String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.is_dir() {
+        let listing = model::read_directory(path, show_hidden).map_err(|error| error.to_string())?;
+        return Ok(list("Složka", listing.entries.iter().map(Row::of).collect()));
+    }
+    if !metadata.is_file() {
+        // Reading a pipe or a device could wait forever.
+        return Ok(Preview::message("Zvláštní soubor nemá náhled."));
+    }
+    if archive::looks_like_archive(path) {
+        return load_archive(path, Path::new(""), show_hidden);
+    }
+    load_file(path)
+}
+
+fn load_archive(archive: &Path, inner: &Path, show_hidden: bool) -> Result<Preview, String> {
+    let listing = model::read_archive_directory(archive, inner, show_hidden).map_err(|error| error.to_string())?;
+    let mut preview = list("V této složce", listing.entries.iter().map(Row::of).collect());
+    if inner.as_os_str().is_empty() {
+        let index = archive::index(archive)?;
+        let files = index.entries.iter().filter(|entry| entry.kind != EntryKind::Directory);
+        let (count, size) = files.fold((0, 0u64), |(count, size), entry| (count + 1, size.saturating_add(entry.size)));
+        preview.status = format!("Archiv {}: celkem {count} souborů, po rozbalení {}", index.format, format_bytes(size));
+    }
+    Ok(preview)
+}
+
+/// Unpacks the file into a temporary directory, which is removed at once.
+fn load_member(archive: &Path, inner: &Path, cancel: &AtomicBool) -> Result<Preview, String> {
+    let dest = archive::private_temp_dir()?;
+    let items = [inner.to_path_buf()];
+    let base = inner.parent().unwrap_or(Path::new(""));
+    let request = ExtractRequest { archive, items: &items, base, dest: &dest, overwrite: true };
+    let result = archive::extract(&request, cancel, &mut |_| {});
+    let path = dest.join(inner.file_name().unwrap_or_default());
+    let preview = match result.errors.first() {
+        Some(error) => Err(error.error.clone()),
+        // A link would lead to a file on this computer.
+        None if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) => {
+            Err("položka v archivu nenalezena".to_owned())
+        }
+        None => load_file(&path),
+    };
+    let _ = fs::remove_dir_all(dest);
+    preview
+}
+
+fn load_file(path: &Path) -> Result<Preview, String> {
+    if let Some(preview) = load_image(path) {
+        return Ok(preview);
+    }
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_TEXT as u64 + 1).read_to_end(&mut data))
+        .map_err(|error: io::Error| error.to_string())?;
+    if data.is_empty() {
+        return Ok(Preview::message("Soubor je prázdný."));
+    }
+    let truncated = data.len() > MAX_TEXT;
+    data.truncate(MAX_TEXT);
+    let beginning = |limit: usize| format!(", prvních {} (víc zobrazí F3)", format_bytes(limit as u64));
+    Ok(match text::decode(&data, truncated) {
+        Some(decoded) => Preview {
+            content: Content::Text(shorten_lines(&decoded.text)),
+            status: format!("Text, {}{}", decoded.encoding, if truncated { beginning(MAX_TEXT) } else { String::new() }),
+        },
+        None => Preview {
+            content: Content::Text(hex_dump(&data[..data.len().min(MAX_HEX)])),
+            status: format!("Hexadecimální výpis{}", if data.len() > MAX_HEX { beginning(MAX_HEX) } else { String::new() }),
+        },
+    })
+}
+
+/// `None` when the file is not a picture that can be read; it is shown as other files then.
+fn load_image(path: &Path) -> Option<Preview> {
+    let (format, width, height) = Pixbuf::file_info(path)?;
+    let name = format.name().map(|name| name.to_uppercase()).unwrap_or_default();
+    let is_vector = format.is_scalable();
+    let status = |width: i32, height: i32| match is_vector {
+        true => format!("Obrázek {name}"),
+        false => format!("Obrázek {name}, {width} × {height} bodů"),
+    };
+    let limit = if name == "JPEG" { MAX_PIXELS_JPEG } else { MAX_PIXELS };
+    if i64::from(width) * i64::from(height) > limit {
+        let content = Content::Message("Obrázek je na náhled příliš velký.\nOtevře ho Shift+Enter.".to_owned());
+        return Some(Preview { content, status: status(width, height) });
+    }
+    let pixbuf = if is_vector || width > MAX_SIDE || height > MAX_SIDE {
+        let side = if is_vector { MAX_SIDE / 2 } else { MAX_SIDE };
+        Pixbuf::from_file_at_scale(path, side, side, true)
+    } else {
+        Pixbuf::from_file(path)
+    }
+    .ok()?;
+    // Photographs say which side is up; from 5 on they lie on their side.
+    let lies = pixbuf.option("orientation").is_some_and(|value| matches!(value.as_str(), "5" | "6" | "7" | "8"));
+    let status = if lies { status(height, width) } else { status(width, height) };
+    let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    Some(Preview { content: Content::Image(texture(&pixbuf)?), status })
+}
+
+fn texture(pixbuf: &Pixbuf) -> Option<gdk::Texture> {
+    if pixbuf.colorspace() != Colorspace::Rgb || pixbuf.bits_per_sample() != 8 {
+        return None;
+    }
+    let format = if pixbuf.has_alpha() { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+    let stride = usize::try_from(pixbuf.rowstride()).ok()?;
+    let texture = gdk::MemoryTexture::new(pixbuf.width(), pixbuf.height(), format, &pixbuf.read_pixel_bytes(), stride);
+    Some(texture.upcast())
+}
+
+struct Row {
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+impl Row {
+    fn of(entry: &model::FileEntry) -> Row {
+        // A line break in a name would look like another file.
+        let name = entry.name.to_string_lossy().replace(char::is_control, "\u{fffd}");
+        Row { name, is_dir: entry.is_dir_like(), size: entry.size }
+    }
+}
+
+fn list(title: &str, mut rows: Vec<Row>) -> Preview {
+    rows.sort_by_cached_key(|row| (!row.is_dir, row.name.to_lowercase()));
+    let files = rows.iter().filter(|row| !row.is_dir);
+    let (count, size) = files.fold((0, 0u64), |(count, size), row| (count + 1, size.saturating_add(row.size)));
+    let status = format!("{title}: {count} souborů, {} adresářů — {}", rows.len() - count, format_bytes(size));
+    if rows.is_empty() {
+        return Preview { content: Content::Message("Složka je prázdná.".to_owned()), status };
+    }
+    let mut text = String::new();
+    for row in rows.iter().take(MAX_ROWS) {
+        if row.is_dir {
+            text.push_str(&format!("{:>10}  {}/\n", "", row.name));
+        } else {
+            text.push_str(&format!("{:>10}  {}\n", format_bytes(row.size), row.name));
+        }
+    }
+    if rows.len() > MAX_ROWS {
+        text.push_str(&format!("… a dalších {}\n", rows.len() - MAX_ROWS));
+    }
+    Preview { content: Content::Text(text), status }
+}
+
+fn shorten_lines(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        match line.char_indices().nth(MAX_LINE) {
+            Some((end, _)) => {
+                result.push_str(&line[..end]);
+                result.push_str(" …\n");
+            }
+            None => result.push_str(line),
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::PackFormat;
+
+    fn load_path(path: &Path) -> Preview {
+        load(&Source::Local(path.to_path_buf()), false, &AtomicBool::new(false))
+    }
+
+    fn text_of(preview: &Preview) -> &str {
+        match &preview.content {
+            Content::Text(text) | Content::Message(text) => text,
+            Content::Image(_) => panic!("a picture instead of a text"),
+        }
+    }
+
+    #[test]
+    fn texts_and_binary_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"\x9akola").unwrap();
+        let preview = load_path(&file);
+        assert_eq!((text_of(&preview), preview.status.as_str()), ("škola", "Text, Windows-1250"));
+
+        fs::write(&file, b"\0\x01\x02").unwrap();
+        let preview = load_path(&file);
+        assert!(text_of(&preview).starts_with("00000000  00 01 02"));
+        assert_eq!(preview.status, "Hexadecimální výpis");
+
+        fs::write(&file, "x".repeat(MAX_TEXT + 1)).unwrap();
+        let preview = load_path(&file);
+        assert_eq!(text_of(&preview).chars().count(), MAX_LINE + 3);
+        assert!(preview.status.contains("prvních"));
+
+        fs::write(&file, "").unwrap();
+        assert!(matches!(load_path(&file).content, Content::Message(_)));
+        assert!(matches!(load_path(&dir.path().join("missing")).content, Content::Message(_)));
+    }
+
+    #[test]
+    fn directory_lists_directories_first() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("z")).unwrap();
+        fs::write(dir.path().join("b.txt"), "12345").unwrap();
+        fs::write(dir.path().join("A.txt"), "1").unwrap();
+        fs::write(dir.path().join(".hidden"), "1").unwrap();
+        let preview = load_path(dir.path());
+        let names: Vec<_> = text_of(&preview).lines().map(|line| line.split_whitespace().last().unwrap()).collect();
+        assert_eq!(names, ["z/", "A.txt", "b.txt"]);
+        assert!(preview.status.starts_with("Složka: 2 souborů, 1 adresářů"));
+    }
+
+    #[test]
+    fn archives_and_files_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("note.txt"), "obsah").unwrap();
+        let archive = dir.path().join("a.zip");
+        let cancel = AtomicBool::new(false);
+        let result = archive::create(&archive, PackFormat::Zip, &[tree], &cancel, &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        let preview = load_path(&archive);
+        assert_eq!(text_of(&preview).trim(), "tree/");
+        assert!(preview.status.contains("celkem 1 souborů"), "{}", preview.status);
+
+        let member = |inner: &str, is_dir, size| {
+            let source = Source::Member { archive: archive.clone(), inner: inner.into(), is_dir, size };
+            load(&source, false, &cancel)
+        };
+        assert!(text_of(&member("tree", true, 0)).contains("note.txt"));
+        assert_eq!(text_of(&member("tree/note.txt", false, 5)), "obsah");
+        assert!(text_of(&member("tree/note.txt", false, MAX_MEMBER + 1)).contains("F3"));
+        assert!(text_of(&member("tree/other", false, 5)).contains("nelze"));
+    }
+
+    #[test]
+    fn pictures_are_reduced() {
+        let dir = tempfile::tempdir().unwrap();
+        // Known by the content, not by the name.
+        let file = dir.path().join("picture");
+        let save = |width, height| {
+            let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, width, height).unwrap();
+            pixbuf.fill(0x3366_99ff);
+            pixbuf.savev(&file, "png", &[]).unwrap();
+            let preview = load_path(&file);
+            match preview.content {
+                Content::Image(texture) => (texture.width(), texture.height(), preview.status),
+                _ => panic!("not a picture"),
+            }
+        };
+        assert_eq!(save(30, 20), (30, 20, "Obrázek PNG, 30 × 20 bodů".to_owned()));
+        assert_eq!(save(4096, 1024), (2048, 512, "Obrázek PNG, 4096 × 1024 bodů".to_owned()));
+        // A damaged one is shown as any other file.
+        fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").unwrap();
+        assert!(text_of(&load_path(&file)).starts_with("00000000  89 50"));
+    }
+}

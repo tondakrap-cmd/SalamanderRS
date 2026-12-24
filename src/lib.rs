@@ -46,6 +46,8 @@ mod panel;
 #[cfg(feature = "gui")]
 mod places;
 #[cfg(feature = "gui")]
+mod preview;
+#[cfg(feature = "gui")]
 mod props;
 #[cfg(feature = "gui")]
 mod remote;
@@ -63,6 +65,8 @@ mod sync;
 mod sync_ui;
 #[cfg(feature = "gui")]
 mod terminal;
+#[cfg(feature = "gui")]
+mod text;
 #[cfg(feature = "gui")]
 mod treemap_ui;
 #[cfg(feature = "gui")]

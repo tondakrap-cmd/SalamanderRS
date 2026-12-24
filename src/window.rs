@@ -1324,7 +1324,7 @@ Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
 
 Zobrazení a nástroje
   Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+F3…F6 řadit jméno/přípona/čas/velikost
-  Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, obsah archivu a složky
+  Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, strom složky a archivu
     Tab do náhledu a zpět (šipky posouvají), Esc v náhledu ho zavře
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře

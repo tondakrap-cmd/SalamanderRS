@@ -221,6 +221,11 @@ impl Panel {
         self.preview_reading() && self.preview_page.shows_tree()
     }
 
+    #[cfg(test)]
+    pub fn tree_info_text(&self) -> String {
+        self.preview_page.info.text().into()
+    }
+
     pub fn folder_tree(&self) -> &FolderTree {
         &self.preview_page.tree
     }

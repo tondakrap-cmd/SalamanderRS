@@ -60,6 +60,8 @@ struct Search {
     /// What was expanded then. Directories expanded on the way to one found are collapsed again
     /// when the search goes elsewhere.
     expanded: Vec<bool>,
+    /// Directories with the name, or positions of files. A directory may be joined with others
+    /// in its line.
     found: Vec<usize>,
     /// Which of them is selected.
     at: usize,
@@ -491,6 +493,11 @@ impl FolderTree {
             search.start = if search.in_files {
                 tree.file_again(selected, &old.tree, old_folder, search.start).unwrap_or(0)
             } else {
+                // Its line may have been divided, and then the one with the name is selected.
+                match search.found.get(search.at).and_then(|found| tree.find(&old.tree.path(*found))) {
+                    Some((found, None)) => selected = tree.joined(found),
+                    _ => search.found.clear(),
+                }
                 tree.nearest(&old.tree.path(search.start))
             };
         }
@@ -533,7 +540,7 @@ impl FolderTree {
             self.focus();
         }
         *inner.awaited.borrow_mut() = awaited;
-        if let Some(search) = search {
+        if let Some(search) = search.filter(|search| !search.found.is_empty()) {
             self.search_again(search);
         }
         self.notify_select();
@@ -594,7 +601,7 @@ impl FolderTree {
     /// Expands or collapses a row, with `all` also everything in it.
     fn set_expanded(&self, position: u32, expand: bool, all: bool) {
         let inner = &self.0;
-        inner.search.take();
+        self.search_end();
         let Some(row) = self.row(position) else { return };
         let below = (position + 1..inner.rows.n_items())
             .take_while(|below| self.row(*below).is_some_and(|below| below.depth > row.depth))
@@ -644,6 +651,12 @@ impl FolderTree {
             TreeStep::Collapse => self.set_expanded(position, false, row.depth == 0),
             TreeStep::ExpandAll => self.set_expanded(position, true, true),
         }
+    }
+
+    /// Like a click on the mark.
+    #[cfg(test)]
+    pub fn toggle_selected(&self) {
+        self.toggle(self.0.selection.selected());
     }
 
     #[cfg(test)]
@@ -743,7 +756,11 @@ impl FolderTree {
             self.selected_row().map(|row| row.folder)
         };
         let (found, _) = self.find(&search);
-        if let Some(at) = found.iter().position(|found| Some(*found) == selected) {
+        let is_selected = |found: usize| match self.0.shown.borrow().as_ref() {
+            Some(shown) if !search.in_files => Some(shown.tree.joined(found)) == selected,
+            _ => Some(found) == selected,
+        };
+        if let Some(at) = found.iter().position(|found| is_selected(*found)) {
             *self.0.search.borrow_mut() = Some(Search { found, at, ..search });
         }
     }
@@ -854,7 +871,7 @@ impl FolderTree {
         if files && self.0.files.n_items() == 0 {
             return false;
         }
-        self.0.search.take();
+        self.search_end();
         self.0.in_files.set(files);
         self.focus();
         true

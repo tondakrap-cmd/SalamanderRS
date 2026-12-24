@@ -342,8 +342,8 @@ impl Tree {
         rows
     }
 
-    /// Lines with a directory of the typed name, in the order of the tree and also those that are
-    /// now collapsed. The number says which is the first one from the line of `start` on.
+    /// Directories of the typed name, in the order of the tree and also those that are now
+    /// collapsed; the first one of each line. The number says which is the first one from the line of `start` on.
     pub fn search(&self, typed: &str, start: usize) -> (Vec<usize>, usize) {
         let is_match = quick_match(typed);
         let is_match = |folder: usize| is_match(&self.folders[folder].name.to_string_lossy().to_lowercase());
@@ -358,7 +358,7 @@ impl Tree {
                 folder = self.folders[folder].children[0];
             }
             if is_match(folder) {
-                found.push(row.folder);
+                found.push(folder);
                 first += usize::from(before);
             }
         }
@@ -537,8 +537,8 @@ z.txt 1
         let tree = read(dir.path(), Duration::MAX);
         let at = |path: &str| tree.nearest(Path::new(path));
         // Also in the middle of a line.
-        assert_eq!(tree.search("dee", 0), (vec![at("b/deep/er"), at("c/Dee")], 0));
-        assert_eq!(tree.search("DEEP", 0), (vec![at("b/deep/er")], 0));
+        assert_eq!(tree.search("dee", 0), (vec![at("b/deep"), at("c/Dee")], 0));
+        assert_eq!(tree.search("DEEP", 0), (vec![at("b/deep")], 0));
         assert_eq!(tree.search("er", 0), (vec![at("b/deep/er")], 0));
         assert_eq!(tree.search("?e", 0).0.len(), 2);
         assert_eq!(tree.search("file", 0), (vec![], 0));

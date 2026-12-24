@@ -3421,5 +3421,21 @@ mod tests {
         is_at("b/x/dee/3.txt");
         tree.search_pop();
         is_at("b/x/dee/4.txt");
+
+        // The name belongs to the first of two joined directories, which are then divided.
+        assert!(panel.tree_go_to_files(false));
+        tree.search_push('x');
+        is_at("b/x/dee");
+        fs::create_dir(root.join("b/x/other")).unwrap();
+        panel.reload();
+        wait_for("divided", || panel.selected_or_cursor() == [root.join("b/x")]);
+        assert!(tree.search_text().unwrap().contains("<b>x</b>   2. z 2"), "{:?}", tree.search_text());
+
+        // A click on the mark ends it, although the same directory stays selected.
+        assert!(panel.tree_info_text().contains("Hledání"));
+        tree.toggle_selected();
+        assert!(!tree.search_active());
+        is_at("b/x");
+        assert!(!panel.tree_info_text().contains("Hledání"));
     }
 }

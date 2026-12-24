@@ -235,13 +235,24 @@ impl Panel {
         self.preview_page.tree.go_to_files(files)
     }
 
+    /// Path of the tree, when it belongs to the item under the cursor of the list. For a moment
+    /// after the cursor has moved, the last tree is still there and nothing may act on it.
+    fn tree_root(&self) -> Option<PathBuf> {
+        self.preview_page.tree.root().filter(|root| self.list_cursor_path().as_ref() == Some(root))
+    }
+
+    /// An item in the tree was renamed.
+    pub fn await_in_tree(&self, path: &Path) {
+        self.preview_page.tree.await_item(path);
+    }
+
     /// The item selected in the tree, for operations. Those inside an archive can be used only
     /// when the panel has the archive open.
     pub(super) fn tree_entry(&self) -> Option<EntryObject> {
         let tree = &self.preview_page.tree;
-        let (root, selected) = (tree.root()?, tree.selected()?);
+        let (root, selected) = (self.tree_root()?, tree.selected()?);
         if selected.path.as_os_str().is_empty() {
-            return self.list_row().filter(|row| row.with_entry(|item| item.path == root));
+            return self.list_row();
         }
         let path = root.join(&selected.path);
         if !tree.in_archive() {
@@ -269,7 +280,7 @@ impl Panel {
     /// Opens in the list the directory selected in the tree, or the one with the selected file.
     pub fn open_from_tree(&self) {
         let tree = &self.preview_page.tree;
-        let (Some(root), Some(selected)) = (tree.root(), tree.selected()) else { return };
+        let (Some(root), Some(selected)) = (self.tree_root(), tree.selected()) else { return };
         let path = if selected.path.as_os_str().is_empty() { root } else { root.join(selected.path) };
         self.set_preview_reading(false);
         self.focus();

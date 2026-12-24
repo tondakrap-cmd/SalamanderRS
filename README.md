@@ -99,6 +99,8 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   řádku (`java/cz/k4`) a hluboké větve se odsazují čím dál méně, celá cesta je pod stromem
 - čtení složky trvá nejvýš asi sekundu, po přechodu do stromu se dočte (nejdéle 20 sekund); co se
   nestihne, je označené (`>` nebo `?` u velikosti)
+- odkaz na složku pod kurzorem ukáže obsah cíle, stejně jako když se do něj vstoupí; do odkazů uvnitř
+  stromu se nevstupuje
 - ze serveru ani z cloudu nic sám nestahuje
 - Tab přejde do náhledu a zpět, šipky v něm posouvají, Esc ho zavře; F5, F8 a další klávesy
   pracují dál se souborem v seznamu, jen ve stromu s vybranou složkou nebo souborem v něm

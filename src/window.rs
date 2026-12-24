@@ -1497,6 +1497,7 @@ fn begin_extract(
 ) {
     let source_panel = state.active_panel().clone();
     let items = source_panel.archive_selection();
+    let used_marks = source_panel.with_used_marks();
     if items.is_empty() {
         return;
     }
@@ -1520,7 +1521,7 @@ fn begin_extract(
                 &window,
                 &state,
                 "Rozbaluji",
-                Some(source_panel),
+                used_marks,
                 Box::new(move |cancel, progress| {
                     if let Err(error) = fs::create_dir_all(&dest) {
                         let mut result = archive::JobResult::default();
@@ -1556,6 +1557,7 @@ fn begin_add_to_archive(
 ) {
     let source_panel = state.active_panel().clone();
     let sources = source_panel.selected_or_cursor();
+    let used_marks = source_panel.with_used_marks();
     if sources.is_empty() {
         return;
     }
@@ -1598,7 +1600,7 @@ fn begin_add_to_archive(
                 &window,
                 &state,
                 "Přidávám do archivu",
-                Some(source_panel),
+                used_marks,
                 Box::new(move |cancel, progress| {
                     archive::modify(&archive, &[], &sources, &inner, cancel, progress)
                 }),
@@ -1655,6 +1657,7 @@ fn begin_pack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     }
     let source_panel = state.active_panel().clone();
     let sources = source_panel.selected_or_cursor();
+    let used_marks = source_panel.with_used_marks();
     if sources.is_empty() {
         return;
     }
@@ -1687,7 +1690,7 @@ fn begin_pack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             &window,
             &state,
             &format!("Balím do {}", format.label()),
-            Some(source_panel),
+            used_marks,
             Box::new(move |cancel, progress| {
                 if target.exists() {
                     let mut result = archive::JobResult::default();
@@ -2146,6 +2149,7 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
         return;
     }
     let panel = state.active_panel().clone();
+    let used_marks = panel.with_used_marks();
     let sources: Vec<_> = panel
         .selected_entries()
         .iter()
@@ -2183,7 +2187,10 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
         let parent = window.clone();
         rename_ui::open(window, sources, names, remote, move |pairs| {
             if let Some(state) = weak_state.upgrade() {
-                run_batch_rename(&parent, &state, Some(panel), "Přejmenovávám", BatchRename { server, pairs }, false);
+                if let [(_, renamed)] = pairs.as_slice() {
+                    panel.await_in_tree(renamed);
+                }
+                run_batch_rename(&parent, &state, used_marks, "Přejmenovávám", BatchRename { server, pairs }, false);
             }
         });
     });
@@ -2662,6 +2669,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
     }
     let source_panel = state.active_panel().clone();
     let sources = source_panel.selected_or_cursor();
+    let used_marks = source_panel.with_used_marks();
     if sources.is_empty() {
         return;
     }
@@ -2705,7 +2713,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
             run_copy_move(
                 &window,
                 &state,
-                Some(source_panel),
+                used_marks,
                 Op {
                     kind,
                     sources,
@@ -3255,5 +3263,52 @@ mod tests {
         wait_for("back", || panel.dir() == root && panel.archive().is_none());
         panel.navigate(&target);
         wait_for("archive again", || shown() == ["inside.txt"]);
+
+        operations_from_the_tree();
+    }
+
+    /// What operations started in the tree of the preview act on.
+    fn operations_from_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        for path in ["a/data.txt", "a/more.txt", "b/data.txt", "c.txt"] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "").unwrap();
+        }
+        let panel = Panel::new(Some(&root), None, false, false);
+        let other = Panel::new(Some(&root), None, false, false);
+        panel.place_pages_in(&other);
+        let names = ["a", "b", "c.txt"];
+        wait_for("directory", || panel.shown_names() == names);
+        let go_to = |name: &str| panel.set_cursor_position(names.iter().position(|other| *other == name).unwrap() as u32);
+
+        // Marks in the list belong to operations started there.
+        panel.mark_all();
+        assert!(panel.with_used_marks().is_some());
+        go_to("a");
+        panel.show_preview();
+        panel.set_preview_reading(true);
+        wait_for("tree", || panel.tree_targeted());
+        assert_eq!(panel.selected_or_cursor(), [root.join("a")]);
+        assert!(panel.with_used_marks().is_none());
+        assert!(panel.tree_go_to_files(true));
+        assert_eq!(panel.selected_or_cursor(), [root.join("a/data.txt")]);
+
+        // A renamed file stays selected, although others are now before it.
+        fs::rename(root.join("a/data.txt"), root.join("a/z.txt")).unwrap();
+        PathChange::Rename.finish(&panel, &root.join("a/z.txt"), &Ok(()));
+        wait_for("renamed", || panel.selected_or_cursor() != [] as [PathBuf; 0]);
+        assert_eq!(panel.selected_or_cursor(), [root.join("a/z.txt")]);
+
+        // Until the tree of another directory is read, nothing may act on the last one, nor on
+        // the marks.
+        go_to("b");
+        assert!(panel.tree_targeted());
+        assert_eq!(panel.selected_or_cursor(), [] as [PathBuf; 0]);
+        assert!(panel.cursor_entry().is_none());
+        panel.open_from_tree();
+        assert!(panel.tree_targeted());
+        wait_for("another tree", || panel.selected_or_cursor() == [root.join("b")]);
+        assert_eq!(panel.dir(), root);
     }
 }

@@ -209,7 +209,8 @@ fn texture(pixbuf: &Pixbuf) -> Option<gdk::Texture> {
 
 fn show_tree(tree: Tree) -> Preview {
     let status = tree.status();
-    let content = if tree.is_empty() {
+    // An unfinished one may still get something, when the user goes to it.
+    let content = if tree.is_empty() && !tree.unfinished {
         Content::Message("Složka je prázdná.".to_owned())
     } else {
         Content::Tree(Box::new(tree))
@@ -334,6 +335,20 @@ mod tests {
         // The archive has changed since the panel listed it.
         raw_archive(&archive, &[("report.txt", REGULAR, &large)]);
         assert!(text_of(&member()).contains("víc než"));
+    }
+
+    #[test]
+    fn unfinished_directory_is_not_called_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Tree::read(dir.path(), false, LONG_LIMIT, &AtomicBool::new(false)).unwrap();
+        assert!(text_of(&show_tree(empty)).contains("prázdná"));
+        // The time is up before the first item that is not hidden.
+        for index in 0..300 {
+            fs::write(dir.path().join(format!(".{index}")), "").unwrap();
+        }
+        let tree = Tree::read(dir.path(), false, std::time::Duration::ZERO, &AtomicBool::new(false)).unwrap();
+        assert!(tree.is_empty() && tree.unfinished);
+        assert!(files_of(&show_tree(tree)).is_empty());
     }
 
     #[test]

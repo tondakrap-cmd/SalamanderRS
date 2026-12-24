@@ -283,6 +283,19 @@ impl Tree {
         folder
     }
 
+    /// The directory at a relative path, or the directory and the position of the file there.
+    pub fn find(&self, path: &Path) -> Option<(usize, Option<usize>)> {
+        let folder = self.nearest(path);
+        if self.path(folder) == path {
+            return Some((folder, None));
+        }
+        if Some(self.path(folder).as_path()) != path.parent() {
+            return None;
+        }
+        let file = self.folders[folder].files.iter().position(|file| Some(file.name.as_os_str()) == path.file_name())?;
+        Some((folder, Some(file)))
+    }
+
     /// Directories that contain only one other are joined with it in one line. This is the last
     /// one of them.
     pub fn joined(&self, mut folder: usize) -> usize {
@@ -463,6 +476,11 @@ z.txt 1
         assert_eq!(tree.status(), "Celkem 4 souborů, 5 adresářů — 124 B");
         assert_eq!(tree.path(tree.nearest(Path::new("b/deep/er"))), Path::new("b/deep/er"));
         assert_eq!(tree.path(tree.nearest(Path::new("b/gone/er"))), Path::new("b"));
+        let folder = tree.nearest(Path::new("b"));
+        assert_eq!(tree.find(Path::new("b")), Some((folder, None)));
+        assert_eq!(tree.find(Path::new("b/d.txt")), Some((folder, Some(0))));
+        assert_eq!(tree.find(Path::new("b/gone")), None);
+        assert_eq!(tree.find(Path::new("b/gone/d.txt")), None);
         let all = Tree::read(dir.path(), true, Duration::MAX, &AtomicBool::new(false)).unwrap();
         assert!(opened(&all).contains(".hidden"));
         assert!(Tree::read(&dir.path().join("missing"), false, SHORT_LIMIT, &AtomicBool::new(false)).is_err());

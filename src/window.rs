@@ -3409,5 +3409,17 @@ mod tests {
         is_at("b/x/dee/4.txt");
         tree.search_end();
         is_at("b/x/dee/4.txt");
+
+        // Also in the files it began at a name, not at a position.
+        tree.search_push('3');
+        is_at("b/x/dee/3.txt");
+        for name in ["0.txt", "33.txt"] {
+            fs::write(root.join("b/x/dee").join(name), "").unwrap();
+        }
+        panel.reload();
+        wait_for("read again", || tree.search_text().is_some_and(|text| text.contains("1. z 2")));
+        is_at("b/x/dee/3.txt");
+        tree.search_pop();
+        is_at("b/x/dee/4.txt");
     }
 }

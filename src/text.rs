@@ -14,20 +14,81 @@ const ISO_8859_2: &str = "\
     ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß\
     ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Windows1250,
+    Iso8859_2,
+}
+
+impl Encoding {
+    pub const ALL: [Encoding; 5] =
+        [Encoding::Utf8, Encoding::Windows1250, Encoding::Iso8859_2, Encoding::Utf16Le, Encoding::Utf16Be];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Windows1250 => "Windows-1250",
+            Encoding::Iso8859_2 => "ISO 8859-2",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Decoded {
     pub text: String,
-    pub encoding: &'static str,
+    pub encoding: Encoding,
+}
+
+/// Reads `data` in the encoding the user chose, whatever they are. U+FFFD stands for what means
+/// nothing in it.
+pub fn decode_as(data: &[u8], encoding: Encoding, truncated: bool) -> String {
+    let utf16 = |bom: [u8; 2], unit: fn([u8; 2]) -> u16| {
+        let data = data.strip_prefix(&bom).unwrap_or(data);
+        let units = data.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+        let mut text: String = char::decode_utf16(units).map(|unit| unit.unwrap_or('\u{fffd}')).collect();
+        if data.len() % 2 != 0 {
+            text.push('\u{fffd}');
+        }
+        text
+    };
+    let one_byte = |table: &str, first: u8| {
+        let table: Vec<char> = table.chars().collect();
+        data.iter().map(|byte| one_byte_char(*byte, &table, first).unwrap_or('\u{fffd}')).collect()
+    };
+    let mut text = match encoding {
+        Encoding::Utf8 => String::from_utf8_lossy(data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data)).into_owned(),
+        Encoding::Utf16Le => utf16([0xff, 0xfe], u16::from_le_bytes),
+        Encoding::Utf16Be => utf16([0xfe, 0xff], u16::from_be_bytes),
+        Encoding::Windows1250 => one_byte(WINDOWS_1250, 0x80),
+        Encoding::Iso8859_2 => one_byte(ISO_8859_2, 0xa0),
+    };
+    if truncated && text.ends_with('\u{fffd}') {
+        text.pop();
+    }
+    // The text widget takes no NUL.
+    text.replace('\0', "\u{fffd}")
+}
+
+fn one_byte_char(byte: u8, table: &[char], first: u8) -> Option<char> {
+    match byte {
+        0..=0x7f => Some(char::from(byte)),
+        _ => table.get(usize::from(byte.checked_sub(first)?)).copied().filter(|ch| *ch != '\u{fffd}'),
+    }
 }
 
 /// The text in `data`, or `None` for binary data. `truncated` says that the file goes on, so
 /// that a character may be cut at the end.
 pub fn decode(data: &[u8], truncated: bool) -> Option<Decoded> {
     if let Some(rest) = data.strip_prefix(&[0xff, 0xfe]) {
-        return decode_utf16(rest, truncated, u16::from_le_bytes).map(|text| Decoded { text, encoding: "UTF-16 LE" });
+        return decode_utf16(rest, truncated, u16::from_le_bytes).map(|text| Decoded { text, encoding: Encoding::Utf16Le });
     }
     if let Some(rest) = data.strip_prefix(&[0xfe, 0xff]) {
-        return decode_utf16(rest, truncated, u16::from_be_bytes).map(|text| Decoded { text, encoding: "UTF-16 BE" });
+        return decode_utf16(rest, truncated, u16::from_be_bytes).map(|text| Decoded { text, encoding: Encoding::Utf16Be });
     }
     if data.contains(&0) {
         return None;
@@ -39,7 +100,7 @@ pub fn decode(data: &[u8], truncated: bool) -> Option<Decoded> {
         Err(_) => None,
     };
     match utf8 {
-        Some(text) => Some(Decoded { text: text.to_owned(), encoding: "UTF-8" }),
+        Some(text) => Some(Decoded { text: text.to_owned(), encoding: Encoding::Utf8 }),
         None => decode_legacy(data),
     }
 }
@@ -70,17 +131,14 @@ fn decode_legacy(data: &[u8]) -> Option<Decoded> {
         return None;
     }
     let (table, first, encoding) = if is_iso_8859_2(data) {
-        (ISO_8859_2, 0xa0, "ISO 8859-2")
+        (ISO_8859_2, 0xa0, Encoding::Iso8859_2)
     } else {
-        (WINDOWS_1250, 0x80, "Windows-1250")
+        (WINDOWS_1250, 0x80, Encoding::Windows1250)
     };
     let table: Vec<char> = table.chars().collect();
     let text = data
         .iter()
-        .map(|byte| match byte {
-            0..=0x7f => Some(char::from(*byte)),
-            _ => table.get(usize::from(byte.checked_sub(first)?)).copied().filter(|ch| *ch != '\u{fffd}'),
-        })
+        .map(|byte| one_byte_char(*byte, &table, first))
         .collect::<Option<String>>()?;
     // Short Czech words can consist mostly of accented letters. Many letters from other languages
     // mean another alphabet, such as Cyrillic.
@@ -166,7 +224,7 @@ mod tests {
     }
 
     fn decoded(data: &[u8]) -> Option<(String, &'static str)> {
-        decode(data, false).map(|decoded| (decoded.text, decoded.encoding))
+        decode(data, false).map(|decoded| (decoded.text, decoded.encoding.name()))
     }
 
     #[test]
@@ -220,6 +278,29 @@ mod tests {
         // Cyrillic letters would come out as nonsense.
         assert_eq!(decoded(&[0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]), None);
         assert_eq!(decoded(&[0xff, 0xfe, 0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn chosen_encoding() {
+        for (encoding, table, first) in
+            [(Encoding::Windows1250, WINDOWS_1250, 0x80), (Encoding::Iso8859_2, ISO_8859_2, 0xa0)]
+        {
+            // Too little to be recognized.
+            assert_eq!(decode_as(&encode("než žák", table, first), encoding, false), "než žák");
+        }
+        for encoding in Encoding::ALL {
+            // Nonsense, but something the text widget can show.
+            let all: Vec<u8> = (0..=255).collect();
+            assert!(!decode_as(&all, encoding, false).contains('\0'));
+            assert_eq!(decode_as(&[], encoding, false), "");
+        }
+        assert_eq!(decode_as("\u{feff}kůň".as_bytes(), Encoding::Utf8, false), "kůň");
+        assert_eq!(decode_as(&"kůň".as_bytes()[..4], Encoding::Utf8, false), "ků\u{fffd}");
+        assert_eq!(decode_as(&"kůň".as_bytes()[..4], Encoding::Utf8, true), "ků");
+        // Without the mark at the beginning UTF-16 cannot be recognized.
+        assert_eq!(decode_as(&[0x41, 0x00, 0x48, 0x01], Encoding::Utf16Le, false), "Aň");
+        assert_eq!(decode_as(&[0x00, 0x41, 0x01, 0x48, 0x01], Encoding::Utf16Be, false), "Aň\u{fffd}");
+        assert_eq!(decode_as(&[0x00, 0x41, 0x01, 0x48, 0x01], Encoding::Utf16Be, true), "Aň");
     }
 
     #[test]

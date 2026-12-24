@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use gtk::glib::{self, BoxedAnyObject};
@@ -70,6 +70,8 @@ pub struct Inner {
     branches: RefCell<HashMap<usize, gtk::DrawingArea>>,
     /// The keyboard is, or was last, in the files.
     in_files: Cell<bool>,
+    /// Relative path to select in the next tree that has it, after a rename.
+    awaited: RefCell<Option<PathBuf>>,
     /// The rows are being replaced.
     changing: Cell<bool>,
     on_select: Callback,
@@ -239,6 +241,7 @@ impl FolderTree {
             shown: RefCell::default(),
             branches: RefCell::default(),
             in_files: Cell::default(),
+            awaited: RefCell::default(),
             changing: Cell::default(),
             on_select: RefCell::default(),
             on_open: RefCell::default(),
@@ -266,6 +269,7 @@ impl FolderTree {
         let weak = Rc::downgrade(inner);
         inner.selection.connect_selected_notify(move |_| {
             if let Some(tree) = upgrade(&weak).filter(|tree| !tree.0.changing.get()) {
+                tree.0.awaited.take();
                 tree.show_files(None);
                 tree.notify_select();
             }
@@ -273,6 +277,7 @@ impl FolderTree {
         let weak = Rc::downgrade(inner);
         inner.files_selection.connect_selected_notify(move |_| {
             if let Some(tree) = upgrade(&weak).filter(|tree| !tree.0.changing.get()) {
+                tree.0.awaited.take();
                 tree.notify_select();
             }
         });
@@ -438,7 +443,15 @@ impl FolderTree {
         inner.files.remove_all();
         inner.shown.take();
         inner.in_files.set(false);
+        inner.awaited.take();
         inner.changing.set(false);
+    }
+
+    /// An item of the tree has a new path; it is selected once the tree is read again.
+    pub fn await_item(&self, path: &Path) {
+        if let Some(relative) = self.root().and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf)) {
+            *self.0.awaited.borrow_mut() = Some(relative).filter(|relative| !relative.as_os_str().is_empty());
+        }
     }
 
     /// Shows a tree. When it is the last one read again, everything stays where it was.
@@ -447,10 +460,17 @@ impl FolderTree {
         let old = inner.shown.take().filter(|old| old.root == root);
         let old_folder = self.selected_row().filter(|_| old.is_some()).map_or(0, |row| row.folder);
         let old_file = inner.files_selection.selected();
-        let (expanded, selected) = match &old {
+        let (expanded, mut selected) = match &old {
             Some(old) => (tree.open_like(&old.tree, &old.expanded), tree.nearest(&old.tree.path(old_folder))),
             None => (tree.open(), 0),
         };
+        let mut file = old.as_ref().and_then(|old| tree.file_again(selected, &old.tree, old_folder, old_file as usize));
+        // When it is not there, this tree was read before the rename and the next one will have it.
+        let mut awaited = inner.awaited.take().filter(|_| old.is_some());
+        if let Some((folder, found)) = awaited.as_ref().and_then(|path| tree.find(path)) {
+            (selected, file) = (folder, found);
+            awaited = None;
+        }
         if old.is_none() {
             inner.in_files.set(false);
         }
@@ -472,10 +492,8 @@ impl FolderTree {
             }
             None => inner.list.scroll_to(0, gtk::ListScrollFlags::empty(), None),
         }
-        let file = old.as_ref().zip(self.selected_row()).and_then(|(old, row)| {
-            let shown = inner.shown.borrow();
-            shown.as_ref()?.tree.file_again(row.folder, &old.tree, old_folder, old_file as usize)
-        });
+        // A directory may be joined with the only one left in it, which has other files.
+        let file = file.filter(|_| self.selected_row().is_some_and(|row| row.folder == selected));
         self.show_files(file.map(|file| file as u32));
         // Otherwise the keyboard would come to a file the user has not chosen.
         if file.is_none() && old_file != gtk::INVALID_LIST_POSITION && inner.in_files.replace(false) && had_focus {
@@ -484,6 +502,7 @@ impl FolderTree {
         if had_focus && inner.in_files.get() {
             self.focus();
         }
+        *inner.awaited.borrow_mut() = awaited;
         self.notify_select();
     }
 
@@ -711,7 +730,7 @@ fn call(callback: &Callback) {
     }
 }
 
-fn root_name(root: &std::path::Path) -> String {
+fn root_name(root: &Path) -> String {
     printable(root.file_name().unwrap_or(root.as_os_str()))
 }
 

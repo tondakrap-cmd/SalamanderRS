@@ -572,6 +572,7 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     let source_panel = state.active_panel().clone();
     let Some((connection, _)) = panel_connection(window, &source_panel) else { return };
     let items = source_panel.remote_selection();
+    let used_marks = source_panel.with_used_marks();
     if items.is_empty() {
         return;
     }
@@ -597,7 +598,7 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
                 &window,
                 &state,
                 title,
-                Some(source_panel),
+                used_marks,
                 Box::new(move |cancel, progress| {
                     if let Err(error) = std::fs::create_dir_all(&dest) {
                         let mut result = crate::archive::JobResult::default();
@@ -623,6 +624,7 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     let Some((connection, remote_dir)) = panel_connection(window, state.other_panel()) else { return };
     let shown_dir = remote_dir.clone();
     let sources = source_panel.selected_or_cursor();
+    let used_marks = source_panel.with_used_marks();
     if sources.is_empty() {
         return;
     }
@@ -646,7 +648,7 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
                 &window,
                 &state,
                 title,
-                Some(source_panel),
+                used_marks,
                 Box::new(move |cancel, progress| {
                     let mut result = transfer::upload(&connection, &sources, &target, options.overwrite, cancel, progress);
                     if kind == OpKind::Move && result.errors.is_empty() && !result.cancelled {

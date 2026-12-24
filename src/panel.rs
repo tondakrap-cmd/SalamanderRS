@@ -1059,6 +1059,7 @@ impl Panel {
     }
 
     pub fn reload_and_focus(&self, path: &Path) {
+        self.await_in_tree(path);
         {
             let mut state = self.state.borrow_mut();
             state.pending_cursor = Some((state.location.display(), path.to_path_buf()));
@@ -1140,6 +1141,12 @@ impl Panel {
     /// Clears the marks an operation has just used; what the filter hides was not a part of it.
     pub fn clear_shown_marks(&self) {
         self.set_marks(&self.filtered, |_| false);
+    }
+
+    /// The panel whose marks an operation started now uses up. The size map and the tree have
+    /// their own selection, which leaves the marks alone.
+    pub fn with_used_marks(&self) -> Option<Panel> {
+        (!self.map_targeted() && !self.tree_targeted()).then(|| self.clone())
     }
 
     pub(crate) fn mark_all(&self) {

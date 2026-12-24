@@ -481,17 +481,19 @@ impl FolderTree {
         let old = inner.shown.take().filter(|old| old.root == root);
         let old_folder = self.selected_row().filter(|_| old.is_some()).map_or(0, |row| row.folder);
         let old_file = inner.files_selection.selected();
-        let mut search = inner.search.take().filter(|_| old.is_some());
-        if let (Some(search), Some(old)) = (&mut search, &old) {
-            search.expanded = tree.open_like(&old.tree, &search.expanded);
-            if !search.in_files {
-                search.start = tree.nearest(&old.tree.path(search.start));
-            }
-        }
         let (expanded, mut selected) = match &old {
             Some(old) => (tree.open_like(&old.tree, &old.expanded), tree.nearest(&old.tree.path(old_folder))),
             None => (tree.open(), 0),
         };
+        let mut search = inner.search.take().filter(|_| old.is_some());
+        if let (Some(search), Some(old)) = (&mut search, &old) {
+            search.expanded = tree.open_like(&old.tree, &search.expanded);
+            search.start = if search.in_files {
+                tree.file_again(selected, &old.tree, old_folder, search.start).unwrap_or(0)
+            } else {
+                tree.nearest(&old.tree.path(search.start))
+            };
+        }
         let mut file = old.as_ref().and_then(|old| tree.file_again(selected, &old.tree, old_folder, old_file as usize));
         // When it is not there, this tree was read before the rename and the next one will have it.
         let mut awaited = inner.awaited.take().filter(|_| old.is_some());

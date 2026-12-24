@@ -21,6 +21,8 @@ struct File {
     data: Vec<u8>,
     modified: String,
     trashed: bool,
+    /// Grows with each change.
+    version: usize,
 }
 
 struct Upload {
@@ -49,6 +51,8 @@ struct State {
     unfinished: bool,
     /// Answers with another identity of the drive each time.
     many_drives: bool,
+    /// What a file contains right after its next download; the size and the time stay.
+    rewrite: Option<&'static str>,
     /// Of the current request.
     if_match: Option<String>,
 }
@@ -85,6 +89,17 @@ impl State {
         self.files.iter().find(|file| file.parent == parent && file.name.to_lowercase() == name.to_lowercase() && !file.trashed)
     }
 
+    fn content(&mut self, at: usize) -> Answer {
+        let (file, rewrite) = (&mut self.files[at], self.rewrite.take());
+        let old = file.data.clone();
+        if let Some(new) = rewrite {
+            assert_eq!(new.len(), old.len());
+            file.data = new.into();
+            file.version += 1;
+        }
+        (200, Vec::new(), old)
+    }
+
     /// The id of an item of OneDrive, which is addressed by its path.
     fn resolve(&self, path: &str) -> Option<String> {
         path.split('/').filter(|part| !part.is_empty()).try_fold("root".to_owned(), |parent, name| {
@@ -109,7 +124,7 @@ impl State {
         }
         if let Some(id) = path.strip_prefix("/data/") {
             let at = self.at(id).unwrap();
-            return if token.is_some() { refusal(400, "token") } else { (200, Vec::new(), self.files[at].data.clone()) };
+            return if token.is_some() { refusal(400, "token") } else { self.content(at) };
         }
         if !token.is_some_and(|token| self.tokens.iter().any(|known| known == token)) {
             return refusal(401, "invalid token");
@@ -178,6 +193,7 @@ impl State {
             Some(at) => {
                 self.files[at].data = upload.data;
                 self.files[at].modified = upload.file.modified;
+                self.files[at].version += 1;
             }
             None => drop(self.add(File { data: upload.data, ..upload.file })),
         }
@@ -190,7 +206,7 @@ impl State {
     }
 
     fn etag(file: &File) -> String {
-        format!("\"{},{}\"", file.modified, file.data.len())
+        format!("\"{},{}\"", file.id, file.version)
     }
 
     fn graph_item(file: &File) -> Value {
@@ -244,7 +260,10 @@ impl State {
                     return refusal(409, "nameAlreadyExists");
                 }
                 match found.and_then(|id| self.at(&id)) {
-                    Some(at) => self.files[at].data.clear(),
+                    Some(at) => {
+                        self.files[at].data.clear();
+                        self.files[at].version += 1;
+                    }
                     None => drop(self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() })),
                 }
                 answer(201, json!({}))
@@ -270,6 +289,7 @@ impl State {
                     self.files[at].trashed = true;
                     return (204, Vec::new(), Vec::new());
                 }
+                self.files[at].version += 1;
                 if let Some(time) = body["fileSystemInfo"]["lastModifiedDateTime"].as_str() {
                     self.files[at].modified = time.to_owned();
                 }
@@ -335,13 +355,19 @@ impl State {
         match (method, facet) {
             ("GET", "export") => (200, Vec::new(), format!("exported {}", query["mimeType"]).into_bytes()),
             ("GET", _) if query.contains_key("fields") => {
-                answer(200, json!({ "modifiedTime": file.modified, "size": file.data.len().to_string(), "trashed": false }))
+                let all = json!({
+                    "id": file.id, "modifiedTime": file.modified, "size": file.data.len().to_string(),
+                    "trashed": false, "version": file.version.to_string(),
+                });
+                // Only what was asked for, like the real service.
+                answer(200, query["fields"].split(',').map(|field| (field.to_owned(), all[field].clone())).collect::<serde_json::Map<_, _>>().into())
             }
-            ("GET", _) => (200, Vec::new(), file.data.clone()),
+            ("GET", _) => self.content(at),
             _ => {
                 if let Some(name) = body["name"].as_str() {
                     file.name = name.to_owned();
                 }
+                file.version += 1;
                 file.trashed = body["trashed"] == true;
                 if let Some(parent) = query.get("addParents") {
                     assert_eq!(file.parent, query["removeParents"]);
@@ -423,9 +449,9 @@ impl Fake {
 
     /// Accounts "Práce" in the file `file`, not signed in yet.
     pub fn drives(&self, file: &Path) -> Arc<Drives> {
-        let drives = Drives::load(file.to_path_buf(), Arc::new(Curl), Box::new(Reversed), self.endpoints());
+        let drives = Drives::load(file.to_path_buf(), Arc::new(Curl), Arc::new(Reversed), self.endpoints(), Arc::new(Nobody));
         if drives.accounts().is_empty() {
-            for kind in Kind::ALL {
+            for kind in Kind::CLOUD {
                 drives.put(None, account(kind, "Práce")).unwrap();
             }
         }
@@ -455,8 +481,17 @@ impl Fake {
     }
 }
 
+/// Must not be asked.
+struct Nobody;
+
+impl servers::Prompts for Nobody {
+    fn ask(&self, server: &str, question: &servers::Question) -> Option<servers::Answer> {
+        panic!("{server}: {question:?}")
+    }
+}
+
 /// Only shows that the tokens are not stored as they are.
-struct Reversed;
+pub struct Reversed;
 
 impl Seal for Reversed {
     fn seal(&self, plain: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -628,8 +663,8 @@ impl Test {
         // Within the account things only get another place.
         let service = self.service();
         let cancel = AtomicBool::new(false);
-        service.create_directory("/moved", &cancel).unwrap();
-        assert!(service.create_directory("/moved", &cancel).is_err());
+        service.create_directory("/moved", None, &cancel).unwrap();
+        assert!(service.create_directory("/moved", None, &cancel).is_err());
         service.rename("/tree/a.txt", "/tree/c.txt", &cancel).unwrap();
         assert!(service.rename("/tree/empty", "/tree/c.txt", &cancel).is_err());
         self.fake.state().requests.clear();
@@ -775,7 +810,8 @@ fn places_and_encoding() {
     assert_eq!(place("gdrive://x").unwrap().path, "/");
     assert_eq!(place("gdrive://x/../..").unwrap().text(), "gdrive://x");
     assert_eq!(place("/storage/onedrive"), None);
-    assert_eq!(place("sftp://id/x"), None);
+    assert_eq!(place("sftp://user@host:22/x"), Some(Place { kind: Kind::Sftp, account: "user@host:22".into(), path: "/x".into() }));
+    assert_eq!(place("smb://id/x"), None);
     assert_eq!(oauth::decode(&encode("ž +%/")), "ž +%/");
     assert_eq!(oauth::base64(b"\xfb\xff\xfe\x00"), "-__-AA");
     // RFC 7636, appendix B.
@@ -828,7 +864,7 @@ fn new_sign_in_replaces_the_revoked_one() {
 
 #[test]
 fn uploads_need_a_confirmation() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("file");
         fs::write(&file, "0123456789").unwrap();
@@ -854,7 +890,7 @@ fn uploads_need_a_confirmation() {
 
 #[test]
 fn two_accounts_of_one_drive_do_not_lose_files() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("file");
         fs::write(&file, "data").unwrap();
@@ -871,7 +907,7 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
         // Drives of different users exchange files.
         test.fake.state().many_drives = true;
         test.drives.entries().iter_mut().for_each(|entry| entry.service = None);
-        test.service().create_directory("/other", &AtomicBool::new(false)).unwrap();
+        test.service().create_directory("/other", None, &AtomicBool::new(false)).unwrap();
         test.ok(true, &[test.cloud("/file")], &target.join("other"));
         assert_eq!((test.names("/"), test.read("/other/file")), (vec!["other".to_owned()], "data".to_owned()));
     }
@@ -879,7 +915,7 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
 
 #[test]
 fn moved_file_changed_meanwhile_stays() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let left = test.dir("left");
         let (file, other) = (left.join("file"), left.join("other"));
@@ -919,16 +955,27 @@ fn moved_file_changed_meanwhile_stays() {
                 let file = state.files.iter_mut().find(|file| file.name == "first").unwrap();
                 file.data = b"newer".to_vec();
                 file.modified = "2025-01-01T00:00:00Z".to_owned();
+                file.version += 1;
             }
         });
         assert!(error.contains("změnil"), "{error}");
         assert!(test.names("/").contains(&"first".to_owned()));
+
+        // Only the content is different.
+        let down = test.dir("down again");
+        test.fake.state().rewrite = Some("third");
+        let error = test.disturbed(test.cloud("/first"), &down, |_, _| {});
+        assert!(error.contains("změnil"), "{error}");
+        assert_eq!(fs::read_to_string(down.join("first")).unwrap(), "newer");
+        let state = test.fake.state();
+        let file = state.files.iter().find(|file| file.name == "first").unwrap();
+        assert_eq!((file.trashed, &file.data[..]), (false, &b"third"[..]));
     }
 }
 
 #[test]
 fn moved_directory_with_new_content_stays() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let left = test.dir("left/dir");
         fs::write(left.join("old.txt"), "old").unwrap();
@@ -949,7 +996,7 @@ fn moved_directory_with_new_content_stays() {
 
 #[test]
 fn downloaded_file_does_not_replace_a_new_one() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("a.txt");
         fs::write(&file, "from cloud").unwrap();
@@ -977,7 +1024,7 @@ fn new_file_is_not_created_twice() {
     let empty = test.dir("left").join("empty");
     fs::write(&empty, "").unwrap();
     let cancel = AtomicBool::new(false);
-    let created = test.service().upload(&empty, "/a.txt", false, &mut Control { cancel: &cancel, progress: &mut |_| {} });
+    let created = test.service().upload(&empty, "/a.txt", false, None, &mut Control { cancel: &cancel, progress: &mut |_| {} });
     assert_eq!(created, Err(Error::Other("cíl již existuje".to_owned())));
     assert_eq!(test.names("/"), ["a.txt"]);
 }
@@ -986,7 +1033,7 @@ fn new_file_is_not_created_twice() {
 fn accounts_that_cannot_be_stored_are_not_kept() {
     let (fake, temp) = (Fake::start(), tempfile::tempdir().unwrap());
     let file = temp.path().join("accounts");
-    let drives = Drives::load(file.clone(), Arc::new(Curl), Box::new(Reversed), fake.endpoints());
+    let drives = Drives::load(file.clone(), Arc::new(Curl), Arc::new(Reversed), fake.endpoints(), Arc::new(Nobody));
     let new = account(Kind::OneDrive, "Práce");
     // A file cannot replace a directory.
     fs::create_dir_all(file.join("x")).unwrap();

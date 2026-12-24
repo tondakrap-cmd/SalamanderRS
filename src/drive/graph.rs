@@ -32,6 +32,8 @@ fn item_of(value: &Value) -> Option<Item> {
         kind,
         size: if kind == ItemKind::File { value["size"].as_u64().unwrap_or(0) } else { 0 },
         modified: parse_time(&value["fileSystemInfo"]["lastModifiedDateTime"]).or_else(|| parse_time(&value["lastModifiedDateTime"])),
+        mode: None,
+        link: None,
     })
 }
 
@@ -92,7 +94,7 @@ impl Service for Graph {
         check(&self.session.send(request, true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
         let (size, modified) = source_info(source)?;
         let behavior = if replace { "replace" } else { "fail" };
         let times = modified.map(|time| json!({ "lastModifiedDateTime": time }));
@@ -133,7 +135,7 @@ impl Service for Graph {
         sent
     }
 
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn create_directory(&self, path: &str, _: Option<u32>, cancel: &AtomicBool) -> Result<()> {
         let (parent, name) = split(path);
         let body = json!({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" });
         self.change("POST", self.url(parent, "children"), &body, cancel).map(drop)
@@ -174,7 +176,7 @@ impl Service for Graph {
         self.change("PATCH", self.url(from, ""), &body, cancel).map(drop)
     }
 
-    fn space(&self, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
+    fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
         let drive = self.session.json(Request::new("GET", format!("{}/me/drive?$select=quota", self.base)), cancel)?;
         let (free, total) = (drive["quota"]["remaining"].as_u64(), drive["quota"]["total"].as_u64());
         Ok(free.zip(total).filter(|(_, total)| *total > 0))

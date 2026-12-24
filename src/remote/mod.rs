@@ -1,23 +1,32 @@
-//! Remote file systems over SSH (SFTP).
+//! Remote file systems over SSH (SFTP). The desktop application runs the system `ssh`, Android
+//! uses only the protocol and the list of servers from here and connects in `drive::ssh`.
 //!
 //! Remote entries use virtual paths `sftp://<server id>/absolute/path`. They are relative
 //! paths for the local file system, so a local operation applied by mistake fails instead
 //! of touching a local file with the same name.
 
+#[cfg(feature = "gui")]
 pub mod askpass;
+#[cfg(feature = "gui")]
 pub mod conn;
 pub mod log;
 pub mod servers;
 pub mod sftp;
+#[cfg(feature = "gui")]
 pub mod transfer;
 
 use std::ffi::OsString;
-use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+#[cfg(feature = "gui")]
+use std::{
+    io,
+    time::{Duration, UNIX_EPOCH},
+};
 
+#[cfg(feature = "gui")]
 use crate::model::{DirectoryListing, EntryKind, FileEntry};
 use crate::portable::{OsStrExt, OsStringExt};
+#[cfg(feature = "gui")]
 use crate::sys::DiskSpace;
 
 pub const SCHEME: &str = "sftp://";
@@ -71,12 +80,14 @@ pub fn normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+#[cfg(feature = "gui")]
 /// Human readable location, e.g. `sftp://me@host/var/www`.
 pub fn pretty(id: &str, remote: &Path) -> String {
     let label = conn::get(id).map(|connection| connection.label()).unwrap_or_else(|| id.to_owned());
     format!("{SCHEME}{label}{}", path_text(remote))
 }
 
+#[cfg(feature = "gui")]
 /// Finds the connected server for a typed `sftp://user@host[:port]/path` or id.
 pub fn resolve_typed(text: &str) -> Option<(String, PathBuf)> {
     let rest = text.strip_prefix(SCHEME)?;
@@ -93,6 +104,7 @@ pub fn resolve_typed(text: &str) -> Option<(String, PathBuf)> {
     Some((connection.server.id.clone(), normalize(Path::new(path))))
 }
 
+#[cfg(feature = "gui")]
 /// Lists a remote directory for the panel (blocking; called from the loader thread).
 pub fn read_directory(id: &str, dir: &Path, show_hidden: bool) -> io::Result<DirectoryListing> {
     let connection = conn::get(id)

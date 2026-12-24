@@ -29,7 +29,11 @@ trash = "5"
 [target.'cfg(target_os = "android")'.dependencies]
 getrandom = "0.4"
 jni = "0.21"
+russh = { version = "0.67", default-features = false, features = [
+    "ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa",
+] }
 sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -51,8 +55,12 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 getrandom = "0.4"
+russh = { version = "0.67", default-features = false, features = [
+    "ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa",
+] }
 sha2 = "0.10"
 tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [package.metadata.deb]
 extended-description = """\

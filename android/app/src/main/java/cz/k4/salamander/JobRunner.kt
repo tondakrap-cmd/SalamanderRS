@@ -149,9 +149,9 @@ class JobRunner(private val activity: Activity) {
             .show()
     }
 
-    /** Asks the disk or the cloud, so not for the UI thread. */
+    /** Asks the disk or a remote drive, so not for the UI thread. */
     private fun describe(path: String): String {
-        val (size, modified) = if (isCloud(path)) {
+        val (size, modified) = if (isRemote(path)) {
             Core.stat(path).split('\u0000').map { it.toLongOrNull() }
         } else {
             File(path).let { listOf(it.length(), it.lastModified() / 1000) }

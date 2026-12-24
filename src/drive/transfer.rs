@@ -1,4 +1,4 @@
-//! Copying, moving and deleting whole trees between the disk and the cloud, or two clouds.
+//! Copying, moving and deleting whole trees between the disk and remote drives.
 
 use std::collections::HashMap;
 use std::fs;
@@ -85,6 +85,8 @@ fn disk_item(path: &Path) -> Result<Option<Item>> {
         kind,
         size: metadata.len(),
         modified: None,
+        mode: None,
+        link: None,
     }))
 }
 
@@ -233,23 +235,35 @@ impl Job<'_> {
         };
         if let Some((service, from, to)) = same_account {
             let key = |path: &str| if service.ignores_case() { path.to_lowercase() } else { path.to_owned() };
-            let (from_key, to_key) = (key(&from.path), key(&to.path));
+            let canonical = |path: &str, follow| service.canonical(path, follow, self.cancel).map(|path| key(&path));
+            let (from_key, to_key) = (canonical(&from.path, false)?, canonical(&to.path, false)?);
             if from_key == to_key {
+                return super::other("zdroj a cíl jsou stejné");
+            }
+            // An upload goes through a link, which may lead to the source.
+            if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
                 return super::other("zdroj a cíl jsou stejné");
             }
             if to_key.starts_with(&format!("{from_key}/")) {
                 return super::other("složku nelze umístit do ní samotné");
             }
             if self.moving && present.is_none() {
-                service.rename(&from.path, &to.path, self.cancel)?;
-                self.result.done += 1;
-                return Ok(true);
+                match service.rename(&from.path, &to.path, self.cancel) {
+                    Ok(()) => {
+                        self.result.done += 1;
+                        return Ok(true);
+                    }
+                    // To another disk of the server it has to go as a copy.
+                    Err(Error::Status(super::RENAME_FAILED, _)) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         match (item.kind, present) {
-            (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, target, present.is_none()),
+            (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, item, target, present.is_none()),
             (ItemKind::Directory, Some(_)) => super::other("cíl existuje a není složka"),
-            (_, Some(ItemKind::Directory)) => super::other("cíl je složka"),
+            (ItemKind::DirectoryLink, _) => super::other("odkaz na složku nejde kopírovat"),
+            (_, Some(ItemKind::Directory | ItemKind::DirectoryLink)) => super::other("cíl je složka"),
             (ItemKind::Special, _) => super::other("tuto položku nejde kopírovat"),
             (ItemKind::File, present) => {
                 if present.is_some() && !self.replace(source, target)? {
@@ -266,11 +280,11 @@ impl Job<'_> {
         }
     }
 
-    fn directory(&mut self, source: &End, target: &End, new: bool) -> Result<bool> {
+    fn directory(&mut self, source: &End, item: &Item, target: &End, new: bool) -> Result<bool> {
         if new {
             match target {
                 End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
-                End::Cloud(service, place) => service.create_directory(&place.path, self.cancel)?,
+                End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
         }
         let children = self.children(source)?;
@@ -349,7 +363,7 @@ impl Job<'_> {
                 finished
             }
             (End::Disk(path), End::Cloud(service, place)) => {
-                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, control))
+                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control))
             }
             (End::Cloud(from, from_place), End::Cloud(to, to_place)) => {
                 let directory = archive::private_temp_dir().map_err(Error::Other)?;
@@ -358,7 +372,7 @@ impl Job<'_> {
                     if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
                         let _ = crate::sys::set_times(&file, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
                     }
-                    self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, control))
+                    self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, item.mode, control))
                 });
                 let _ = fs::remove_dir_all(&directory);
                 copied
@@ -387,7 +401,7 @@ fn partial(target: &Path) -> Result<PathBuf> {
     Ok(target.with_file_name(format!(".salamander-part-{}", super::hex(&random))))
 }
 
-/// Copies or moves `sources` into `directory`; at least one side is in the cloud.
+/// Copies or moves `sources` into `directory`; at least one side is a remote drive.
 pub fn run(
     drives: &Arc<Drives>,
     moving: bool,
@@ -399,7 +413,7 @@ pub fn run(
     let mut job = Job { moving, cancel, listener, all: None, result: JobResult::default() };
     let mut body = || -> Result<()> {
         let start = End::new(drives, directory).and_then(|end| match job.item(&end)?.map(|item| item.kind) {
-            Some(ItemKind::Directory) => Ok((job.existing(&end, false)?, end)),
+            Some(ItemKind::Directory | ItemKind::DirectoryLink) => Ok((job.existing(&end, false)?, end)),
             Some(_) => super::other("cíl není složka"),
             None => super::other("cílová složka neexistuje"),
         });
@@ -428,7 +442,7 @@ pub fn run(
     job.finish(result)
 }
 
-/// Moves `sources`, all of them in the cloud, to the trash of the service.
+/// Deletes `sources`, all of them on remote drives.
 pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
     let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
     let mut body = || -> Result<()> {
@@ -437,7 +451,7 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
             job.listener.progress(&path.to_string_lossy(), 0, 0);
             let deleted = match End::new(drives, path) {
                 Ok(End::Cloud(service, place)) => service.delete(&place.path, None, cancel),
-                Ok(End::Disk(_)) => super::other("není v cloudu"),
+                Ok(End::Disk(_)) => super::other("není ve vzdáleném úložišti"),
                 Err(error) => Err(error),
             };
             match deleted {

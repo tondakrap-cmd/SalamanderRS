@@ -26,7 +26,7 @@ impl AuthMethod {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             AuthMethod::Auto => "auto",
             AuthMethod::Password => "password",
@@ -34,7 +34,7 @@ impl AuthMethod {
         }
     }
 
-    fn parse(text: &str) -> AuthMethod {
+    pub fn parse(text: &str) -> AuthMethod {
         match text {
             "password" => AuthMethod::Password,
             "key" => AuthMethod::Key,
@@ -59,10 +59,22 @@ pub struct Server {
     pub save_password: bool,
 }
 
+#[cfg(feature = "gui")]
+fn random_id() -> String {
+    crate::sodium::random_hex(8)
+}
+
+#[cfg(not(feature = "gui"))]
+fn random_id() -> String {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).expect("the system has no random numbers");
+    random.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl Server {
     pub fn new() -> Server {
         Server {
-            id: crate::sodium::random_hex(8),
+            id: random_id(),
             name: String::new(),
             host: String::new(),
             port: 22,
@@ -131,6 +143,7 @@ impl Server {
     }
 }
 
+#[cfg(feature = "gui")]
 pub fn default_path() -> PathBuf {
     gtk::glib::user_config_dir().join("salamander-rs").join("servers")
 }

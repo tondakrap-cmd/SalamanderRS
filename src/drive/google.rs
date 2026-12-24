@@ -107,7 +107,7 @@ impl Google {
                     ItemKind::Special
                 };
                 let size = if kind == ItemKind::File { text("size").parse().unwrap_or(0) } else { 0 };
-                let item = Item { name: wanted, kind, size, modified: parse_time(&file["modifiedTime"]) };
+                let item = Item { name: wanted, kind, size, modified: parse_time(&file["modifiedTime"]), mode: None, link: None };
                 nodes.push(Node { id: text("id").to_owned(), mime: mime.to_owned(), item });
             }
             match page["nextPageToken"].as_str() {
@@ -161,7 +161,7 @@ impl Google {
 
     fn find(&self, path: &str, cancel: &AtomicBool) -> Result<Option<Node>> {
         if path == "/" {
-            let item = Item { name: String::new(), kind: ItemKind::Directory, size: 0, modified: None };
+            let item = Item { name: String::new(), kind: ItemKind::Directory, size: 0, modified: None, mode: None, link: None };
             return Ok(Some(Node { id: "root".to_owned(), mime: DIRECTORY.to_owned(), item }));
         }
         let (parent, name) = split(path);
@@ -177,14 +177,15 @@ impl Google {
     }
 
     fn version_of(&self, node: &Node, cancel: &AtomicBool) -> Result<String> {
-        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("modifiedTime,size,trashed"));
+        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("id,version,trashed"));
         let file = self.session.json(Request::new("GET", url), cancel)?;
         if file["trashed"] == true {
             return Err(missing());
         }
-        match file["modifiedTime"].as_str() {
-            Some(modified) => Ok(format!("{modified} {}", file["size"].as_str().unwrap_or_default())),
-            None => other("služba poslala nečekanou odpověď"),
+        // The size and the time can stay the same when the content changes.
+        match (file["id"].as_str(), file["version"].as_str()) {
+            (Some(id), Some(version)) => Ok(format!("{id} {version}")),
+            _ => other("služba poslala nečekanou odpověď"),
         }
     }
 
@@ -218,7 +219,7 @@ impl Service for Google {
         check(&self.session.send(Request::new("GET", url), true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
         let (size, modified) = source_info(source)?;
         let (parent, name) = split(path);
         let mut about = json!({});
@@ -270,7 +271,7 @@ impl Service for Google {
         sent
     }
 
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn create_directory(&self, path: &str, _: Option<u32>, cancel: &AtomicBool) -> Result<()> {
         let (parent, name) = split(path);
         // The service itself would create another one with the same name.
         if self.children(parent, true, cancel)?.iter().any(|node| node.item.name == name) {
@@ -322,7 +323,7 @@ impl Service for Google {
         Ok(())
     }
 
-    fn space(&self, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
+    fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
         let url = format!("{}/about?fields={}", self.base, encode("storageQuota(limit,usage)"));
         let quota = &self.session.json(Request::new("GET", url), cancel)?["storageQuota"];
         let number = |key: &str| quota[key].as_str().and_then(|text| text.parse::<u64>().ok());

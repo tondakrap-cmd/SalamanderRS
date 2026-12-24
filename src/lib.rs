@@ -9,7 +9,7 @@
 mod archive;
 #[cfg(any(windows, test))]
 mod cloud;
-// So far only the Android application uses it.
+// So far only the Android application uses it; the desktop has servers in `remote`.
 #[cfg(any(target_os = "android", test))]
 mod drive;
 mod model;
@@ -52,7 +52,7 @@ mod places;
 mod preview;
 #[cfg(feature = "gui")]
 mod props;
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", target_os = "android", test))]
 mod remote;
 #[cfg(feature = "gui")]
 mod remote_ui;

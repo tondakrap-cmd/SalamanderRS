@@ -260,7 +260,7 @@ impl State {
                 self.uploads.insert(id.clone(), Upload { file, replaces: found, data: Vec::new() });
                 answer(200, json!({ "uploadUrl": format!("{}/upload/session/{id}", self.url) }))
             }
-            ("GET", "") if item.is_empty() => answer(200, json!({ "name": "root", "folder": {} })),
+            ("GET", "") if item.is_empty() => answer(200, json!({ "id": "id of root", "name": "root", "folder": {} })),
             (_, "") => {
                 let Some(at) = found.and_then(|id| self.at(&id)) else { return refusal(404, "itemNotFound") };
                 if method == "DELETE" {
@@ -274,8 +274,16 @@ impl State {
                     self.files[at].modified = time.to_owned();
                 }
                 if let Some(name) = body["name"].as_str() {
-                    let target = body["parentReference"]["path"].as_str().map(|path| oauth::decode(path.strip_prefix("/drive/root:").unwrap()));
-                    let parent = target.map_or(self.files[at].parent.clone(), |path| self.resolve(&path).unwrap());
+                    let target = &body["parentReference"];
+                    let parent = match (target["id"].as_str(), target["path"].as_str()) {
+                        (Some("id of root"), None) => "root".to_owned(),
+                        (None, Some(path)) => match oauth::decode(path).strip_prefix("/drive/root:/") {
+                            Some(path) => self.resolve(path).unwrap(),
+                            None => return refusal(400, "invalidRequest"),
+                        },
+                        (None, None) => self.files[at].parent.clone(),
+                        _ => return refusal(400, "invalidRequest"),
+                    };
                     if self.child(&parent, name).is_some_and(|other| other.id != self.files[at].id) {
                         return refusal(409, "nameAlreadyExists");
                     }
@@ -633,6 +641,9 @@ impl Test {
             let (result, _) = self.run(true, &[self.cloud(source)], &self.cloud(target), ConflictAction::Abort);
             assert_eq!(result.errors.len(), 1);
         }
+        self.ok(true, &[self.cloud("/moved/c.txt")], &self.cloud(""));
+        assert_eq!(self.names("/"), ["c.txt", "moved", "small", "tree"]);
+        self.ok(true, &[self.cloud("/c.txt")], &self.cloud("/moved"));
         self.ok(false, &[self.cloud("/moved/c.txt")], &self.cloud("/tree"));
         assert_eq!(self.read("/tree/c.txt"), "changed");
 

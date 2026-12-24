@@ -162,9 +162,14 @@ impl Service for Graph {
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()> {
         let ((old_parent, _), (parent, name)) = (split(from), split(to));
         let mut body = json!({ "name": name, "@microsoft.graph.conflictBehavior": "fail" });
-        if parent != old_parent {
+        if parent == "/" && parent != old_parent {
+            // The root has to be given by its real id.
+            let root = self.session.json(Request::new("GET", format!("{}?$select=id", self.url("/", ""))), cancel)?;
+            let Some(id) = root["id"].as_str() else { return other("služba poslala nečekanou odpověď") };
+            body["parentReference"] = json!({ "id": id });
+        } else if parent != old_parent {
             let parts: Vec<String> = parent.split('/').map(encode).collect();
-            body["parentReference"] = json!({ "path": format!("/drive/root:{}", parts.join("/").trim_end_matches('/')) });
+            body["parentReference"] = json!({ "path": format!("/drive/root:{}", parts.join("/")) });
         }
         self.change("PATCH", self.url(from, ""), &body, cancel).map(drop)
     }

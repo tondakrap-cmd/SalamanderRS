@@ -155,7 +155,7 @@ fn load_file(path: &Path) -> Result<Preview, String> {
     Ok(match text::decode(&data, truncated) {
         Some(decoded) => Preview {
             content: Content::Text(shorten_lines(&decoded.text)),
-            status: format!("Text, {}{}", decoded.encoding, if truncated { beginning(MAX_TEXT) } else { String::new() }),
+            status: format!("Text, {}{}", decoded.encoding.name(), if truncated { beginning(MAX_TEXT) } else { String::new() }),
         },
         None => Preview {
             content: Content::Text(hex_dump(&data[..data.len().min(MAX_HEX)])),

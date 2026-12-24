@@ -1338,7 +1338,8 @@ Vzdálené servery (SSH/SFTP)
   Ctrl+T — terminál se SSH v aktuálním adresáři; Vzdálené → Odpojit, Log, Trezor
 
 Prohlížeč (F3)
-  Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování, Esc zavřít";
+  Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,
+  E / Shift+E další / předchozí kódování, Esc zavřít";
 
 const ARCHIVE_UNSUPPORTED: &str =
     "V archivu tato operace není podporována. Archiv lze procházet, rozbalovat (F5), \

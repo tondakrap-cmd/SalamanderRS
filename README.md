@@ -166,7 +166,8 @@ výpisy adresářů, každé stažení, nahrání, smazání, přejmenování, c
 Zobrazí se přes Vzdálené → Log vzdálených operací.
 
 **Prohlížeč (F3)** — text/hex (H), zalamování (W), hledání (Ctrl+F, F3/Shift+F3), Esc zavře.
-Texty mimo UTF-8 pozná a zobrazí: UTF-16, Windows-1250 a ISO 8859-2.
+Texty mimo UTF-8 pozná a zobrazí: UTF-16, Windows-1250 a ISO 8859-2. Když se u krátkého textu
+splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
 
 Úplný přehled kláves je v aplikaci pod F1.
 

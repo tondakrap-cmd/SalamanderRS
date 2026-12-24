@@ -8,7 +8,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::format_bytes;
-use crate::text;
+use crate::text::{self, Encoding};
 use crate::wait;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -22,6 +22,8 @@ struct Rendered {
 struct ViewerState {
     data: Vec<u8>,
     hex: Cell<bool>,
+    /// `None` recognizes it.
+    encoding: Cell<Option<Encoding>>,
     file_size: u64,
 }
 
@@ -38,7 +40,7 @@ fn read_file(path: &Path) -> Result<(u64, Vec<u8>), String> {
 }
 
 /// Opens the internal viewer. Keys: Esc closes, Ctrl+F/F7 search, F3/Shift+F3 next/previous,
-/// H toggles text/hex, W toggles line wrapping.
+/// H toggles text/hex, W toggles line wrapping, E/Shift+E goes through the encodings.
 pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
     let path = path.to_path_buf();
     let read_path = path.clone();
@@ -90,12 +92,21 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
 
     let status = gtk::Label::new(None);
     status.set_xalign(0.0);
-    content.append(&status);
+    status.set_hexpand(true);
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let titles: Vec<_> = std::iter::once("Kódování podle obsahu").chain(Encoding::ALL.map(Encoding::name)).collect();
+    let encodings = gtk::DropDown::from_strings(&titles);
+    encodings.set_tooltip_text(Some("Kódování textu (E další, Shift+E předchozí)"));
+    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bottom.append(&status);
+    bottom.append(&encodings);
+    content.append(&bottom);
     window.set_child(Some(&content));
 
     let state = Rc::new(ViewerState {
         data,
         hex: Cell::new(false),
+        encoding: Cell::new(None),
         file_size,
     });
 
@@ -114,7 +125,7 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
             let rendered = if state.hex.get() {
                 hex_content(data)
             } else {
-                render_content(data)
+                render_content(data, state.encoding.get())
             };
             buffer.set_text(&rendered.text);
             buffer.place_cursor(&buffer.start_iter());
@@ -123,13 +134,33 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
                 _ => ", zalamování",
             };
             status.set_text(&format!(
-                "{} — {}{wrap}   (H text/hex, W zalamování, Ctrl+F hledat, Esc zavřít)",
+                "{} — {}{wrap}   (H text/hex, W zalamování, E kódování, Ctrl+F hledat, Esc zavřít)",
                 rendered.status,
                 format_bytes(state.file_size)
             ));
         }
     };
     let render = Rc::new(render);
+
+    {
+        let state = Rc::clone(&state);
+        let render = Rc::clone(&render);
+        let text_view = text_view.downgrade();
+        encodings.connect_selected_notify(move |encodings| {
+            let Some(text_view) = text_view.upgrade() else { return };
+            // The same place stays in view, so that the encodings can be compared.
+            let top = text_view.visible_rect().y();
+            let line = if state.hex.get() { 0 } else { text_view.line_at_y(top).0.line() };
+            let chosen = (encodings.selected() as usize).checked_sub(1);
+            state.encoding.set(chosen.and_then(|index| Encoding::ALL.get(index).copied()));
+            state.hex.set(false);
+            render();
+            let buffer = text_view.buffer();
+            buffer.place_cursor(&buffer.iter_at_line(line).unwrap_or_else(|| buffer.start_iter()));
+            text_view.scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.0);
+            text_view.grab_focus();
+        });
+    }
 
     let find = {
         let buffer = buffer.downgrade();
@@ -191,11 +222,17 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
         let revealer = revealer.downgrade();
         let search_entry = search_entry.downgrade();
         let text_view_weak = text_view.downgrade();
+        let encodings = encodings.downgrade();
         let state = Rc::clone(&state);
         let render = Rc::clone(&render);
         let find = Rc::clone(&find);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             use gtk::gdk::{Key, ModifierType};
+            // An open list of encodings or a context menu has its own keys.
+            let focus = weak_window.upgrade().and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+            if focus.is_some_and(|widget| widget.ancestor(gtk::Popover::static_type()).is_some()) {
+                return glib::Propagation::Proceed;
+            }
             let ctrl = modifiers.contains(ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(ModifierType::SHIFT_MASK);
             let in_search = search_entry
@@ -230,6 +267,14 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
                 Key::h | Key::H if !ctrl && !in_search => {
                     state.hex.set(!state.hex.get());
                     render();
+                    glib::Propagation::Stop
+                }
+                Key::e | Key::E if !ctrl && !in_search => {
+                    if let Some(encodings) = encodings.upgrade() {
+                        let count = Encoding::ALL.len() as u32 + 1;
+                        let step = if shift { count - 1 } else { 1 };
+                        encodings.set_selected((encodings.selected() + step) % count);
+                    }
                     glib::Propagation::Stop
                 }
                 Key::w | Key::W if !ctrl && !in_search => {
@@ -269,16 +314,20 @@ fn read_limited(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn render_content(data: &[u8]) -> Rendered {
+fn render_content(data: &[u8], chosen: Option<Encoding>) -> Rendered {
     let truncated = data.len() > MAX_BYTES;
     let data = &data[..data.len().min(MAX_BYTES)];
-    match text::decode(data, truncated) {
+    let decoded = match chosen {
+        Some(encoding) => Some(text::Decoded { text: text::decode_as(data, encoding, truncated), encoding }),
+        None => text::decode(data, truncated),
+    };
+    match decoded {
         Some(decoded) => {
             let kind = if truncated { "Zobrazeno prvních 10 MiB" } else { "Textový soubor" };
             // UTF-8 goes without saying.
             let status = match decoded.encoding {
-                "UTF-8" => kind.to_owned(),
-                encoding => format!("{kind}, {encoding}"),
+                Encoding::Utf8 => kind.to_owned(),
+                encoding => format!("{kind}, {}", encoding.name()),
             };
             Rendered { text: decoded.text, status }
         }
@@ -333,7 +382,7 @@ mod tests {
 
     #[test]
     fn hex_dump_contains_offset_bytes_and_ascii() {
-        let rendered = render_content(&[0x00, 0x41, 0xff]);
+        let rendered = render_content(&[0x00, 0x41, 0xff], None);
         assert!(rendered.text.contains("00000000"));
         assert!(rendered.text.contains("00 41 ff"));
         assert!(rendered.text.contains(".A."));
@@ -349,22 +398,24 @@ mod tests {
 
     #[test]
     fn valid_utf8_is_displayed_as_text() {
-        let rendered = render_content("Příliš žluťoučký kůň\n".as_bytes());
+        let rendered = render_content("Příliš žluťoučký kůň\n".as_bytes(), None);
         assert_eq!(rendered.text, "Příliš žluťoučký kůň\n");
         assert_eq!(rendered.status, "Textový soubor");
     }
 
     #[test]
     fn older_czech_text_is_no_binary_data() {
-        let rendered = render_content(b"\x9akola\n");
+        let rendered = render_content(b"\x9akola\n", None);
         assert_eq!((rendered.text.as_str(), rendered.status.as_str()), ("škola\n", "Textový soubor, Windows-1250"));
+        let rendered = render_content(b"ne\xbe\n", Some(Encoding::Iso8859_2));
+        assert_eq!((rendered.text.as_str(), rendered.status.as_str()), ("než\n", "Textový soubor, ISO 8859-2"));
     }
 
     #[test]
     fn truncated_multibyte_sequence_at_limit_uses_valid_prefix() {
         let mut data = vec![b'a'; MAX_BYTES - 1];
         data.extend_from_slice(&[0xe2, 0x82]);
-        let rendered = render_content(&data);
+        let rendered = render_content(&data, None);
         assert_eq!(rendered.text.len(), MAX_BYTES - 1);
         assert!(rendered.text.bytes().all(|byte| byte == b'a'));
         assert_eq!(rendered.status, "Zobrazeno prvních 10 MiB");

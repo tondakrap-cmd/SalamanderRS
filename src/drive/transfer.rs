@@ -402,10 +402,12 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
     job.finish(result)
 }
 
-/// Visits everything under `directory`; `visit` returns false to stop.
+/// Visits everything under `directory`, hidden entries and what is in them only with `hidden`;
+/// `visit` returns false to stop.
 pub fn walk(
     service: &dyn Service,
     directory: &Place,
+    hidden: bool,
     cancel: &AtomicBool,
     visit: &mut dyn FnMut(&Place, &Result<Item>) -> bool,
 ) -> Result<()> {
@@ -425,6 +427,9 @@ pub fn walk(
             }
         };
         for item in items {
+            if !hidden && item.name.starts_with('.') {
+                continue;
+            }
             let place = directory.join(&item.name);
             let is_directory = item.kind == ItemKind::Directory;
             if !visit(&place, &Ok(item)) {

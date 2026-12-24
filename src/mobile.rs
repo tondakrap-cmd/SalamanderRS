@@ -440,7 +440,7 @@ fn measure_cloud(place: &Place, cancel: &AtomicBool, total: &mut ops::Measure) {
             add(&Ok(item));
             return Ok(());
         }
-        transfer::walk(&*service, place, cancel, &mut |_, item| {
+        transfer::walk(&*service, place, true, cancel, &mut |_, item| {
             add(item);
             true
         })
@@ -500,10 +500,10 @@ fn find_cloud(place: &Place, mask: &str, content: &str, show_hidden: bool, cance
     let (mut fields, mut count, mut errors) = (vec![String::new(), String::new()], 0, 0);
     let result = drive::global().and_then(|drives| {
         let service = drives.service_of(place)?;
-        transfer::walk(&*service, place, cancel, &mut |place, item| {
+        transfer::walk(&*service, place, show_hidden, cancel, &mut |place, item| {
             reporter.progress(Path::new(&place.text()), count as u64, 0);
             match item {
-                Ok(item) if mask.matches(&item.name) && (show_hidden || !item.name.starts_with('.')) => {
+                Ok(item) if mask.matches(&item.name) => {
                     count += 1;
                     fields.extend([place.text(), cloud_kind(item).to_owned(), item.size.to_string(), optional(item.modified)]);
                 }
@@ -719,10 +719,15 @@ mod tests {
         assert_eq!(job("copy", &[root.join("a.txt")], temp.path(), ""), ("0".to_owned(), 0));
         assert_eq!(fs::read_to_string(temp.path().join("a.txt")).unwrap(), "alpha");
 
+        assert_eq!(create(&root.join(".private"), true), "");
+        assert_eq!(create(&root.join(".private/report.txt"), false), "");
         let mut ui = Script { action: ConflictAction::Skip, conflicts: 0 };
         let found = find(&root, "*.txt", "", false, &AtomicBool::new(false), &mut ui);
         assert!(found.starts_with("0\x000\0") && found.contains("gdrive://Práce/dir/old.txt"), "{found:?}");
         assert_eq!(found.split('\0').count(), 2 + 2 * 4);
+        let found = find(&root, "*.txt", "", true, &AtomicBool::new(false), &mut ui);
+        assert!(found.contains("gdrive://Práce/.private/report.txt"), "{found:?}");
+        assert_eq!(job("delete", &[root.join(".private")], Path::new(""), "").0, "0");
 
         // Out of an archive; into one only through the disk.
         let archive = left.join("all.zip");

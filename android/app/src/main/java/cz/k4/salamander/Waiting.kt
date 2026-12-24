@@ -77,6 +77,10 @@ class Waiting(private val activity: Activity) {
 
         fun show() {
             if (closed || activity.isFinishing || dialog != null) return
+            if (Prompts.asking) {
+                handler.postDelayed(notice, NOTICE_DELAY)
+                return
+            }
             val row = WaitingRow(activity, "Aplikace pracuje a čeká na odpověď úložiště.").apply {
                 val space = (24 * resources.displayMetrics.density).toInt()
                 setPadding(space, space, space, space / 3)

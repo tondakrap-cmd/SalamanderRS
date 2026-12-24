@@ -59,6 +59,7 @@ impl Config {
                 redirect_host: "127.0.0.1",
                 extra: "&access_type=offline&prompt=consent",
             },
+            Kind::Sftp => unreachable!("servers have no accounts"),
         }
     }
 

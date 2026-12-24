@@ -96,8 +96,9 @@ for abi in ${ABIS:-arm64-v8a armeabi-v7a x86_64}; do
         }
     fi
     linker=CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER
+    # `ring`, the cryptography of SSH, compiles C and assembler.
     # shellcheck disable=SC2086
-    env "$linker=$clang" SALAMANDER_ARCHIVE_STATIC="$prefix/lib" CARGO_TARGET_DIR="$out/cargo" \
+    env "$linker=$clang" "CC_${target//-/_}=$clang" "AR_${target//-/_}=$tools/llvm-ar" SALAMANDER_ARCHIVE_STATIC="$prefix/lib" CARGO_TARGET_DIR="$out/cargo" \
         cargo rustc --release --lib --no-default-features --crate-type cdylib --target "$target" \
         ${CARGO_FLAGS:-} -- -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--exclude-libs,ALL
     mkdir -p "android/app/src/main/jniLibs/$abi"

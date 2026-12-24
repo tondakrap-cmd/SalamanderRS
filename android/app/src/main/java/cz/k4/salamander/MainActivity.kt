@@ -51,6 +51,7 @@ class MainActivity : Activity(), PanelView.Host {
     private lateinit var waiting: Waiting
     private lateinit var updates: Updates
     private lateinit var cloud: CloudAccounts
+    private lateinit var servers: Servers
     private var version = ""
     private var hadAccess = false
 
@@ -67,6 +68,9 @@ class MainActivity : Activity(), PanelView.Host {
         waiting = Waiting(this)
         updates = Updates(this, version, jobs, waiting)
         cloud = CloudAccounts(this, jobs, waiting) { active.open(it) }
+        servers = Servers(this, waiting, { active.open(it) }, { viewText(it, end = true) }) { root ->
+            for (panel in listOf(leftPanel, rightPanel)) if ("${panel.lasting}/".startsWith("$root/")) panel.open(storage)
+        }
         val saved = getPreferences(MODE_PRIVATE)
         settings.sort = SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME }
         settings.descending = saved.getBoolean("descending", false)
@@ -82,13 +86,15 @@ class MainActivity : Activity(), PanelView.Host {
     private fun openInitial() {
         val saved = getPreferences(MODE_PRIVATE)
         for ((panel, key) in listOf(leftPanel to "leftPath", rightPanel to "rightPath")) {
-            panel.start(saved.getString(key, null) ?: storage, storage)
+            // A server could ask for a password before the user wants anything from it.
+            panel.start(saved.getString(key, null)?.takeUnless(::isServer) ?: storage, storage)
         }
         showActive()
     }
 
     override fun onResume() {
         super.onResume()
+        Prompts.attach(this)
         val now = hasAccess()
         access.visibility = if (now) View.GONE else View.VISIBLE
         if (now && !hadAccess) openInitial() else if (!jobs.running) refresh()
@@ -114,6 +120,7 @@ class MainActivity : Activity(), PanelView.Host {
 
     override fun onDestroy() {
         super.onDestroy()
+        Prompts.detach(this)
         jobs.close()
         waiting.close()
     }
@@ -274,7 +281,7 @@ class MainActivity : Activity(), PanelView.Host {
             active.cancelOpening() -> {}
             active.marked.isNotEmpty() -> active.clearMarks()
             active.path != storage && active.goUp() -> {}
-            isCloud(active.path) -> active.open(storage)
+            isRemote(active.path) -> active.open(storage)
             else -> {
                 @Suppress("DEPRECATION")
                 super.onBackPressed()
@@ -306,7 +313,10 @@ class MainActivity : Activity(), PanelView.Host {
         places.addAll(folders)
         val accounts = CloudAccount.all()
         accounts.forEach { places.add(it.label to it.root) }
+        val known = RemoteServer.all()
+        known.forEach { places.add(it.label to it.root) }
         places.add("Cloudové účty…" to MANAGE_ACCOUNTS)
+        places.add("Servery SFTP…" to MANAGE_SERVERS)
         places.add("Zadat cestu…" to "")
 
         val adapter = object : ArrayAdapter<Pair<String, String>>(this, android.R.layout.simple_list_item_1, places) {
@@ -323,10 +333,15 @@ class MainActivity : Activity(), PanelView.Host {
             .setAdapter(adapter) { _, which ->
                 val (_, path) = places[which]
                 val account = accounts.firstOrNull { it.root == path }
+                val server = known.firstOrNull { it.root == path }
                 if (account != null) {
                     cloud.enter(account)
+                } else if (server != null) {
+                    servers.enter(server)
                 } else if (path == MANAGE_ACCOUNTS) {
                     cloud.show()
+                } else if (path == MANAGE_SERVERS) {
+                    servers.show()
                 } else if (path.isNotEmpty()) {
                     panel.open(path)
                 } else {
@@ -444,7 +459,13 @@ class MainActivity : Activity(), PanelView.Host {
         val entries = selection() ?: return
         AlertDialog.Builder(this)
             .setTitle("Smazat ${title(entries)}?")
-            .setMessage(if (isCloud(active.path)) "Přesunou se do koše cloudové služby." else "Android nemá koš, soubory budou smazány natrvalo.")
+            .setMessage(
+                when {
+                    isServer(active.path) -> "Server nemá koš, soubory budou smazány natrvalo."
+                    isRemote(active.path) -> "Přesunou se do koše cloudové služby."
+                    else -> "Android nemá koš, soubory budou smazány natrvalo."
+                },
+            )
             .setPositiveButton("Smazat") { _, _ -> runJob("Mazání", "delete", entries, "") }
             .setNegativeButton("Zrušit", null)
             .show()
@@ -480,12 +501,12 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
-    /** Where archives are made and unpacked: the other panel unless it shows the cloud. */
-    private val archiveTarget get() = if (isCloud(other.path)) active.path else other.path
+    /** Where archives are made and unpacked: the other panel unless it shows a remote drive. */
+    private val archiveTarget get() = if (isRemote(other.path)) active.path else other.path
 
     private fun pack() {
         val entries = selection() ?: return
-        if (isCloud(active.path)) return toast("Soubory z cloudu nejdřív stáhněte.")
+        if (isRemote(active.path)) return toast("Soubory ze vzdáleného úložiště nejdřív stáhněte.")
         val base = if (entries.size == 1) entries[0].name.substringBeforeLast('.').ifEmpty { entries[0].name } else nameOf(active.path)
         val hint = TextView(this).apply { text = "Typ určuje přípona: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst nebo .tar.bz2" }
         ask("Zabalit ${title(entries)}", join(archiveTarget, "$base.zip"), "Zabalit", hint) { target ->
@@ -535,8 +556,8 @@ class MainActivity : Activity(), PanelView.Host {
         val content = input("").apply { hint = "Obsahuje text (nepovinné)" }
         AlertDialog.Builder(this)
             .setTitle("Hledat v „${nameOf(panel.path)}“")
-            // Reading everything in the cloud would mean downloading it.
-            .setView(if (isCloud(panel.path)) form(mask) else form(mask, content))
+            // Reading everything on a remote drive would mean downloading it.
+            .setView(if (isRemote(panel.path)) form(mask) else form(mask, content))
             .setPositiveButton("Hledat") { _, _ ->
                 val (names, text) = mask.text.toString().ifBlank { "*" } to content.text.toString()
                 jobs.start("Hledání", { Core.find(panel.path, names, text, settings.hidden, it) }) { showFound(panel, it) }
@@ -559,10 +580,12 @@ class MainActivity : Activity(), PanelView.Host {
 
     // Other applications
 
-    /** Unpacks an archive member or downloads a file from the cloud to a temporary file first. */
+    /** Unpacks an archive member or downloads a remote file to a temporary file first. */
     private fun withRealFile(panel: PanelView, entry: Entry, action: (String) -> Unit) {
-        if (isCloud(entry.path)) {
-            if (entry.kind == 'o') return toast("Tuto položku nejde stáhnout, otevřete ji na webu služby.")
+        if (isRemote(entry.path)) {
+            if (entry.kind == 'o') {
+                return toast("Tuto položku nejde stáhnout" + if (isServer(entry.path)) ", není to soubor." else ", otevřete ji na webu služby.")
+            }
             val directory = File(downloads, System.nanoTime().toString())
             val download = { callback: Core.Callback ->
                 directory.mkdirs()
@@ -595,7 +618,7 @@ class MainActivity : Activity(), PanelView.Host {
     private fun share() {
         val entries = selection()?.filter { !it.isDirectory }?.ifEmpty { null } ?: return toast("Sdílet lze jen soubory.")
         if (active.inArchive) return toast("Soubory z archivu nejdřív rozbalte.")
-        if (isCloud(active.path)) return toast("Soubory z cloudu nejdřív stáhněte.")
+        if (isRemote(active.path)) return toast("Soubory ze vzdáleného úložiště nejdřív stáhněte.")
         val uris = ArrayList(entries.map { SharedFiles.uri(packageName, it.path) })
         val types = entries.map { SharedFiles.typeOf(it.path) }.distinct()
         val intent = if (uris.size == 1) {
@@ -615,13 +638,14 @@ class MainActivity : Activity(), PanelView.Host {
         withRealFile(active, entry) { viewText(it) }
     }
 
-    /** The beginning of a file. */
-    private fun readText(path: String): String {
+    /** The beginning or the end of a file. */
+    private fun readText(path: String, end: Boolean): String {
         val limit = 256 * 1024
         return try {
             val file = File(path)
             val length = file.length()
             val data = file.inputStream().use { stream ->
+                if (end && length > limit) stream.channel.position(length - limit)
                 val buffer = ByteArray(minOf(limit.toLong(), length).toInt())
                 var size = 0
                 while (size < buffer.size) {
@@ -631,15 +655,19 @@ class MainActivity : Activity(), PanelView.Host {
                 }
                 buffer.copyOf(size)
             }
-            val more = if (length > limit) "\n\n… (zobrazeno prvních 256 KiB)" else ""
-            String(data, Charsets.UTF_8).replace('\u0000', '·') + more
+            val text = String(data, Charsets.UTF_8).replace('\u0000', '·')
+            when {
+                length <= limit -> text
+                end -> "(zobrazeno posledních 256 KiB) …\n\n" + text.substringAfter('\n')
+                else -> "$text\n\n… (zobrazeno prvních 256 KiB)"
+            }
         } catch (error: java.io.IOException) {
             error.message ?: error.toString()
         }
     }
 
     /** A simple text viewer. */
-    private fun viewText(path: String) = waiting.run("Otevírám ${nameOf(path)}…", true, { readText(path) }) { text ->
+    private fun viewText(path: String, end: Boolean = false) = waiting.run("Otevírám ${nameOf(path)}…", true, { readText(path, end) }) { text ->
         val view = TextView(this).apply {
             this.text = text
             typeface = Typeface.MONOSPACE
@@ -679,6 +707,7 @@ class MainActivity : Activity(), PanelView.Host {
             refresh()
         }
         add("Cloudové účty") { cloud.show() }
+        add("Servery SFTP") { servers.show() }
         add("Druhý panel na stejnou složku") { other.open(active.path) }
         add("Obnovit") { refresh(false) }
         add("Zkontrolovat aktualizace") { updates.check() }
@@ -751,5 +780,6 @@ class MainActivity : Activity(), PanelView.Host {
     private companion object {
         /** Stands for a path in the list of places. */
         const val MANAGE_ACCOUNTS = "accounts:"
+        const val MANAGE_SERVERS = "servers:"
     }
 }

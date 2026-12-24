@@ -99,6 +99,8 @@ impl Attrs {
 pub enum SftpError {
     Status { code: u32, message: String },
     Io(String),
+    /// The local file could not be read or written; the session is fine.
+    Local(String),
     Protocol(String),
     Cancelled,
 }
@@ -109,7 +111,7 @@ impl SftpError {
         match self {
             SftpError::Io(_) | SftpError::Protocol(_) => true,
             SftpError::Status { code, .. } => *code == STATUS_NO_CONNECTION || *code == STATUS_CONNECTION_LOST,
-            SftpError::Cancelled => false,
+            SftpError::Local(_) | SftpError::Cancelled => false,
         }
     }
 
@@ -143,6 +145,7 @@ impl std::fmt::Display for SftpError {
                 }
             }
             SftpError::Io(message) => write!(formatter, "chyba spojení: {message}"),
+            SftpError::Local(message) => write!(formatter, "místní soubor: {message}"),
             SftpError::Protocol(message) => write!(formatter, "chyba protokolu SFTP: {message}"),
             SftpError::Cancelled => write!(formatter, "zrušeno"),
         }
@@ -547,6 +550,12 @@ impl Sftp {
         }
     }
 
+    /// Renames without the extension: the server refuses to replace an existing target.
+    #[cfg(any(target_os = "android", test))]
+    pub fn rename_new(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.expect_status(|id| Packet::new(FXP_RENAME).u32(id).path(from).path(to))
+    }
+
     pub fn readlink(&mut self, path: &Path) -> Result<OsString> {
         self.expect_single_name(|id| Packet::new(FXP_READLINK).u32(id).path(path))
     }
@@ -687,7 +696,7 @@ impl Sftp {
                     let data = Cursor::new(&body).bytes()?;
                     if failure.is_none() && !cancel.load(Ordering::Relaxed) {
                         if let Err(error) = file.write_all_at(data, offset) {
-                            failure = Some(error.into());
+                            failure = Some(SftpError::Local(error.to_string()));
                             continue;
                         }
                         total += data.len() as u64;
@@ -759,7 +768,7 @@ impl Sftp {
                     let read = match file.read(&mut buffer) {
                         Ok(read) => read,
                         Err(error) => {
-                            failure = Some(error.into());
+                            failure = Some(SftpError::Local(error.to_string()));
                             break;
                         }
                     };

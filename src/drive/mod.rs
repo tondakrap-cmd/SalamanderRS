@@ -1,15 +1,20 @@
-//! Cloud drives: OneDrive (Microsoft Graph) and Google Drive.
+//! Remote drives: OneDrive (Microsoft Graph), Google Drive and servers with SFTP.
 //!
-//! Their entries use paths `onedrive://<account>/path` and `gdrive://<account>/path`. For the
-//! local file system these are relative paths, so a local operation applied by mistake fails.
-//! Everything here blocks and is meant for a thread.
+//! Their entries use paths `onedrive://<account>/path`, `gdrive://<account>/path` and
+//! `sftp://<server>/path`. For the local file system these are relative paths, so a local
+//! operation applied by mistake fails. Everything here blocks and is meant for a thread.
 
 mod google;
 mod graph;
 pub mod http;
 pub mod oauth;
+pub mod servers;
+mod sftp;
+mod ssh;
 pub mod transfer;
 
+#[cfg(all(test, unix))]
+pub mod server_tests;
 #[cfg(test)]
 pub mod tests;
 
@@ -26,6 +31,7 @@ use serde_json::{json, Value};
 use crate::portable::OpenOptionsExt;
 use http::Http;
 use oauth::{Config, Session, SignIn, Tokens};
+use servers::{Prompts, Servers};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -49,6 +55,10 @@ impl fmt::Display for Error {
 fn other<T>(message: &str) -> Result<T> {
     Err(Error::Other(message.to_owned()))
 }
+
+/// In [`Error::Status`] when an item cannot be renamed, but copying it might work, e.g. to
+/// another disk of a server.
+const RENAME_FAILED: u16 = 4;
 
 /// Why something was not deleted after it had been moved.
 const CHANGED: &str = "zdroj se během přesunu změnil, proto zůstal na místě";
@@ -83,16 +93,20 @@ fn format_time(seconds: i64) -> Option<String> {
 pub enum Kind {
     OneDrive,
     GoogleDrive,
+    /// Its "accounts" are the names of servers, see [`servers`].
+    Sftp,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::OneDrive, Kind::GoogleDrive];
+    /// Those with accounts.
+    pub const CLOUD: [Kind; 2] = [Kind::OneDrive, Kind::GoogleDrive];
 
     /// Used in files and as the scheme of paths.
     pub fn key(self) -> &'static str {
         match self {
             Kind::OneDrive => "onedrive",
             Kind::GoogleDrive => "gdrive",
+            Kind::Sftp => "sftp",
         }
     }
 
@@ -100,11 +114,13 @@ impl Kind {
         match self {
             Kind::OneDrive => "OneDrive",
             Kind::GoogleDrive => "Google Drive",
+            Kind::Sftp => "SFTP",
         }
     }
 
+    /// Only a cloud service.
     pub fn parse(key: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|kind| kind.key() == key)
+        Kind::CLOUD.into_iter().find(|kind| kind.key() == key)
     }
 }
 
@@ -154,13 +170,13 @@ pub struct Place {
 }
 
 impl Place {
-    /// `None` for paths that do not lead to the cloud.
+    /// `None` for paths that do not lead to a remote drive.
     pub fn parse(path: &Path) -> Option<Place> {
         let text = path.to_str()?;
         // Joining paths on Windows inserts backslashes.
         let text = if cfg!(windows) { text.replace('\\', "/") } else { text.to_owned() };
         let (scheme, rest) = text.split_once("://")?;
-        let kind = Kind::parse(scheme)?;
+        let kind = if scheme == Kind::Sftp.key() { Kind::Sftp } else { Kind::parse(scheme)? };
         let (account, path) = rest.split_once('/').unwrap_or((rest, ""));
         let mut parts: Vec<&str> = Vec::new();
         for part in path.split('/') {
@@ -205,6 +221,9 @@ pub fn split(path: &str) -> (&str, &str) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ItemKind {
     Directory,
+    /// Can be opened like a directory, but is neither copied nor deleted with its content.
+    DirectoryLink,
+    /// Also a link to a file; its content is what gets transferred.
     File,
     /// Can be neither opened nor downloaded, e.g. a Google form or a notebook.
     Special,
@@ -218,6 +237,10 @@ pub struct Item {
     pub size: u64,
     /// Unix time.
     pub modified: Option<i64>,
+    /// Permissions and type like in Unix, if the drive has them.
+    pub mode: Option<u32>,
+    /// Where a symbolic link leads.
+    pub link: Option<String>,
 }
 
 /// What a transfer reports to and is stopped by.
@@ -239,19 +262,24 @@ pub trait Service: Send + Sync {
     fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()>;
     /// Changes with every change of the item; asks the service, not a cache.
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String>;
-    /// Moves a file or a whole directory to the trash of the service. With `version`, an item
+    /// Moves a file or a whole directory to the trash of the service, or deletes it for good
+    /// where there is none. With `version`, an item
     /// that has another one by now is left alone and an error returned.
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()>;
     /// Renames or moves; never replaces anything.
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()>;
-    /// Free and total bytes; `None` when the service does not limit them.
-    fn space(&self, cancel: &AtomicBool) -> Result<Option<(u64, u64)>>;
+    /// Free and total bytes for `path`; `None` when the service does not limit them.
+    fn space(&self, path: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>>;
     /// E-mail of the signed-in user.
     fn user(&self, cancel: &AtomicBool) -> Result<String>;
     /// The same for all accounts that lead to the same drive, whatever they are called here.
     fn identity(&self, cancel: &AtomicBool) -> Result<String>;
     /// Whether two names that differ only in case are the same.
     fn ignores_case(&self) -> bool;
+    /// The same for all paths that lead to the same item through links to directories.
+    fn canonical(&self, path: &str, _cancel: &AtomicBool) -> Result<String> {
+        Ok(path.to_owned())
+    }
 }
 
 /// Addresses of the services; tests replace them.
@@ -301,12 +329,13 @@ impl Entry {
     }
 }
 
-/// All accounts, kept in one file.
+/// All accounts, kept in one file, and the servers.
 pub struct Drives {
     file: PathBuf,
     http: Arc<dyn Http>,
-    seal: Box<dyn Seal>,
+    seal: Arc<dyn Seal>,
     endpoints: Endpoints,
+    pub servers: Arc<Servers>,
     entries: Mutex<Vec<Entry>>,
     waiting: Mutex<Option<(Account, SignIn)>>,
 }
@@ -325,7 +354,8 @@ const SPACE_AGE: Duration = Duration::from_secs(60);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl Drives {
-    pub fn load(file: PathBuf, http: Arc<dyn Http>, seal: Box<dyn Seal>, endpoints: Endpoints) -> Arc<Drives> {
+    /// The servers are kept next to `file`, too.
+    pub fn load(file: PathBuf, http: Arc<dyn Http>, seal: Arc<dyn Seal>, endpoints: Endpoints, prompts: Arc<dyn Prompts>) -> Arc<Drives> {
         let stored: Value = fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
         let mut entries = Vec::new();
         for item in stored["accounts"].as_array().into_iter().flatten() {
@@ -349,7 +379,8 @@ impl Drives {
             };
             entries.push(Entry::new(account, tokens));
         }
-        Arc::new(Drives { file, http, seal, endpoints, entries: entries.into(), waiting: Mutex::default() })
+        let servers = Servers::load(file.with_file_name("servers"), Arc::clone(&seal), prompts);
+        Arc::new(Drives { file, http, seal, endpoints, servers, entries: entries.into(), waiting: Mutex::default() })
     }
 
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
@@ -485,6 +516,9 @@ impl Drives {
     }
 
     pub fn service(self: &Arc<Self>, kind: Kind, name: &str) -> Result<Arc<dyn Service>> {
+        if kind == Kind::Sftp {
+            return Ok(self.servers.remote(name)?);
+        }
         let mut entries = self.entries();
         let entry = entries.iter_mut().find(|entry| entry.account.kind == kind && entry.account.name == name);
         let entry = entry.ok_or_else(|| Error::Other(format!("Účet „{name}“ ({}) neexistuje.", kind.label())))?;
@@ -509,6 +543,7 @@ impl Drives {
                 let (base, upload) = (self.endpoints.google_drive.clone(), self.endpoints.google_upload.clone());
                 Arc::new(google::Google::new(session, base, upload, Arc::clone(&entry.aliases)))
             }
+            Kind::Sftp => unreachable!("servers have no accounts"),
         };
         entry.service = Some(Arc::clone(&service));
         Ok(service)
@@ -520,13 +555,17 @@ impl Drives {
 
     /// Free and total bytes. Not knowing them is no reason to fail.
     pub fn space(self: &Arc<Self>, place: &Place, cancel: &AtomicBool) -> Option<(u64, u64)> {
+        // A server may have more disks and answers at once.
+        if place.kind == Kind::Sftp {
+            return self.service_of(place).ok()?.space(&place.path, cancel).ok().flatten();
+        }
         let find = |entry: &&mut Entry| entry.account.kind == place.kind && entry.account.name == place.account;
         if let Some((asked, space)) = self.entries().iter_mut().find(find)?.space {
             if asked.elapsed() < SPACE_AGE {
                 return space;
             }
         }
-        let space = self.service_of(place).ok()?.space(cancel).ok().flatten();
+        let space = self.service_of(place).ok()?.space(&place.path, cancel).ok().flatten();
         self.entries().iter_mut().find(find)?.space = Some((Instant::now(), space));
         space
     }

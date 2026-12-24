@@ -19,9 +19,20 @@ class PathsTest {
     }
 
     @Test
-    fun cloudPathsAreRecognized() {
-        assertTrue(isCloud("gdrive://x") && isCloud("onedrive://x/a\nb"))
-        assertFalse(isCloud("/storage/gdrive://x") || isCloud("sftp://x") || isCloud(""))
+    fun remotePathsAreRecognized() {
+        assertTrue(isServer("sftp://me@host:22/a") && !isServer("gdrive://sftp://x") && !isServer("/sftp://x"))
+        assertEquals("sftp://me@host:22", parentOf("sftp://me@host:22/a"))
+        assertTrue(isRemote("gdrive://x") && isRemote("onedrive://x/a\nb"))
+        assertFalse(isRemote("/storage/gdrive://x") || isRemote("smb://x") || isRemote(""))
+    }
+
+    @Test
+    fun serversAreParsed() {
+        assertTrue(RemoteServer.parse("").isEmpty())
+        val fields = listOf("sftp://Domov", "1", "Domov", "nas", "22", "me", "key", "/k", "", "1", "0", "1")
+        val server = RemoteServer.parse((fields + fields).joinToString("\u0000"))[1]
+        assertEquals("Server: Domov", server.label)
+        assertTrue(server.savePassword && !server.hasPassword && server.connected)
     }
 
     @Test

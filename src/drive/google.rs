@@ -107,7 +107,7 @@ impl Google {
                     ItemKind::Special
                 };
                 let size = if kind == ItemKind::File { text("size").parse().unwrap_or(0) } else { 0 };
-                let item = Item { name: wanted, kind, size, modified: parse_time(&file["modifiedTime"]) };
+                let item = Item { name: wanted, kind, size, modified: parse_time(&file["modifiedTime"]), mode: None, link: None };
                 nodes.push(Node { id: text("id").to_owned(), mime: mime.to_owned(), item });
             }
             match page["nextPageToken"].as_str() {
@@ -161,7 +161,7 @@ impl Google {
 
     fn find(&self, path: &str, cancel: &AtomicBool) -> Result<Option<Node>> {
         if path == "/" {
-            let item = Item { name: String::new(), kind: ItemKind::Directory, size: 0, modified: None };
+            let item = Item { name: String::new(), kind: ItemKind::Directory, size: 0, modified: None, mode: None, link: None };
             return Ok(Some(Node { id: "root".to_owned(), mime: DIRECTORY.to_owned(), item }));
         }
         let (parent, name) = split(path);
@@ -322,7 +322,7 @@ impl Service for Google {
         Ok(())
     }
 
-    fn space(&self, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
+    fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
         let url = format!("{}/about?fields={}", self.base, encode("storageQuota(limit,usage)"));
         let quota = &self.session.json(Request::new("GET", url), cancel)?["storageQuota"];
         let number = |key: &str| quota[key].as_str().and_then(|text| text.parse::<u64>().ok());

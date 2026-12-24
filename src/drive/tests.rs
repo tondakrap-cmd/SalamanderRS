@@ -423,9 +423,9 @@ impl Fake {
 
     /// Accounts "Práce" in the file `file`, not signed in yet.
     pub fn drives(&self, file: &Path) -> Arc<Drives> {
-        let drives = Drives::load(file.to_path_buf(), Arc::new(Curl), Box::new(Reversed), self.endpoints());
+        let drives = Drives::load(file.to_path_buf(), Arc::new(Curl), Arc::new(Reversed), self.endpoints(), Arc::new(Nobody));
         if drives.accounts().is_empty() {
-            for kind in Kind::ALL {
+            for kind in Kind::CLOUD {
                 drives.put(None, account(kind, "Práce")).unwrap();
             }
         }
@@ -455,8 +455,17 @@ impl Fake {
     }
 }
 
+/// Must not be asked.
+struct Nobody;
+
+impl servers::Prompts for Nobody {
+    fn ask(&self, server: &str, question: &servers::Question) -> Option<servers::Answer> {
+        panic!("{server}: {question:?}")
+    }
+}
+
 /// Only shows that the tokens are not stored as they are.
-struct Reversed;
+pub struct Reversed;
 
 impl Seal for Reversed {
     fn seal(&self, plain: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -775,7 +784,8 @@ fn places_and_encoding() {
     assert_eq!(place("gdrive://x").unwrap().path, "/");
     assert_eq!(place("gdrive://x/../..").unwrap().text(), "gdrive://x");
     assert_eq!(place("/storage/onedrive"), None);
-    assert_eq!(place("sftp://id/x"), None);
+    assert_eq!(place("sftp://user@host:22/x"), Some(Place { kind: Kind::Sftp, account: "user@host:22".into(), path: "/x".into() }));
+    assert_eq!(place("smb://id/x"), None);
     assert_eq!(oauth::decode(&encode("ž +%/")), "ž +%/");
     assert_eq!(oauth::base64(b"\xfb\xff\xfe\x00"), "-__-AA");
     // RFC 7636, appendix B.
@@ -828,7 +838,7 @@ fn new_sign_in_replaces_the_revoked_one() {
 
 #[test]
 fn uploads_need_a_confirmation() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("file");
         fs::write(&file, "0123456789").unwrap();
@@ -854,7 +864,7 @@ fn uploads_need_a_confirmation() {
 
 #[test]
 fn two_accounts_of_one_drive_do_not_lose_files() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("file");
         fs::write(&file, "data").unwrap();
@@ -879,7 +889,7 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
 
 #[test]
 fn moved_file_changed_meanwhile_stays() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let left = test.dir("left");
         let (file, other) = (left.join("file"), left.join("other"));
@@ -928,7 +938,7 @@ fn moved_file_changed_meanwhile_stays() {
 
 #[test]
 fn moved_directory_with_new_content_stays() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let left = test.dir("left/dir");
         fs::write(left.join("old.txt"), "old").unwrap();
@@ -949,7 +959,7 @@ fn moved_directory_with_new_content_stays() {
 
 #[test]
 fn downloaded_file_does_not_replace_a_new_one() {
-    for kind in Kind::ALL {
+    for kind in Kind::CLOUD {
         let test = Test::new(kind);
         let file = test.dir("left").join("a.txt");
         fs::write(&file, "from cloud").unwrap();
@@ -986,7 +996,7 @@ fn new_file_is_not_created_twice() {
 fn accounts_that_cannot_be_stored_are_not_kept() {
     let (fake, temp) = (Fake::start(), tempfile::tempdir().unwrap());
     let file = temp.path().join("accounts");
-    let drives = Drives::load(file.clone(), Arc::new(Curl), Box::new(Reversed), fake.endpoints());
+    let drives = Drives::load(file.clone(), Arc::new(Curl), Arc::new(Reversed), fake.endpoints(), Arc::new(Nobody));
     let new = account(Kind::OneDrive, "Práce");
     // A file cannot replace a directory.
     fs::create_dir_all(file.join("x")).unwrap();

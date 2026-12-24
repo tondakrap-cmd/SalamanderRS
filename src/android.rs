@@ -13,6 +13,7 @@ use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString
 use jni::sys::{jboolean, jstring};
 use jni::{JNIEnv, JavaVM};
 
+use crate::drive::servers::{Answer, Prompts, Question};
 use crate::drive::http::{Header, Http, Request, Response};
 use crate::drive::{self, Drives, Endpoints, Seal};
 use crate::mobile::{self, Ui};
@@ -68,6 +69,7 @@ struct Java {
     vm: JavaVM,
     net: GlobalRef,
     token_key: GlobalRef,
+    prompts: GlobalRef,
 }
 
 impl From<jni::errors::Error> for drive::Error {
@@ -202,6 +204,39 @@ impl Java {
     }
 }
 
+impl Prompts for Java {
+    fn ask(&self, server: &str, question: &Question) -> Option<Answer> {
+        let flag = |value: bool| if value { "1" } else { "" }.to_owned();
+        // The kind, its text, another one, whether it is asked again, and the initial choice.
+        let fields = match question {
+            Question::HostKey { algorithm, fingerprint } => ["key".to_owned(), fingerprint.clone(), algorithm.clone(), flag(false), flag(false)],
+            Question::Password { again, save } => ["password".to_owned(), String::new(), String::new(), flag(*again), flag(*save)],
+            Question::Passphrase { file, again } => ["passphrase".to_owned(), file.clone(), String::new(), flag(*again), flag(false)],
+            Question::Challenge { text, echo } => ["challenge".to_owned(), text.clone(), String::new(), flag(false), flag(*echo)],
+        };
+        let answer = call_java(&self.vm, |env| {
+            let array = env.new_object_array(fields.len() as i32, "java/lang/String", JObject::null())?;
+            for (index, field) in fields.iter().enumerate() {
+                let field = env.new_string(field)?;
+                env.set_object_array_element(&array, index as i32, &field)?;
+            }
+            let server = JObject::from(env.new_string(server)?);
+            let signature = "(Ljava/lang/String;[Ljava/lang/String;)[Ljava/lang/String;";
+            let answer = env.call_static_method(&self.prompts, "ask", signature, &[(&server).into(), (&array).into()])?.l()?;
+            if answer.is_null() {
+                return Ok(None);
+            }
+            let answer = JObjectArray::from(answer);
+            let mut field = |index| -> drive::Result<String> {
+                let text = JString::from(env.get_object_array_element(&answer, index)?);
+                Ok(string(env, &text)?)
+            };
+            Ok(Some(Answer { text: field(0)?, save: field(1)? == "1" }))
+        });
+        answer.ok().flatten()
+    }
+}
+
 struct TokenKey(Arc<Java>);
 
 impl Seal for TokenKey {
@@ -235,14 +270,18 @@ fn string(env: &mut JNIEnv, text: &JString) -> jni::errors::Result<String> {
     Ok(env.get_string(text)?.into())
 }
 
-fn paths(env: &mut JNIEnv, array: &JObjectArray) -> jni::errors::Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+fn strings(env: &mut JNIEnv, array: &JObjectArray) -> jni::errors::Result<Vec<String>> {
+    let mut strings = Vec::new();
     for index in 0..env.get_array_length(array)? {
         let item = JString::from(env.get_object_array_element(array, index)?);
-        paths.push(PathBuf::from(string(env, &item)?));
+        strings.push(string(env, &item)?);
         env.delete_local_ref(item)?;
     }
-    Ok(paths)
+    Ok(strings)
+}
+
+fn paths(env: &mut JNIEnv, array: &JObjectArray) -> jni::errors::Result<Vec<PathBuf>> {
+    Ok(strings(env, array)?.into_iter().map(PathBuf::from).collect())
 }
 
 #[no_mangle]
@@ -263,9 +302,12 @@ extern "system" fn Java_cz_k4_salamander_Core_init<'l>(
                 env.new_global_ref(class)
             };
             let (net, token_key) = (class("cz/k4/salamander/Net")?, class("cz/k4/salamander/TokenKey")?);
-            let java = Arc::new(Java { vm: env.get_java_vm()?, net, token_key });
+            let prompts = class("cz/k4/salamander/Prompts")?;
+            let java = Arc::new(Java { vm: env.get_java_vm()?, net, token_key, prompts });
             let accounts = PathBuf::from(string(env, &accounts)?);
-            drive::set_global(Drives::load(accounts, java.clone(), Box::new(TokenKey(java)), Endpoints::default()));
+            crate::remote::log::set_path(accounts.with_file_name("remote.log"));
+            let seal = Arc::new(TokenKey(java.clone()));
+            drive::set_global(Drives::load(accounts, java.clone(), seal, Endpoints::default(), java));
         }
         Ok(env!("CARGO_PKG_VERSION").to_owned())
     })
@@ -377,8 +419,29 @@ extern "system" fn Java_cz_k4_salamander_Core_changeAccount<'l>(
 ) -> jstring {
     respond(env, |env| {
         let job = string(env, &job)?;
-        let arguments: Vec<String> =
-            paths(env, &arguments)?.into_iter().map(|text| text.to_string_lossy().into_owned()).collect();
-        Ok(mobile::change_account(&job, &arguments, &AtomicBool::new(false)))
+        Ok(mobile::change_account(&job, &strings(env, &arguments)?, &AtomicBool::new(false)))
     })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_servers<'l>(env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
+    respond(env, |_| Ok(mobile::servers()))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_changeServer<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    job: JString<'l>,
+    arguments: JObjectArray<'l>,
+) -> jstring {
+    respond(env, |env| {
+        let job = string(env, &job)?;
+        Ok(mobile::change_server(&job, &strings(env, &arguments)?))
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_enterServer<'l>(env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::enter_server(&string(env, &id)?)))
 }

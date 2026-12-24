@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::archive::{self, ExtractRequest, JobResult, PackFormat};
 use crate::model::{self, EntryKind, FileEntry, Mask, OpError};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind, Outcome};
+use crate::drive::servers::{AuthMethod, Server};
 use crate::drive::{self, transfer, Drives, ItemKind, Place};
 use crate::{portable, search};
 
@@ -88,7 +89,9 @@ pub fn list(path: &Path, show_hidden: bool) -> String {
 fn cloud_kind(item: &drive::Item) -> &'static str {
     match item.kind {
         ItemKind::Directory => "d",
-        // Archives in the cloud are not browsed, they have to be downloaded first.
+        ItemKind::DirectoryLink => "L",
+        ItemKind::File if item.link.is_some() => "l",
+        // Archives on remote drives are not browsed, they have to be downloaded first.
         ItemKind::File => "f",
         ItemKind::Special => "o",
     }
@@ -112,7 +115,8 @@ fn list_cloud(place: &Place, show_hidden: bool) -> drive::Result<String> {
         if !show_hidden && item.name.starts_with('.') {
             continue;
         }
-        fields.extend([cloud_kind(&item).to_owned(), item.size.to_string(), optional(item.modified), String::new(), String::new()]);
+        fields.extend([cloud_kind(&item).to_owned(), item.size.to_string(), optional(item.modified)]);
+        fields.extend([item.mode.map(model::format_mode).unwrap_or_default(), item.link.unwrap_or_default()]);
         let at = fields.len() - (ENTRY_FIELDS - 1);
         fields.insert(at, item.name);
     }
@@ -291,7 +295,7 @@ pub fn run(
     }
 }
 
-/// [`run`] with some of the paths in the cloud.
+/// [`run`] with some of the paths on remote drives.
 fn run_cloud(
     drives: &Arc<Drives>,
     job: &str,
@@ -304,7 +308,7 @@ fn run_cloud(
     match job {
         "delete" => job_answer(transfer::delete(drives, sources, cancel, reporter)),
         "copy" | "move" if Place::parse(target).is_none() && archive::split_virtual(target).is_some() => {
-            failed(target, "z cloudu přímo do archivu kopírovat nelze; soubory nejdřív stáhněte")
+            failed(target, "ze vzdáleného úložiště přímo do archivu kopírovat nelze; soubory nejdřív stáhněte")
         }
         "copy" | "move" => match members(sources) {
             Some(_) if moving => failed(target, "přesun z archivu není podporován; použijte kopírování"),
@@ -332,7 +336,7 @@ fn run_cloud(
             }
             None => job_answer(transfer::run(drives, moving, sources, target, cancel, reporter)),
         },
-        _ => failed(target, "v cloudu archivy vytvářet ani rozbalovat nelze; soubory nejdřív stáhněte"),
+        _ => failed(target, "ve vzdáleném úložišti archivy vytvářet ani rozbalovat nelze; soubory nejdřív stáhněte"),
     }
 }
 
@@ -493,7 +497,7 @@ pub fn find(root: &Path, mask: &str, content: &str, show_hidden: bool, cancel: &
 
 fn find_cloud(place: &Place, mask: &str, content: &str, show_hidden: bool, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
     if !content.is_empty() {
-        return "0\0V cloudu lze hledat jen podle jména.".to_owned();
+        return "0\0Ve vzdáleném úložišti lze hledat jen podle jména.".to_owned();
     }
     let mask = Mask::parse(mask);
     let reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
@@ -539,6 +543,74 @@ pub fn cloud_accounts() -> String {
         ]
     });
     fields.collect::<Vec<_>>().join("\0")
+}
+
+/// For each server `path of the root, id, name, host, port, user, way of signing in (auto,
+/// password, key), file with the key, first directory, offer to save the password, password
+/// stored, connected`; the last three are 0 or 1.
+pub fn servers() -> String {
+    let servers = drive::global().map(|drives| drives.servers.all()).unwrap_or_default();
+    let flag = |value: bool| u8::from(value).to_string();
+    let fields = servers.into_iter().flat_map(|(server, stored, connected)| {
+        [
+            format!("sftp://{}", server.display_name()),
+            server.id,
+            server.name,
+            server.host,
+            server.port.to_string(),
+            server.user,
+            server.auth.key().to_owned(),
+            server.identity.map(|file| text(&file)).unwrap_or_default(),
+            server.initial_dir,
+            flag(server.save_password),
+            flag(stored),
+            flag(connected),
+        ]
+    });
+    fields.collect::<Vec<_>>().join("\0")
+}
+
+/// Changes a server; an empty answer means success. The arguments of `job` are
+/// `put`: id (empty for a new server), name, host, port, user, way of signing in, file with the
+/// key, first directory, offer to save the password; others: id.
+pub fn change_server(job: &str, arguments: &[String]) -> String {
+    let result = drive::global().and_then(|drives| {
+        let servers = &drives.servers;
+        match (job, arguments) {
+            ("put", [id, name, host, port, user, auth, identity, directory, save]) => {
+                let (new, identity) = (Server::new(), identity.trim());
+                servers.put(Server {
+                    id: if id.is_empty() { new.id } else { id.clone() },
+                    name: name.trim().to_owned(),
+                    host: host.trim().to_owned(),
+                    port: port.trim().parse().map_err(|_| drive::Error::Other("Neplatný port".to_owned()))?,
+                    user: user.trim().to_owned(),
+                    auth: AuthMethod::parse(auth),
+                    identity: (!identity.is_empty()).then(|| PathBuf::from(identity)),
+                    initial_dir: directory.trim().to_owned(),
+                    options: String::new(),
+                    save_password: save == "1",
+                })
+            }
+            ("remove", [id]) => servers.remove(id),
+            ("disconnect", [id]) => {
+                servers.disconnect(id);
+                Ok(())
+            }
+            ("forget-key", [id]) => servers.forget_key(id),
+            ("forget-password", [id]) => servers.forget_password(id),
+            _ => Err(drive::Error::Other("neplatný požadavek".to_owned())),
+        }
+    });
+    result.err().map(|error| error.to_string()).unwrap_or_default()
+}
+
+/// Connects to a server: `error, path` where browsing begins.
+pub fn enter_server(id: &str) -> String {
+    match drive::global().and_then(|drives| drives.servers.enter(id)) {
+        Ok(path) => format!("\0{path}"),
+        Err(error) => format!("{error}\0"),
+    }
 }
 
 /// Changes an account; an empty answer means success. The arguments of `job` are
@@ -753,5 +825,21 @@ mod tests {
         assert!(start_sign_in("onedrive", "Doma").starts_with("\0http"));
         assert_eq!(change("remove", &["onedrive", "Doma"]), "");
         assert_eq!(drives.accounts().len(), 2);
+
+        let change = |job: &str, arguments: &[&str]| {
+            change_server(job, &arguments.iter().map(|text| (*text).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(servers(), "");
+        assert_eq!(change("put", &["", "Domov", "localhost", "x", "me", "auto", "", "", "0"]), "Neplatný port");
+        assert_eq!(change("put", &["", " Domov ", "localhost", "1", "me", "key", "/key", "www", "1"]), "");
+        let answer = servers();
+        let fields: Vec<&str> = answer.split('\0').collect();
+        assert_eq!((fields[0], &fields[2..]), ("sftp://Domov", &["Domov", "localhost", "1", "me", "key", "/key", "www", "1", "0", "0"][..]));
+        assert!(enter_server(fields[1]).ends_with('\0') && !list(Path::new("sftp://Domov"), true).starts_with('\0'));
+        for job in ["disconnect", "forget-key", "forget-password", "remove"] {
+            assert_eq!(change(job, &fields[1..2]), "", "{job}");
+        }
+        assert_ne!(change("sing", &fields[1..2]), "");
+        assert_eq!(servers(), "");
     }
 }

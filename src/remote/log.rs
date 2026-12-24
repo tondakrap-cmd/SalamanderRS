@@ -12,11 +12,28 @@ const MAX_SIZE: u64 = 5 * 1024 * 1024;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Where the log is on Android, which has no usual place for it.
+#[cfg(not(feature = "gui"))]
+static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(not(feature = "gui"))]
+pub fn set_path(path: PathBuf) {
+    let _ = PATH.set(path);
+}
+
 pub fn log_path() -> PathBuf {
     // Tests must never write into the user's real audit log.
     if cfg!(test) {
         return std::env::temp_dir().join(format!("salamander-rs-test-{}", std::process::id())).join("remote.log");
     }
+    #[cfg(not(feature = "gui"))]
+    return PATH.get().cloned().unwrap_or_else(|| std::env::temp_dir().join("remote.log"));
+    #[cfg(feature = "gui")]
+    desktop_path()
+}
+
+#[cfg(feature = "gui")]
+fn desktop_path() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

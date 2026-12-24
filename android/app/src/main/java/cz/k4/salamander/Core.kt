@@ -21,7 +21,7 @@ object Core {
         System.loadLibrary("salamander_rs")
     }
 
-    /** `accounts` is the file with the cloud accounts. */
+    /** `accounts` is the file with the cloud accounts; those with servers are next to it. */
     @JvmStatic external fun init(temp: String, accounts: String): String
     @JvmStatic external fun list(path: String, hidden: Boolean): String
     @JvmStatic external fun run(job: String, sources: Array<String>, target: String, option: String, callback: Callback): String
@@ -38,6 +38,11 @@ object Core {
     @JvmStatic external fun changeAccount(job: String, arguments: Array<String>): String
     @JvmStatic external fun startSignIn(kind: String, name: String): String
     @JvmStatic external fun finishSignIn(): String
+
+    // Servers with SFTP, see src/mobile.rs for the answers.
+    @JvmStatic external fun servers(): String
+    @JvmStatic external fun changeServer(job: String, arguments: Array<String>): String
+    @JvmStatic external fun enterServer(id: String): String
 
     fun cancel() {
         cancelJob()
@@ -71,7 +76,7 @@ class Listing(
     companion object {
         /** Asks the disk; like all of this object not for the UI thread. */
         private fun isInArchive(path: String): Boolean {
-            if (isCloud(path)) return false
+            if (isRemote(path)) return false
             var file = File(path)
             while (!file.exists()) file = file.parentFile ?: return false
             return file.isFile
@@ -91,14 +96,17 @@ class Listing(
     }
 }
 
-private val cloudPath = Regex("(onedrive|gdrive)://[^/]*(/.*)?", RegexOption.DOT_MATCHES_ALL)
+private val remotePath = Regex("(onedrive|gdrive|sftp)://[^/]*(/.*)?", RegexOption.DOT_MATCHES_ALL)
 
-/** Paths in the cloud are `onedrive://account/path` and `gdrive://account/path`. */
-fun isCloud(path: String) = cloudPath.matches(path)
+/** On a remote drive: `onedrive://account/path`, `gdrive://account/path` or `sftp://server/path`. */
+fun isRemote(path: String) = remotePath.matches(path)
 
-/** `null` for the root of the storage or of a cloud account. */
+/** A server, which has no trash and may ask for a password. */
+fun isServer(path: String) = isRemote(path) && path.startsWith("sftp://")
+
+/** `null` for the root of the storage or of a remote drive. */
 fun parentOf(path: String): String? = when {
-    path == "/" || cloudPath.matchEntire(path)?.groupValues?.get(2)?.isEmpty() == true -> null
+    path == "/" || remotePath.matchEntire(path)?.groupValues?.get(2)?.isEmpty() == true -> null
     else -> path.substringBeforeLast('/').ifEmpty { "/" }
 }
 

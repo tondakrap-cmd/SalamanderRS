@@ -3431,6 +3431,29 @@ mod tests {
         wait_for("divided", || panel.selected_or_cursor() == [root.join("b/x")]);
         assert!(tree.search_text().unwrap().contains("<b>x</b>   2. z 2"), "{:?}", tree.search_text());
 
+        // Both directories have the name. The one selected stays also after they were joined.
+        tree.search_end();
+        tree.search_push('?');
+        tree.search_next(true);
+        while panel.selected_or_cursor() != [root.join("b/x/dee")] {
+            tree.search_next(true);
+        }
+        let place = |text: &str| tree.search_text().is_some_and(|shown| shown.contains(text));
+        let divided = tree.search_text().unwrap();
+        fs::rename(root.join("b/x/other"), root.with_file_name("away")).unwrap();
+        panel.reload();
+        wait_for("joined", || !place(&divided));
+        is_at("b/x/dee");
+        fs::rename(root.with_file_name("away"), root.join("b/x/other")).unwrap();
+        panel.reload();
+        wait_for("divided again", || place(&divided) || panel.selected_or_cursor() != [root.join("b/x/dee")]);
+        is_at("b/x/dee");
+        assert!(place(&divided));
+        tree.search_end();
+        tree.step(TreeStep::Out);
+        is_at("b/x");
+        tree.search_push('x');
+
         // A click on the mark ends it, although the same directory stays selected.
         assert!(panel.tree_info_text().contains("Hledání"));
         tree.toggle_selected();

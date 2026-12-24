@@ -495,7 +495,10 @@ impl FolderTree {
             } else {
                 // Its line may have been divided, and then the one with the name is selected.
                 match search.found.get(search.at).and_then(|found| tree.find(&old.tree.path(*found))) {
-                    Some((found, None)) => selected = tree.joined(found),
+                    Some((found, None)) => {
+                        selected = tree.joined(found);
+                        (search.found, search.at) = (vec![found], 0);
+                    }
                     _ => search.found.clear(),
                 }
                 tree.nearest(&old.tree.path(search.start))
@@ -755,12 +758,16 @@ impl FolderTree {
         } else {
             self.selected_row().map(|row| row.folder)
         };
-        let (found, _) = self.find(&search);
+        let (mut found, _) = self.find(&search);
         let is_selected = |found: usize| match self.0.shown.borrow().as_ref() {
             Some(shown) if !search.in_files => Some(shown.tree.joined(found)) == selected,
             _ => Some(found) == selected,
         };
         if let Some(at) = found.iter().position(|found| is_selected(*found)) {
+            // Several directories of one line can have the name, and it may be divided later.
+            if !search.in_files {
+                found[at] = search.found[search.at];
+            }
             *self.0.search.borrow_mut() = Some(Search { found, at, ..search });
         }
     }

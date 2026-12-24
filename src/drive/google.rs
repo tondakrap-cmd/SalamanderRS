@@ -219,7 +219,7 @@ impl Service for Google {
         check(&self.session.send(Request::new("GET", url), true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
         let (size, modified) = source_info(source)?;
         let (parent, name) = split(path);
         let mut about = json!({});
@@ -271,7 +271,7 @@ impl Service for Google {
         sent
     }
 
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn create_directory(&self, path: &str, _: Option<u32>, cancel: &AtomicBool) -> Result<()> {
         let (parent, name) = split(path);
         // The service itself would create another one with the same name.
         if self.children(parent, true, cancel)?.iter().any(|node| node.item.name == name) {

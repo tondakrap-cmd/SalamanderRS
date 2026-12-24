@@ -663,8 +663,8 @@ impl Test {
         // Within the account things only get another place.
         let service = self.service();
         let cancel = AtomicBool::new(false);
-        service.create_directory("/moved", &cancel).unwrap();
-        assert!(service.create_directory("/moved", &cancel).is_err());
+        service.create_directory("/moved", None, &cancel).unwrap();
+        assert!(service.create_directory("/moved", None, &cancel).is_err());
         service.rename("/tree/a.txt", "/tree/c.txt", &cancel).unwrap();
         assert!(service.rename("/tree/empty", "/tree/c.txt", &cancel).is_err());
         self.fake.state().requests.clear();
@@ -907,7 +907,7 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
         // Drives of different users exchange files.
         test.fake.state().many_drives = true;
         test.drives.entries().iter_mut().for_each(|entry| entry.service = None);
-        test.service().create_directory("/other", &AtomicBool::new(false)).unwrap();
+        test.service().create_directory("/other", None, &AtomicBool::new(false)).unwrap();
         test.ok(true, &[test.cloud("/file")], &target.join("other"));
         assert_eq!((test.names("/"), test.read("/other/file")), (vec!["other".to_owned()], "data".to_owned()));
     }
@@ -1024,7 +1024,7 @@ fn new_file_is_not_created_twice() {
     let empty = test.dir("left").join("empty");
     fs::write(&empty, "").unwrap();
     let cancel = AtomicBool::new(false);
-    let created = test.service().upload(&empty, "/a.txt", false, &mut Control { cancel: &cancel, progress: &mut |_| {} });
+    let created = test.service().upload(&empty, "/a.txt", false, None, &mut Control { cancel: &cancel, progress: &mut |_| {} });
     assert_eq!(created, Err(Error::Other("cíl již existuje".to_owned())));
     assert_eq!(test.names("/"), ["a.txt"]);
 }

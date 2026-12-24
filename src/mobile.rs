@@ -359,13 +359,13 @@ fn change_cloud(place: &Place, change: impl FnOnce(&dyn drive::Service, &AtomicB
 fn create_cloud(place: &Place, directory: bool) -> String {
     change_cloud(place, |service, cancel| {
         if directory {
-            return service.create_directory(&place.path, cancel);
+            return service.create_directory(&place.path, None, cancel);
         }
         let temporary = archive::private_temp_dir().map_err(drive::Error::Other)?;
         let empty = temporary.join("data");
         let created = fs::File::create(&empty).map_err(|error| drive::Error::Other(error.to_string())).and_then(|_| {
             let mut control = drive::Control { cancel, progress: &mut |_| {} };
-            service.upload(&empty, &place.path, false, &mut control)
+            service.upload(&empty, &place.path, false, None, &mut control)
         });
         let _ = fs::remove_dir_all(&temporary);
         created

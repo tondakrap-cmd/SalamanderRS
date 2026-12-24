@@ -260,7 +260,7 @@ impl Job<'_> {
             }
         }
         match (item.kind, present) {
-            (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, target, present.is_none()),
+            (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, item, target, present.is_none()),
             (ItemKind::Directory, Some(_)) => super::other("cíl existuje a není složka"),
             (ItemKind::DirectoryLink, _) => super::other("odkaz na složku nejde kopírovat"),
             (_, Some(ItemKind::Directory | ItemKind::DirectoryLink)) => super::other("cíl je složka"),
@@ -280,11 +280,11 @@ impl Job<'_> {
         }
     }
 
-    fn directory(&mut self, source: &End, target: &End, new: bool) -> Result<bool> {
+    fn directory(&mut self, source: &End, item: &Item, target: &End, new: bool) -> Result<bool> {
         if new {
             match target {
                 End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
-                End::Cloud(service, place) => service.create_directory(&place.path, self.cancel)?,
+                End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
         }
         let children = self.children(source)?;
@@ -363,7 +363,7 @@ impl Job<'_> {
                 finished
             }
             (End::Disk(path), End::Cloud(service, place)) => {
-                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, control))
+                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control))
             }
             (End::Cloud(from, from_place), End::Cloud(to, to_place)) => {
                 let directory = archive::private_temp_dir().map_err(Error::Other)?;
@@ -372,7 +372,7 @@ impl Job<'_> {
                     if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
                         let _ = crate::sys::set_times(&file, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
                     }
-                    self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, control))
+                    self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, item.mode, control))
                 });
                 let _ = fs::remove_dir_all(&directory);
                 copied

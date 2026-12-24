@@ -112,6 +112,8 @@ fn item(sftp: &mut Sftp, path: &str, name: String, attrs: &Attrs) -> Answer<Item
             if target.is_file() {
                 item.size = target.size.unwrap_or(0);
                 item.modified = target.mtime.map(i64::from);
+                let permissions = |mode: u32| target.permissions.map_or(mode, |target| (mode & !0o7777) | (target & 0o7777));
+                item.mode = item.mode.map(permissions);
             }
         }
     }
@@ -314,7 +316,7 @@ impl Service for Remote {
         result.map(drop)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()> {
         check(path)?;
         let local = |error: std::io::Error| failure(&error.to_string());
         let mut random = [0; 6];
@@ -338,7 +340,7 @@ impl Service for Remote {
             let metadata = fs::metadata(source).map_err(local)?;
             let mut file = File::open(source).map_err(local)?;
             // Until it is complete, nobody else needs to see a file that others could not read.
-            let mode = old.as_ref().and_then(|old| old.permissions).map(|mode| mode & 0o777);
+            let mode = old.as_ref().map_or(mode, |old| old.permissions).map(|mode| mode & 0o777);
             let attrs = Attrs { permissions: mode, ..Attrs::default() };
             let mut done = 0;
             let mut progress = |bytes| {
@@ -355,6 +357,9 @@ impl Service for Remote {
                 // Only an administrator can keep the owner of somebody else's file.
                 if let Some(old) = &old {
                     let _ = sftp.setstat(&part, &Attrs { uid: old.uid, gid: old.gid, ..Attrs::default() });
+                }
+                // The server may have left something out when it created the file.
+                if mode.is_some() {
                     let _ = sftp.setstat(&part, &Attrs { permissions: mode, ..Attrs::default() });
                 }
                 let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
@@ -372,13 +377,18 @@ impl Service for Remote {
         })
     }
 
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()> {
         check(path)?;
         self.change("MKDIR", path, cancel, |sftp| {
             if exists(sftp, path)? {
                 return Err(failure("cíl již existuje"));
             }
-            sftp.mkdir(Path::new(path), 0o777)
+            let mode = mode.map(|mode| mode & 0o777 | 0o700);
+            sftp.mkdir(Path::new(path), mode.unwrap_or(0o777))?;
+            if mode.is_some() {
+                let _ = sftp.setstat(Path::new(path), &Attrs { permissions: mode, ..Attrs::default() });
+            }
+            Ok(())
         })
     }
 

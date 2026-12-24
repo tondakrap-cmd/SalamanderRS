@@ -94,7 +94,7 @@ impl Service for Graph {
         check(&self.session.send(request, true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
         let (size, modified) = source_info(source)?;
         let behavior = if replace { "replace" } else { "fail" };
         let times = modified.map(|time| json!({ "lastModifiedDateTime": time }));
@@ -135,7 +135,7 @@ impl Service for Graph {
         sent
     }
 
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn create_directory(&self, path: &str, _: Option<u32>, cancel: &AtomicBool) -> Result<()> {
         let (parent, name) = split(path);
         let body = json!({ "name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail" });
         self.change("POST", self.url(parent, "children"), &body, cancel).map(drop)

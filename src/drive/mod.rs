@@ -237,7 +237,8 @@ pub struct Item {
     pub size: u64,
     /// Unix time.
     pub modified: Option<i64>,
-    /// Permissions and type like in Unix, if the drive has them.
+    /// Permissions and type like in Unix, if the drive has them. A link to a file has the
+    /// permissions of the file.
     pub mode: Option<u32>,
     /// Where a symbolic link leads.
     pub link: Option<String>,
@@ -257,9 +258,11 @@ pub trait Service: Send + Sync {
     fn stat(&self, path: &str, cancel: &AtomicBool) -> Result<Option<Item>>;
     /// Writes the content to the new file `output`.
     fn download(&self, path: &str, output: &Path, control: &mut Control) -> Result<()>;
-    /// Without `replace` an existing file is left alone and an error returned.
-    fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()>;
-    fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()>;
+    /// Without `replace` an existing file is left alone and an error returned. A new file gets
+    /// the permissions `mode`, if the drive has them.
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()>;
+    /// `mode` as in `upload`; the owner can always write to the directory.
+    fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()>;
     /// Changes with every change of the item; asks the service, not a cache.
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String>;
     /// Moves a file or a whole directory to the trash of the service, or deletes it for good

@@ -458,8 +458,8 @@ fn works_with_files_of_the_server() {
     let Some(world) = World::connected() else { return };
     let (service, root) = (world.service(), world.root());
     let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
-    service.create_directory(&at("dir"), &NO).unwrap();
-    assert!(service.create_directory(&at("dir"), &NO).unwrap_err().to_string().contains("již existuje"));
+    service.create_directory(&at("dir"), None, &NO).unwrap();
+    assert!(service.create_directory(&at("dir"), None, &NO).unwrap_err().to_string().contains("již existuje"));
     fs::write(root.join("dir/žluťoučký.txt"), "kůň").unwrap();
     fs::write(root.join("a.txt"), "alpha").unwrap();
     fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
@@ -487,17 +487,17 @@ fn works_with_files_of_the_server() {
     let source = world.local().join("source");
     fs::write(&source, "new").unwrap();
     let mut control = Control { cancel: &NO, progress: &mut |_| {} };
-    assert!(service.upload(&source, &at("a.txt"), false, &mut control).is_err());
+    assert!(service.upload(&source, &at("a.txt"), false, None, &mut control).is_err());
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "alpha");
     // Replacing goes through a link and keeps the permissions.
-    service.upload(&source, &at("to-file"), true, &mut control).unwrap();
+    service.upload(&source, &at("to-file"), true, None, &mut control).unwrap();
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "new");
     assert_eq!(fs::metadata(root.join("a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
     assert!(root.join("to-file").is_symlink());
-    assert!(service.upload(&source, &at("dir"), true, &mut control).is_err());
+    assert!(service.upload(&source, &at("dir"), true, None, &mut control).is_err());
     let stopped = AtomicBool::new(true);
     let mut control = Control { cancel: &stopped, progress: &mut |_| {} };
-    assert_eq!(service.upload(&source, &at("a.txt"), true, &mut control), Err(Error::Cancelled));
+    assert_eq!(service.upload(&source, &at("a.txt"), true, None, &mut control), Err(Error::Cancelled));
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "new");
 
     // A link is deleted without what it leads to; nothing hidden stays behind.
@@ -649,7 +649,7 @@ fn a_stopped_server_does_not_block_cancelling() {
         };
         let mut control = Control { cancel: &cancel, progress: &mut progress };
         let result = if upload {
-            service.upload(&source, &format!("{path}-copy"), false, &mut control)
+            service.upload(&source, &format!("{path}-copy"), false, None, &mut control)
         } else {
             service.download(&path, &world.local().join("target"), &mut control)
         };
@@ -660,4 +660,31 @@ fn a_stopped_server_does_not_block_cancelling() {
         assert!(service.stat(&path, &NO).unwrap().is_some());
         assert_eq!(world.ssh.connections(), connections, "upload: {upload}");
     }
+}
+
+#[test]
+fn copies_inside_servers_keep_permissions() {
+    let Some(world) = World::connected() else { return };
+    let root = world.root();
+    let set = |name: &str, mode| fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    let mode = |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777;
+    fs::create_dir_all(root.join("private/dir")).unwrap();
+    fs::create_dir(root.join("copy")).unwrap();
+    for (name, wanted) in [("secret", 0o600), ("program", 0o775), ("read-only", 0o440)] {
+        fs::write(root.join("private").join(name), name).unwrap();
+        set(&format!("private/{name}"), wanted);
+    }
+    symlink("secret", root.join("private/link")).unwrap();
+    set("private/dir", 0o770);
+    set("private", 0o700);
+
+    assert_eq!(errors(&world.run(false, &[world.remote("private")], &world.remote("copy"))), Vec::<String>::new());
+    for (name, wanted) in [("", 0o700), ("/dir", 0o770), ("/secret", 0o600), ("/link", 0o600), ("/program", 0o775), ("/read-only", 0o440)] {
+        assert_eq!(mode(&format!("copy/private{name}")), wanted, "{name}");
+    }
+
+    // A replaced file keeps its own.
+    set("copy/private/secret", 0o640);
+    world.run(false, &[world.remote("private/secret")], &world.remote("copy/private"));
+    assert_eq!(mode("copy/private/secret"), 0o640);
 }

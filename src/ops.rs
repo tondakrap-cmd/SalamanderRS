@@ -1121,7 +1121,7 @@ fn commit_staging(staging: &Path, target: &Path, backup: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Android has no trash.
+/// Android has no trash of its own, see `trashcan`.
 #[cfg(not(target_os = "android"))]
 pub fn trash_paths(paths: Vec<PathBuf>) -> Vec<OpError> {
     let mut errors = Vec::new();

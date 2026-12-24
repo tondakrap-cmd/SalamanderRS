@@ -16,7 +16,7 @@ use crate::model::{self, EntryKind, FileEntry, Mask, OpError};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind, Outcome};
 use crate::drive::servers::{AuthMethod, Server};
 use crate::drive::{self, transfer, Drives, ItemKind, Place};
-use crate::{portable, search};
+use crate::{portable, search, trashcan};
 
 /// What a running job needs from the application.
 pub trait Ui {
@@ -60,7 +60,8 @@ pub fn list(path: &Path, show_hidden: bool) -> String {
     }
     let listing = match archive::split_virtual(path) {
         Some((file, inner)) => model::read_archive_directory(&file, &inner, show_hidden),
-        None => model::read_directory(path, show_hidden),
+        // What was hidden before it was deleted has to be seen in the trash.
+        None => model::read_directory(path, show_hidden || trashcan::contains(path)),
     };
     let listing = match listing {
         Ok(listing) => listing,
@@ -193,7 +194,8 @@ fn members(sources: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
 }
 
 /// Runs a file operation; blocks until it is finished. `option` is `overwrite` for
-/// unpacking over existing files.
+/// unpacking over existing files. `trash` moves files to the trash and `restore` back; the
+/// sources of `empty` are the storages whose trash is to be emptied.
 pub fn run(
     job: &str,
     sources: Vec<PathBuf>,
@@ -260,7 +262,37 @@ pub fn run(
                     return answer(true, errors);
                 }
                 reporter.progress(&source, 0, 0);
-                errors.extend(ops::delete_permanently(vec![source]));
+                errors.extend(ops::delete_permanently(vec![source.clone()]));
+                trashcan::forget(&source);
+            }
+            answer(false, errors)
+        }
+        ("trash" | "restore", None) => {
+            let change = if job == "trash" { trashcan::throw } else { trashcan::restore };
+            let mut errors = Vec::new();
+            for source in sources {
+                if cancel.load(Ordering::Relaxed) {
+                    return answer(true, errors);
+                }
+                reporter.progress(&source, 0, 0);
+                if let Err(error) = change(&source) {
+                    errors.push(OpError { source, target: None, error });
+                }
+            }
+            answer(false, errors)
+        }
+        ("empty", None) => {
+            let mut errors = Vec::new();
+            for root in sources {
+                for item in trashcan::content(&root) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return answer(true, errors);
+                    }
+                    reporter.progress(&item, 0, 0);
+                    errors.extend(ops::delete_permanently(vec![item.clone()]));
+                    trashcan::forget(&item);
+                }
+                trashcan::clean(&root);
             }
             answer(false, errors)
         }
@@ -841,5 +873,25 @@ mod tests {
         }
         assert_ne!(change("sing", &fields[1..2]), "");
         assert_eq!(servers(), "");
+    }
+
+    #[test]
+    fn emptied_trash_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join(".SalamanderRS-Trash");
+        fs::create_dir_all(trash.join("files/dir/sub")).unwrap();
+        fs::create_dir(trash.join("info")).unwrap();
+        fs::write(trash.join("files/.hidden"), "").unwrap();
+        fs::write(trash.join("info/.hidden.json"), "{}").unwrap();
+        assert!(list(&trash.join("files"), false).contains(".hidden"));
+        assert!(job("restore", &[trash.join("files/.hidden")], Path::new(""), "").0.contains("není známo"));
+        assert_eq!(job("delete", &[trash.join("files/.hidden")], Path::new(""), "").0, "0");
+        assert!(!trash.join("info/.hidden.json").exists());
+        assert_eq!(job("empty", &[temp.path().to_path_buf()], Path::new(""), "").0, "0");
+        assert!(!trash.exists() && temp.path().exists());
+        // A place without a storage of Android has no trash.
+        fs::write(temp.path().join("a"), "").unwrap();
+        assert!(job("trash", &[temp.path().join("a")], Path::new(""), "").0.contains("koš není"));
+        assert!(temp.path().join("a").exists());
     }
 }

@@ -9,6 +9,9 @@
 mod archive;
 #[cfg(any(windows, test))]
 mod cloud;
+// So far only the Android application uses it.
+#[cfg(any(target_os = "android", test))]
+mod drive;
 mod model;
 mod ops;
 mod portable;

@@ -206,10 +206,49 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   a otevírání lze zrušit (tlačítkem Zrušit nebo Zpět)
 - úložiště některých telefonů se starším Androidem nedovolí nastavit práva a čas souboru;
   kopie tam pak má aktuální datum
+- **OneDrive a Google Drive** (*Více → Cloudové účty* nebo klepnutí na cestu): složky v cloudu se
+  procházejí a kopírují jako místní, i přímo mezi dvěma účty; přerušený přenos nechá původní
+  soubor beze změny a smazané položky jdou do koše služby
+- dokumenty Google se stahují převedené do formátů Office; soubor otevřený z cloudu je jen kopie,
+  jeho změny se zpět nenahrávají; archivy v cloudu je třeba nejdřív stáhnout
+- přihlášení probíhá v prohlížeči, aplikace heslo nevidí a přihlášení ukládá zašifrované klíčem
+  z telefonu; každý účet potřebuje vlastní [registraci](#registrace-pro-cloud)
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; internet
-  používá jen ke zjištění a stažení nové verze z GitHubu
-- chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé
+  používá jen pro cloudové účty a ke zjištění a stažení nové verze z GitHubu
+- chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání
+  v telefonu je trvalé
 - chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí
+
+## Registrace pro cloud
+
+Microsoft i Google chtějí, aby se aplikace přistupující k souborům ohlásila vlastním
+identifikátorem. Registrace je zdarma a dělá se jednou; ID se pak zadá u účtu v aplikaci.
+
+### OneDrive (osobní i firemní)
+
+1. Na <https://entra.microsoft.com> otevřete *App registrations → New registration*.
+2. Jako podporované účty zvolte *Accounts in any organizational directory and personal Microsoft
+   accounts*; jedna registrace pak slouží osobnímu i firemnímu OneDrive.
+3. U *Redirect URI* vyberte *Public client/native (mobile & desktop)* a zadejte `http://localhost`.
+4. Po vytvoření zkopírujte *Application (client) ID*.
+5. V *API permissions* přidejte delegovaná oprávnění Microsoft Graph `Files.ReadWrite.All`,
+   `offline_access` a `User.Read`.
+6. V aplikaci zvolte *Cloudové účty → Přidat OneDrive* a vložte ID. Tenant vyplňte jen
+   u registrace omezené na jednu organizaci.
+
+Firma může vyžadovat, aby aplikaci schválil její správce.
+
+### Google Drive
+
+1. Na <https://console.cloud.google.com> založte projekt a v *APIs & Services → Library* povolte
+   *Google Drive API*.
+2. Nastavte obrazovku souhlasu: typ *External* a v části *Audience* aplikaci zveřejněte
+   (*In production*). Ve stavu *Testing* platí přihlášení jen 7 dní.
+3. V *Clients* vytvořte klienta typu *Desktop app* a zkopírujte *Client ID* a *Client secret*.
+4. V aplikaci zvolte *Cloudové účty → Přidat Google Drive* a vložte obě hodnoty.
+
+Google při přihlášení upozorní, že aplikace není ověřená; pokračuje se přes *Advanced → Go to …*.
+Zobrazuje se *Můj disk*, sdílené disky a *Sdíleno se mnou* ne.
 
 ## Sestavení
 

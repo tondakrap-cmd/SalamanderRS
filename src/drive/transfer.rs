@@ -1,0 +1,494 @@
+//! Copying, moving and deleting whole trees between the disk and the cloud, or two clouds.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
+use crate::archive::{self, JobResult};
+use crate::model::OpError;
+use crate::ops::ConflictAction;
+use crate::portable;
+
+/// What a transfer needs from the application.
+pub trait Listener {
+    /// Bytes of the current file; `total` is 0 when unknown.
+    fn progress(&mut self, path: &str, done: u64, total: u64);
+    fn conflict(&mut self, source: &str, target: &str) -> ConflictAction;
+}
+
+enum End {
+    Disk(PathBuf),
+    Cloud(Arc<dyn Service>, Place),
+}
+
+impl End {
+    fn new(drives: &Arc<Drives>, path: &Path) -> Result<End> {
+        match Place::parse(path) {
+            Some(place) => Ok(End::Cloud(drives.service_of(&place)?, place)),
+            None => Ok(End::Disk(path.to_path_buf())),
+        }
+    }
+
+    fn join(&self, name: &str) -> End {
+        match self {
+            End::Disk(path) => End::Disk(path.join(name)),
+            End::Cloud(service, place) => End::Cloud(Arc::clone(service), place.join(name)),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            End::Disk(path) => path.to_string_lossy().into_owned(),
+            End::Cloud(_, place) => place.text(),
+        }
+    }
+}
+
+struct Job<'a> {
+    moving: bool,
+    cancel: &'a AtomicBool,
+    listener: &'a mut dyn Listener,
+    /// The answer for all further conflicts.
+    all: Option<ConflictAction>,
+    result: JobResult,
+}
+
+fn disk_error(error: io::Error) -> Error {
+    Error::Other(match error.kind() {
+        io::ErrorKind::PermissionDenied => "přístup odepřen".to_owned(),
+        io::ErrorKind::NotFound => "neexistuje".to_owned(),
+        io::ErrorKind::AlreadyExists => "cíl již existuje".to_owned(),
+        _ => error.to_string(),
+    })
+}
+
+fn disk_item(path: &Path) -> Result<Option<Item>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(disk_error(error)),
+    };
+    let kind = if metadata.is_dir() {
+        ItemKind::Directory
+    } else if metadata.is_file() {
+        ItemKind::File
+    } else {
+        ItemKind::Special
+    };
+    Ok(Some(Item {
+        name: path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        kind,
+        size: metadata.len(),
+        modified: None,
+    }))
+}
+
+/// Tells whether a file is still the one that was transferred.
+#[derive(Eq, PartialEq)]
+enum Version {
+    /// Identity of the file, its size and time of modification.
+    Disk((u64, u64), u64, Option<SystemTime>),
+    Cloud(String),
+}
+
+fn disk_version(path: &Path) -> Result<Version> {
+    let metadata = fs::symlink_metadata(path).map_err(disk_error)?;
+    let identity = portable::file_identity(path).map_err(disk_error)?;
+    Ok(Version::Disk(identity, metadata.len(), metadata.modified().ok()))
+}
+
+/// What is in the target directory, asked for once instead of for every file.
+struct Existing {
+    names: HashMap<String, ItemKind>,
+    ignores_case: bool,
+}
+
+impl Existing {
+    fn key(&self, name: &str) -> String {
+        if self.ignores_case { name.to_lowercase() } else { name.to_owned() }
+    }
+
+    fn get(&self, name: &str) -> Option<ItemKind> {
+        self.names.get(&self.key(name)).copied()
+    }
+}
+
+impl Job<'_> {
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
+    }
+
+    /// Records a failure of one item. Only a cancel ends the whole job.
+    fn note(&mut self, source: &End, target: Option<&End>, error: Error) -> Result<()> {
+        if error == Error::Cancelled {
+            return Err(error);
+        }
+        self.result.errors.push(OpError {
+            source: PathBuf::from(source.text()),
+            target: target.map(|target| PathBuf::from(target.text())),
+            error: error.to_string(),
+        });
+        Ok(())
+    }
+
+    fn item(&self, end: &End) -> Result<Option<Item>> {
+        match end {
+            End::Disk(path) => disk_item(path),
+            End::Cloud(service, place) => service.stat(&place.path, self.cancel),
+        }
+    }
+
+    fn children(&self, end: &End) -> Result<Vec<Item>> {
+        match end {
+            End::Disk(path) => {
+                let mut items = Vec::new();
+                for entry in fs::read_dir(path).map_err(disk_error)? {
+                    let entry = entry.map_err(disk_error)?;
+                    if entry.file_name().to_str().is_none() {
+                        return Err(Error::Other(format!("{}: jméno není v UTF-8", entry.path().to_string_lossy())));
+                    }
+                    items.extend(disk_item(&entry.path())?);
+                }
+                items.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(items)
+            }
+            End::Cloud(service, place) => service.list(&place.path, self.cancel),
+        }
+    }
+
+    /// `Existing` of a directory; `new` was just created and is empty.
+    fn existing(&self, directory: &End, new: bool) -> Result<Option<Existing>> {
+        let End::Cloud(service, place) = directory else { return Ok(None) };
+        let mut existing = Existing { names: HashMap::new(), ignores_case: service.ignores_case() };
+        if !new {
+            for item in service.list(&place.path, self.cancel)? {
+                let key = existing.key(&item.name);
+                existing.names.insert(key, item.kind);
+            }
+        }
+        Ok(Some(existing))
+    }
+
+    /// Asks whether to replace a file.
+    fn replace(&mut self, source: &End, target: &End) -> Result<bool> {
+        let action = match self.all {
+            Some(action) => action,
+            None => self.listener.conflict(&source.text(), &target.text()),
+        };
+        match action {
+            ConflictAction::Overwrite => Ok(true),
+            ConflictAction::Skip => Ok(false),
+            ConflictAction::OverwriteAll | ConflictAction::SkipAll => {
+                self.all = Some(action);
+                Ok(action == ConflictAction::OverwriteAll)
+            }
+            ConflictAction::Abort => Err(Error::Cancelled),
+        }
+    }
+
+    /// Two accounts may lead to the same drive. A file moved onto itself would then be lost,
+    /// and paths cannot tell, because equal names on Google Drive get a number in each account.
+    fn check_accounts(&self, source: &End, target: &End) -> Result<()> {
+        if let (End::Cloud(service, from), End::Cloud(other, to)) = (source, target) {
+            if from.kind == to.kind && !from.same_account(to) && service.identity(self.cancel)? == other.identity(self.cancel)? {
+                return Err(Error::Other(format!(
+                    "účty „{}“ a „{}“ vedou do stejného úložiště; otevřete oba panely přes jeden z nich",
+                    from.account, to.account
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies or moves one item into `directory`. Returns whether all of it arrived.
+    fn transfer(&mut self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<bool> {
+        self.check_cancel()?;
+        let target = directory.join(&item.name);
+        match self.try_transfer(source, item, &target, existing) {
+            Ok(complete) => Ok(complete),
+            Err(error) => self.note(source, Some(&target), error).map(|()| false),
+        }
+    }
+
+    fn try_transfer(&mut self, source: &End, item: &Item, target: &End, existing: Option<&Existing>) -> Result<bool> {
+        self.listener.progress(&source.text(), 0, item.size);
+        if matches!(target, End::Disk(_)) {
+            let single = portable::is_single_name(std::ffi::OsStr::new(&item.name));
+            if !single || !portable::is_valid_name(&item.name) {
+                return super::other("jméno není v tomto systému povolené");
+            }
+        }
+        let present = match (existing, target) {
+            (Some(existing), _) => existing.get(&item.name),
+            (None, target) => self.item(target)?.map(|item| item.kind),
+        };
+        let same_account = match (source, target) {
+            (End::Cloud(service, from), End::Cloud(_, to)) if from.same_account(to) => Some((service, from, to)),
+            _ => None,
+        };
+        if let Some((service, from, to)) = same_account {
+            let key = |path: &str| if service.ignores_case() { path.to_lowercase() } else { path.to_owned() };
+            let (from_key, to_key) = (key(&from.path), key(&to.path));
+            if from_key == to_key {
+                return super::other("zdroj a cíl jsou stejné");
+            }
+            if to_key.starts_with(&format!("{from_key}/")) {
+                return super::other("složku nelze umístit do ní samotné");
+            }
+            if self.moving && present.is_none() {
+                service.rename(&from.path, &to.path, self.cancel)?;
+                self.result.done += 1;
+                return Ok(true);
+            }
+        }
+        match (item.kind, present) {
+            (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, target, present.is_none()),
+            (ItemKind::Directory, Some(_)) => super::other("cíl existuje a není složka"),
+            (_, Some(ItemKind::Directory)) => super::other("cíl je složka"),
+            (ItemKind::Special, _) => super::other("tuto položku nejde kopírovat"),
+            (ItemKind::File, present) => {
+                if present.is_some() && !self.replace(source, target)? {
+                    return Ok(false);
+                }
+                let version = if self.moving { Some(self.version(source)?) } else { None };
+                self.file(source, item, target, present.is_some())?;
+                if let Some(version) = version {
+                    self.delete_source(source, &version)?;
+                }
+                self.result.done += 1;
+                Ok(true)
+            }
+        }
+    }
+
+    fn directory(&mut self, source: &End, target: &End, new: bool) -> Result<bool> {
+        if new {
+            match target {
+                End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
+                End::Cloud(service, place) => service.create_directory(&place.path, self.cancel)?,
+            }
+        }
+        let children = self.children(source)?;
+        let existing = self.existing(target, new)?;
+        let mut complete = true;
+        for child in children {
+            complete &= self.transfer(&source.join(&child.name), &child, target, existing.as_ref())?;
+        }
+        if self.moving && complete {
+            self.delete_source_directory(source)?;
+        }
+        self.result.done += 1;
+        Ok(complete)
+    }
+
+    fn version(&self, source: &End) -> Result<Version> {
+        match source {
+            End::Disk(path) => disk_version(path),
+            End::Cloud(service, place) => service.version(&place.path, self.cancel).map(Version::Cloud),
+        }
+    }
+
+    /// Removes a file that was moved, unless it has changed since it had `version`.
+    fn delete_source(&self, source: &End, version: &Version) -> Result<()> {
+        match (source, version) {
+            (End::Cloud(service, place), Version::Cloud(version)) => service.delete(&place.path, Some(version), self.cancel),
+            (End::Disk(path), version) if disk_version(path)? == *version => fs::remove_file(path).map_err(disk_error),
+            _ => super::other(super::CHANGED),
+        }
+    }
+
+    /// Removes a directory whose content was moved, unless something has been added meanwhile.
+    fn delete_source_directory(&self, source: &End) -> Result<()> {
+        match source {
+            End::Disk(path) => fs::remove_dir(path).map_err(disk_error),
+            End::Cloud(service, place) => {
+                let version = service.version(&place.path, self.cancel)?;
+                if !service.list(&place.path, self.cancel)?.is_empty() {
+                    return super::other("do složky mezitím něco přibylo, proto zůstala na místě");
+                }
+                service.delete(&place.path, Some(&version), self.cancel)
+            }
+        }
+    }
+
+    /// Reports the progress of one file.
+    fn control<R>(&mut self, name: &str, total: u64, body: impl FnOnce(&mut Control) -> R) -> R {
+        let listener = &mut *self.listener;
+        body(&mut Control { cancel: self.cancel, progress: &mut |done| listener.progress(name, done, total) })
+    }
+
+    fn file(&mut self, source: &End, item: &Item, target: &End, replace: bool) -> Result<()> {
+        let name = source.text();
+        match (source, target) {
+            (End::Cloud(service, place), End::Disk(path)) => {
+                // The data goes next to the target and replaces it only when complete.
+                let part = partial(path)?;
+                let received = self.control(&name, item.size, |control| service.download(&place.path, &part, control));
+                let finished = received.and_then(|()| {
+                    if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
+                        let _ = crate::sys::set_times(&part, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
+                    }
+                    if !replace {
+                        reserve(path)?;
+                    }
+                    fs::rename(&part, path).map_err(|error| {
+                        if !replace {
+                            let _ = fs::remove_file(path);
+                        }
+                        disk_error(error)
+                    })
+                });
+                if finished.is_err() {
+                    let _ = fs::remove_file(&part);
+                }
+                finished
+            }
+            (End::Disk(path), End::Cloud(service, place)) => {
+                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, control))
+            }
+            (End::Cloud(from, from_place), End::Cloud(to, to_place)) => {
+                let directory = archive::private_temp_dir().map_err(Error::Other)?;
+                let file = directory.join("data");
+                let copied = self.control(&name, item.size, |control| from.download(&from_place.path, &file, control)).and_then(|()| {
+                    if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
+                        let _ = crate::sys::set_times(&file, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
+                    }
+                    self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, control))
+                });
+                let _ = fs::remove_dir_all(&directory);
+                copied
+            }
+            (End::Disk(_), End::Disk(_)) => super::other("tuto operaci dělá jiná část programu"),
+        }
+    }
+
+    fn finish(mut self, result: Result<()>) -> JobResult {
+        self.result.cancelled |= result.is_err();
+        self.result
+    }
+}
+
+/// Creates the empty file `path`, which only then may be replaced by a downloaded one. Fails when
+/// something has appeared there meanwhile. Shared storage of Android can neither rename without
+/// replacing nor make hard links.
+fn reserve(path: &Path) -> Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop).map_err(disk_error)
+}
+
+/// An unused hidden name in the directory of `target`.
+fn partial(target: &Path) -> Result<PathBuf> {
+    let mut random = [0; 6];
+    getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
+    Ok(target.with_file_name(format!(".salamander-part-{}", super::hex(&random))))
+}
+
+/// Copies or moves `sources` into `directory`; at least one side is in the cloud.
+pub fn run(
+    drives: &Arc<Drives>,
+    moving: bool,
+    sources: &[PathBuf],
+    directory: &Path,
+    cancel: &AtomicBool,
+    listener: &mut dyn Listener,
+) -> JobResult {
+    let mut job = Job { moving, cancel, listener, all: None, result: JobResult::default() };
+    let mut body = || -> Result<()> {
+        let start = End::new(drives, directory).and_then(|end| match job.item(&end)?.map(|item| item.kind) {
+            Some(ItemKind::Directory) => Ok((job.existing(&end, false)?, end)),
+            Some(_) => super::other("cíl není složka"),
+            None => super::other("cílová složka neexistuje"),
+        });
+        let (existing, target) = match start {
+            Ok(start) => start,
+            Err(error) => return job.note(&End::Disk(directory.to_path_buf()), None, error),
+        };
+        for path in sources {
+            let found = End::new(drives, path).and_then(|end| {
+                job.check_accounts(&end, &target)?;
+                let item = job.item(&end)?.ok_or_else(|| Error::Other("neexistuje".to_owned()))?;
+                Ok((end, item))
+            });
+            match found {
+                Ok((source, item)) if !item.name.is_empty() => {
+                    job.transfer(&source, &item, &target, existing.as_ref())?;
+                }
+                Ok((source, _)) => job.note(&source, None, Error::Other("celé úložiště nelze přenést najednou".to_owned()))?,
+                Err(error) => job.note(&End::Disk(path.clone()), None, error)?,
+            }
+        }
+        Ok(())
+    };
+    let result = body();
+    drives.forget_space();
+    job.finish(result)
+}
+
+/// Moves `sources`, all of them in the cloud, to the trash of the service.
+pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
+    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut body = || -> Result<()> {
+        for path in sources {
+            job.check_cancel()?;
+            job.listener.progress(&path.to_string_lossy(), 0, 0);
+            let deleted = match End::new(drives, path) {
+                Ok(End::Cloud(service, place)) => service.delete(&place.path, None, cancel),
+                Ok(End::Disk(_)) => super::other("není v cloudu"),
+                Err(error) => Err(error),
+            };
+            match deleted {
+                Ok(()) => job.result.done += 1,
+                Err(error) => job.note(&End::Disk(path.clone()), None, error)?,
+            }
+        }
+        Ok(())
+    };
+    let result = body();
+    drives.forget_space();
+    job.finish(result)
+}
+
+/// Visits everything under `directory`, hidden entries and what is in them only with `hidden`;
+/// `visit` returns false to stop.
+pub fn walk(
+    service: &dyn Service,
+    directory: &Place,
+    hidden: bool,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(&Place, &Result<Item>) -> bool,
+) -> Result<()> {
+    let mut waiting = vec![directory.clone()];
+    while let Some(directory) = waiting.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let items = match service.list(&directory.path, cancel) {
+            Ok(items) => items,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) => {
+                if !visit(&directory, &Err(error)) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        for item in items {
+            if !hidden && item.name.starts_with('.') {
+                continue;
+            }
+            let place = directory.join(&item.name);
+            let is_directory = item.kind == ItemKind::Directory;
+            if !visit(&place, &Ok(item)) {
+                return Ok(());
+            }
+            if is_directory {
+                waiting.push(place);
+            }
+        }
+    }
+    Ok(())
+}

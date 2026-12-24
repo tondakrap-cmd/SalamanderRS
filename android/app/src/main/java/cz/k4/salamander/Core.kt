@@ -21,15 +21,28 @@ object Core {
         System.loadLibrary("salamander_rs")
     }
 
-    @JvmStatic external fun init(temp: String): String
+    /** `accounts` is the file with the cloud accounts. */
+    @JvmStatic external fun init(temp: String, accounts: String): String
     @JvmStatic external fun list(path: String, hidden: Boolean): String
     @JvmStatic external fun run(job: String, sources: Array<String>, target: String, option: String, callback: Callback): String
     @JvmStatic external fun find(root: String, mask: String, content: String, hidden: Boolean, callback: Callback): String
     @JvmStatic external fun measure(sources: Array<String>): String
-    @JvmStatic external fun cancel()
+    @JvmStatic private external fun cancelJob()
     @JvmStatic external fun create(path: String, directory: Boolean): String
     @JvmStatic external fun rename(old: String, new: String): String
     @JvmStatic external fun extractToTemp(path: String): String
+
+    // Cloud accounts, see src/mobile.rs for the answers.
+    @JvmStatic external fun stat(path: String): String
+    @JvmStatic external fun cloudAccounts(): String
+    @JvmStatic external fun changeAccount(job: String, arguments: Array<String>): String
+    @JvmStatic external fun startSignIn(kind: String, name: String): String
+    @JvmStatic external fun finishSignIn(): String
+
+    fun cancel() {
+        cancelJob()
+        Net.interruptJob()
+    }
 }
 
 class Entry(
@@ -58,6 +71,7 @@ class Listing(
     companion object {
         /** Asks the disk; like all of this object not for the UI thread. */
         private fun isInArchive(path: String): Boolean {
+            if (isCloud(path)) return false
             var file = File(path)
             while (!file.exists()) file = file.parentFile ?: return false
             return file.isFile
@@ -77,7 +91,16 @@ class Listing(
     }
 }
 
-fun parentOf(path: String): String? = if (path == "/") null else path.substringBeforeLast('/').ifEmpty { "/" }
+private val cloudPath = Regex("(onedrive|gdrive)://[^/]*(/.*)?", RegexOption.DOT_MATCHES_ALL)
+
+/** Paths in the cloud are `onedrive://account/path` and `gdrive://account/path`. */
+fun isCloud(path: String) = cloudPath.matches(path)
+
+/** `null` for the root of the storage or of a cloud account. */
+fun parentOf(path: String): String? = when {
+    path == "/" || cloudPath.matchEntire(path)?.groupValues?.get(2)?.isEmpty() == true -> null
+    else -> path.substringBeforeLast('/').ifEmpty { "/" }
+}
 
 fun nameOf(path: String): String = path.substringAfterLast('/').ifEmpty { "/" }
 

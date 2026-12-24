@@ -50,18 +50,23 @@ class MainActivity : Activity(), PanelView.Host {
     private lateinit var jobs: JobRunner
     private lateinit var waiting: Waiting
     private lateinit var updates: Updates
+    private lateinit var cloud: CloudAccounts
     private var version = ""
     private var hadAccess = false
 
     private val other get() = if (active === leftPanel) rightPanel else leftPanel
+    private val downloads get() = File(cacheDir, "cloud")
     private val storage get() = Environment.getExternalStorageDirectory().path
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        version = Core.init(cacheDir.path)
+        version = Core.init(cacheDir.path, File(filesDir, "cloud-accounts").path)
+        // Files opened from the cloud by an earlier run.
+        if (state == null) thread(name = "cleanup") { downloads.deleteRecursively() }
         jobs = JobRunner(this)
         waiting = Waiting(this)
         updates = Updates(this, version, jobs, waiting)
+        cloud = CloudAccounts(this, jobs, waiting) { active.open(it) }
         val saved = getPreferences(MODE_PRIVATE)
         settings.sort = SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME }
         settings.descending = saved.getBoolean("descending", false)
@@ -269,6 +274,7 @@ class MainActivity : Activity(), PanelView.Host {
             active.cancelOpening() -> {}
             active.marked.isNotEmpty() -> active.clearMarks()
             active.path != storage && active.goUp() -> {}
+            isCloud(active.path) -> active.open(storage)
             else -> {
                 @Suppress("DEPRECATION")
                 super.onBackPressed()
@@ -298,6 +304,9 @@ class MainActivity : Activity(), PanelView.Host {
             "Hudba" to Environment.DIRECTORY_MUSIC,
         ).map { (label, directory) -> label to join(storage, directory) }
         places.addAll(folders)
+        val accounts = CloudAccount.all()
+        accounts.forEach { places.add(it.label to it.root) }
+        places.add("Cloudové účty…" to MANAGE_ACCOUNTS)
         places.add("Zadat cestu…" to "")
 
         val adapter = object : ArrayAdapter<Pair<String, String>>(this, android.R.layout.simple_list_item_1, places) {
@@ -313,7 +322,12 @@ class MainActivity : Activity(), PanelView.Host {
             .setTitle("Přejít")
             .setAdapter(adapter) { _, which ->
                 val (_, path) = places[which]
-                if (path.isNotEmpty()) {
+                val account = accounts.firstOrNull { it.root == path }
+                if (account != null) {
+                    cloud.enter(account)
+                } else if (path == MANAGE_ACCOUNTS) {
+                    cloud.show()
+                } else if (path.isNotEmpty()) {
                     panel.open(path)
                 } else {
                     ask("Zadat cestu", panel.path, "Přejít") { panel.open(it.trimEnd('/').ifEmpty { "/" }) }
@@ -430,7 +444,7 @@ class MainActivity : Activity(), PanelView.Host {
         val entries = selection() ?: return
         AlertDialog.Builder(this)
             .setTitle("Smazat ${title(entries)}?")
-            .setMessage("Android nemá koš, soubory budou smazány natrvalo.")
+            .setMessage(if (isCloud(active.path)) "Přesunou se do koše cloudové služby." else "Android nemá koš, soubory budou smazány natrvalo.")
             .setPositiveButton("Smazat") { _, _ -> runJob("Mazání", "delete", entries, "") }
             .setNegativeButton("Zrušit", null)
             .show()
@@ -466,11 +480,15 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
+    /** Where archives are made and unpacked: the other panel unless it shows the cloud. */
+    private val archiveTarget get() = if (isCloud(other.path)) active.path else other.path
+
     private fun pack() {
         val entries = selection() ?: return
+        if (isCloud(active.path)) return toast("Soubory z cloudu nejdřív stáhněte.")
         val base = if (entries.size == 1) entries[0].name.substringBeforeLast('.').ifEmpty { entries[0].name } else nameOf(active.path)
         val hint = TextView(this).apply { text = "Typ určuje přípona: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst nebo .tar.bz2" }
-        ask("Zabalit ${title(entries)}", join(other.path, "$base.zip"), "Zabalit", hint) { target ->
+        ask("Zabalit ${title(entries)}", join(archiveTarget, "$base.zip"), "Zabalit", hint) { target ->
             runJob("Balení", "pack", entries, target)
         }
     }
@@ -478,7 +496,7 @@ class MainActivity : Activity(), PanelView.Host {
     private fun unpack() {
         val entries = selection()?.filter { it.isArchive }?.ifEmpty { null } ?: return toast("Označte archivy, které chcete rozbalit.")
         val overwrite = CheckBox(this).apply { text = "Přepsat existující soubory" }
-        ask("Rozbalit ${title(entries)} do", other.path, "Rozbalit", overwrite) { target ->
+        ask("Rozbalit ${title(entries)} do", archiveTarget, "Rozbalit", overwrite) { target ->
             runJob("Rozbalování", "unpack", entries, target, overwrite.isChecked)
         }
     }
@@ -517,7 +535,8 @@ class MainActivity : Activity(), PanelView.Host {
         val content = input("").apply { hint = "Obsahuje text (nepovinné)" }
         AlertDialog.Builder(this)
             .setTitle("Hledat v „${nameOf(panel.path)}“")
-            .setView(form(mask, content))
+            // Reading everything in the cloud would mean downloading it.
+            .setView(if (isCloud(panel.path)) form(mask) else form(mask, content))
             .setPositiveButton("Hledat") { _, _ ->
                 val (names, text) = mask.text.toString().ifBlank { "*" } to content.text.toString()
                 jobs.start("Hledání", { Core.find(panel.path, names, text, settings.hidden, it) }) { showFound(panel, it) }
@@ -540,8 +559,22 @@ class MainActivity : Activity(), PanelView.Host {
 
     // Other applications
 
-    /** Unpacks an archive member to a temporary file first. */
+    /** Unpacks an archive member or downloads a file from the cloud to a temporary file first. */
     private fun withRealFile(panel: PanelView, entry: Entry, action: (String) -> Unit) {
+        if (isCloud(entry.path)) {
+            if (entry.kind == 'o') return toast("Tuto položku nejde stáhnout, otevřete ji na webu služby.")
+            val directory = File(downloads, System.nanoTime().toString())
+            val download = { callback: Core.Callback ->
+                directory.mkdirs()
+                Core.run("copy", arrayOf(entry.path), directory.path, "", callback)
+            }
+            return jobs.start("Stahování", download) { answer ->
+                when {
+                    answer.size > 1 -> toast(answer[1])
+                    answer[0] == "0" -> action(join(directory.path, entry.name))
+                }
+            }
+        }
         if (!panel.inArchive) return action(entry.path)
         waiting.run("Rozbaluji ${entry.name}…", true, { Core.extractToTemp(entry.path).split('\u0000') }) { answer ->
             if (answer[0].isEmpty()) action(answer[1]) else toast("${entry.name}: ${answer[0]}")
@@ -562,6 +595,7 @@ class MainActivity : Activity(), PanelView.Host {
     private fun share() {
         val entries = selection()?.filter { !it.isDirectory }?.ifEmpty { null } ?: return toast("Sdílet lze jen soubory.")
         if (active.inArchive) return toast("Soubory z archivu nejdřív rozbalte.")
+        if (isCloud(active.path)) return toast("Soubory z cloudu nejdřív stáhněte.")
         val uris = ArrayList(entries.map { SharedFiles.uri(packageName, it.path) })
         val types = entries.map { SharedFiles.typeOf(it.path) }.distinct()
         val intent = if (uris.size == 1) {
@@ -644,6 +678,7 @@ class MainActivity : Activity(), PanelView.Host {
             settings.hidden = !settings.hidden
             refresh()
         }
+        add("Cloudové účty") { cloud.show() }
         add("Druhý panel na stejnou složku") { other.open(active.path) }
         add("Obnovit") { refresh(false) }
         add("Zkontrolovat aktualizace") { updates.check() }
@@ -712,4 +747,9 @@ class MainActivity : Activity(), PanelView.Host {
     }
 
     // The result arrives through onResume, which follows.
+
+    private companion object {
+        /** Stands for a path in the list of places. */
+        const val MANAGE_ACCOUNTS = "accounts:"
+    }
 }

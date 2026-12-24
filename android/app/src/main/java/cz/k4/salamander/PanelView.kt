@@ -170,7 +170,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
     /** The first row leads to the parent directory. */
-    private val hasParent get() = path != "/"
+    private val hasParent get() = parentOf(path) != null
 
     private fun entryAt(position: Int): Entry? = entries.getOrNull(if (hasParent) position - 1 else position)
 
@@ -195,7 +195,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
     /** Shows the nearest existing directory above `target`, or `fallback` when none is left. */
     fun start(target: String, fallback: String) = read(target, null, false) {
         var path = target
-        while (path != "/" && !File(path).exists()) path = parentOf(path) ?: "/"
+        while (!isCloud(path) && path != "/" && !File(path).exists()) path = parentOf(path) ?: "/"
         if (path == "/") fallback else path
     }
 

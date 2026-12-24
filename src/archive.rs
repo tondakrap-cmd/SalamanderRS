@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,7 @@ struct RawEntry {
 const ARCHIVE_EOF: c_int = 1;
 const ARCHIVE_OK: c_int = 0;
 const ARCHIVE_WARN: c_int = -20;
+const ARCHIVE_FATAL: c_int = -30;
 
 const AE_IFMT: u32 = 0o170000;
 const AE_IFREG: u32 = 0o100000;
@@ -59,6 +60,16 @@ extern "C" {
     fn archive_read_support_format_all(archive: *mut RawArchive) -> c_int;
     fn archive_read_next_header(archive: *mut RawArchive, entry: *mut *mut RawEntry) -> c_int;
     fn archive_read_data(archive: *mut RawArchive, buffer: *mut c_void, size: usize) -> isize;
+    fn archive_read_set_seek_callback(archive: *mut RawArchive, seek: SeekCallback) -> c_int;
+    fn archive_read_open2(
+        archive: *mut RawArchive,
+        data: *mut c_void,
+        open: Option<PlainCallback>,
+        read: ReadCallback,
+        skip: Option<SkipCallback>,
+        close: Option<PlainCallback>,
+    ) -> c_int;
+    fn archive_set_error(archive: *mut RawArchive, number: c_int, format: *const c_char, ...);
     fn archive_read_free(archive: *mut RawArchive) -> c_int;
     fn archive_format(archive: *mut RawArchive) -> c_int;
     fn archive_format_name(archive: *mut RawArchive) -> *const c_char;
@@ -82,6 +93,14 @@ extern "C" {
         value: *const c_char,
     ) -> c_int;
     fn archive_write_add_filter(archive: *mut RawArchive, code: c_int) -> c_int;
+    fn archive_write_set_bytes_in_last_block(archive: *mut RawArchive, bytes: c_int) -> c_int;
+    fn archive_write_open(
+        archive: *mut RawArchive,
+        data: *mut c_void,
+        open: Option<PlainCallback>,
+        write: WriteCallback,
+        close: Option<PlainCallback>,
+    ) -> c_int;
     fn archive_write_header(archive: *mut RawArchive, entry: *mut RawEntry) -> c_int;
     fn archive_write_data(archive: *mut RawArchive, buffer: *const c_void, size: usize) -> isize;
     fn archive_write_finish_entry(archive: *mut RawArchive) -> c_int;
@@ -123,8 +142,7 @@ type Seconds = libc::time_t;
 type Seconds = i64;
 
 /// On Unix, member names are the raw bytes of file names. On Windows the plain functions use
-/// the ANSI code page, so names go through the UTF-8 variants and paths of archives through
-/// the wide ones.
+/// the ANSI code page, so names go through the UTF-8 variants.
 #[cfg(unix)]
 mod names {
     pub(super) use super::{
@@ -134,8 +152,6 @@ mod names {
     use super::*;
 
     extern "C" {
-        fn archive_read_open_filename(archive: *mut RawArchive, filename: *const c_char, block_size: usize) -> c_int;
-        fn archive_write_open_filename(archive: *mut RawArchive, filename: *const c_char) -> c_int;
         #[link_name = "archive_entry_set_pathname"]
         pub fn set_pathname(entry: *mut RawEntry, path: *const c_char);
         #[link_name = "archive_entry_set_symlink"]
@@ -150,16 +166,6 @@ mod names {
     pub unsafe fn prepare_copy(_entry: *mut RawEntry) -> Result<(), String> {
         Ok(())
     }
-
-    pub unsafe fn open_reader(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
-        let name = c_string(path.as_os_str().as_bytes())?;
-        Ok(archive_read_open_filename(archive, name.as_ptr(), 64 * 1024))
-    }
-
-    pub unsafe fn open_writer(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
-        let name = c_string(path.as_os_str().as_bytes())?;
-        Ok(archive_write_open_filename(archive, name.as_ptr()))
-    }
 }
 
 #[cfg(windows)]
@@ -167,8 +173,6 @@ mod names {
     use super::*;
 
     extern "C" {
-        fn archive_read_open_filename_w(archive: *mut RawArchive, filename: *const u16, block_size: usize) -> c_int;
-        fn archive_write_open_filename_w(archive: *mut RawArchive, filename: *const u16) -> c_int;
         fn archive_entry_pathname_utf8(entry: *mut RawEntry) -> *const c_char;
         fn archive_entry_symlink_utf8(entry: *mut RawEntry) -> *const c_char;
         fn archive_entry_hardlink_utf8(entry: *mut RawEntry) -> *const c_char;
@@ -253,14 +257,6 @@ mod names {
     pub unsafe fn gname(entry: *mut RawEntry) -> *const c_char {
         or(archive_entry_gname_utf8(entry), || archive_entry_gname(entry))
     }
-
-    pub unsafe fn open_reader(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
-        Ok(archive_read_open_filename_w(archive, portable::wide(path.as_os_str()).as_ptr(), 64 * 1024))
-    }
-
-    pub unsafe fn open_writer(archive: *mut RawArchive, path: &Path) -> Result<c_int, String> {
-        Ok(archive_write_open_filename_w(archive, portable::wide(path.as_os_str()).as_ptr()))
-    }
 }
 
 /// Member name with `/` separators, as archives store it on every system.
@@ -287,12 +283,87 @@ fn error_of(archive: *mut RawArchive) -> String {
         .unwrap_or_else(|| "neznámá chyba libarchive".to_owned())
 }
 
-struct Reader(*mut RawArchive);
+type PlainCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void) -> c_int;
+type ReadCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void, *mut *const c_void) -> isize;
+type SkipCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void, i64) -> i64;
+type SeekCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void, i64, c_int) -> i64;
+type WriteCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void, *const c_void, usize) -> isize;
+
+/// The file of an archive. On Windows, libarchive would open it so that every program started
+/// meanwhile (`ssh`, `curl`) inherits it and the archive cannot be replaced until that ends.
+struct Stream {
+    file: File,
+    buffer: Vec<u8>,
+}
+
+impl Stream {
+    fn new(file: File, buffer: usize) -> Box<Stream> {
+        Box::new(Stream { file, buffer: vec![0; buffer] })
+    }
+}
+
+unsafe fn stream_failed(archive: *mut RawArchive, error: &io::Error) {
+    let text = CString::new(error.to_string()).unwrap_or_default();
+    archive_set_error(archive, error.raw_os_error().unwrap_or(-1), c"%s".as_ptr(), text.as_ptr());
+}
+
+unsafe extern "C" fn stream_read(archive: *mut RawArchive, stream: *mut c_void, data: *mut *const c_void) -> isize {
+    let stream = &mut *stream.cast::<Stream>();
+    *data = stream.buffer.as_ptr().cast();
+    loop {
+        match stream.file.read(&mut stream.buffer) {
+            Ok(read) => return read as isize,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                stream_failed(archive, &error);
+                return ARCHIVE_FATAL as isize;
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn stream_seek(archive: *mut RawArchive, stream: *mut c_void, offset: i64, whence: c_int) -> i64 {
+    // SEEK_SET, SEEK_CUR and SEEK_END have these values everywhere.
+    let position = match whence {
+        0 => io::SeekFrom::Start(offset as u64),
+        1 => io::SeekFrom::Current(offset),
+        _ => io::SeekFrom::End(offset),
+    };
+    match (*stream.cast::<Stream>()).file.seek(position) {
+        Ok(position) => position as i64,
+        Err(error) => {
+            stream_failed(archive, &error);
+            i64::from(ARCHIVE_FATAL)
+        }
+    }
+}
+
+/// Skips nothing when the file cannot seek; libarchive then reads instead.
+unsafe extern "C" fn stream_skip(_archive: *mut RawArchive, stream: *mut c_void, request: i64) -> i64 {
+    match (*stream.cast::<Stream>()).file.seek(io::SeekFrom::Current(request)) {
+        Ok(_) => request,
+        Err(_) => 0,
+    }
+}
+
+unsafe extern "C" fn stream_write(archive: *mut RawArchive, stream: *mut c_void, data: *const c_void, size: usize) -> isize {
+    match (*stream.cast::<Stream>()).file.write_all(std::slice::from_raw_parts(data.cast(), size)) {
+        Ok(()) => size as isize,
+        Err(error) => {
+            stream_failed(archive, &error);
+            -1
+        }
+    }
+}
+
+/// The stream is used until the archive is freed.
+struct Reader(*mut RawArchive, #[allow(dead_code)] Box<Stream>);
 
 impl Reader {
     fn open(path: &Path) -> Result<Reader, String> {
         portable::ensure_utf8_locale();
-        let reader = Reader(unsafe { archive_read_new() });
+        let stream = Stream::new(File::open(path).map_err(|error| error.to_string())?, 64 * 1024);
+        let mut reader = Reader(unsafe { archive_read_new() }, stream);
         if reader.0.is_null() {
             return Err("libarchive: nedostatek paměti".to_owned());
         }
@@ -305,7 +376,9 @@ impl Reader {
                     archive_read_set_format_option(reader.0, module.as_ptr(), c"hdrcharset".as_ptr(), c"UTF-8".as_ptr());
                 }
             }
-            if names::open_reader(reader.0, path)? != ARCHIVE_OK {
+            let stream: *mut Stream = &mut *reader.1;
+            archive_read_set_seek_callback(reader.0, stream_seek);
+            if archive_read_open2(reader.0, stream.cast(), None, stream_read, Some(stream_skip), None) != ARCHIVE_OK {
                 return Err(error_of(reader.0));
             }
         }
@@ -387,14 +460,17 @@ pub struct WriteFormat {
 
 struct Writer {
     raw: *mut RawArchive,
+    /// Used until the archive is freed.
+    stream: Box<Stream>,
     closed: bool,
 }
 
 impl Writer {
     fn create(path: &Path, format: &WriteFormat) -> Result<Writer, String> {
         portable::ensure_utf8_locale();
-        let writer = Writer {
+        let mut writer = Writer {
             raw: unsafe { archive_write_new() },
+            stream: Stream::new(File::create(path).map_err(|error| error.to_string())?, 0),
             closed: false,
         };
         if writer.raw.is_null() {
@@ -413,7 +489,10 @@ impl Writer {
                     return Err(error_of(writer.raw));
                 }
             }
-            if names::open_writer(writer.raw, path)? != ARCHIVE_OK {
+            // Files, unlike tapes, are not padded.
+            archive_write_set_bytes_in_last_block(writer.raw, 1);
+            let stream: *mut Stream = &mut *writer.stream;
+            if archive_write_open(writer.raw, stream.cast(), None, stream_write, None) != ARCHIVE_OK {
                 return Err(error_of(writer.raw));
             }
         }
@@ -1589,6 +1668,29 @@ pub mod tests {
             let index = index(&archive).unwrap();
             assert_eq!(index.children(Path::new("")).unwrap()[0].path, Path::new("žluťoučký.txt"), "{format:x}");
         }
+    }
+
+    #[test]
+    fn programs_started_meanwhile_do_not_hold_the_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let (archive, _) = pack(temp.path(), PackFormat::Zip);
+        let reader = Reader::open(&archive).unwrap();
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        let mut child = command.stdout(std::process::Stdio::null()).spawn().unwrap();
+        drop(reader);
+        let result = modify(&archive, &[PathBuf::from("dir/sub")], &[], Path::new(""), &AtomicBool::new(false), &mut |_| {});
+        let running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running && result.errors.is_empty(), "{:?}", result.errors);
     }
 
     #[test]

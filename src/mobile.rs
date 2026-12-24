@@ -428,6 +428,10 @@ pub fn rename(old: &Path, new: &Path) -> String {
     if archive::split_virtual(old).is_some_and(|(_, inner)| !inner.as_os_str().is_empty()) {
         return "v archivu tato operace není podporována".to_owned();
     }
+    // The note about where it came from belongs to the name.
+    if trashcan::contains(old) {
+        return "v koši přejmenovat nejde; položku nejdřív vraťte nebo přesuňte jinam".to_owned();
+    }
     // Shared storage ignores case: `a` → `A` finds the renamed file itself.
     if fs::symlink_metadata(new).is_ok() && !portable::same_file(old, new) {
         return "cíl již existuje".to_owned();
@@ -885,6 +889,7 @@ mod tests {
         fs::write(trash.join("info/.hidden.json"), "{}").unwrap();
         assert!(list(&trash.join("files"), false).contains(".hidden"));
         assert!(job("restore", &[trash.join("files/.hidden")], Path::new(""), "").0.contains("není známo"));
+        assert!(rename(&trash.join("files/.hidden"), &trash.join("files/seen")).contains("v koši"));
         assert_eq!(job("delete", &[trash.join("files/.hidden")], Path::new(""), "").0, "0");
         assert!(!trash.join("info/.hidden.json").exists());
         assert_eq!(job("empty", &[temp.path().to_path_buf()], Path::new(""), "").0, "0");

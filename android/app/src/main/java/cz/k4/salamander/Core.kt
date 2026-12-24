@@ -96,13 +96,16 @@ class Listing(
     }
 }
 
-private val remotePath = Regex("(onedrive|gdrive|sftp)://[^/]*(/.*)?", RegexOption.DOT_MATCHES_ALL)
+private val remotePath = Regex("(onedrive|gdrive|sftp|smb)://[^/]*(/.*)?", RegexOption.DOT_MATCHES_ALL)
 
-/** On a remote drive: `onedrive://account/path`, `gdrive://account/path` or `sftp://server/path`. */
+/**
+ * On a remote drive: `onedrive://account/path`, `gdrive://account/path`, `sftp://server/path`
+ * or `smb://server/path`.
+ */
 fun isRemote(path: String) = remotePath.matches(path)
 
 /** A server, which has no trash and may ask for a password. */
-fun isServer(path: String) = isRemote(path) && path.startsWith("sftp://")
+fun isServer(path: String) = isRemote(path) && (path.startsWith("sftp://") || path.startsWith("smb://"))
 
 /** The trash of this application, see src/trashcan.rs. */
 object Trash {

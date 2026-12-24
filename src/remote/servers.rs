@@ -43,8 +43,38 @@ impl AuthMethod {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Protocol {
+    Sftp,
+    /// Shared folders; so far only in the Android application.
+    Smb,
+}
+
+impl Protocol {
+    /// In the list of servers and as the scheme of paths.
+    #[cfg(any(target_os = "android", test))]
+    pub fn key(self) -> &'static str {
+        match self {
+            Protocol::Sftp => "sftp",
+            Protocol::Smb => "smb",
+        }
+    }
+
+    pub fn parse(text: &str) -> Protocol {
+        if text == "smb" { Protocol::Smb } else { Protocol::Sftp }
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Protocol::Sftp => 22,
+            Protocol::Smb => 445,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {
+    pub protocol: Protocol,
     pub id: String,
     pub name: String,
     pub host: String,
@@ -57,6 +87,10 @@ pub struct Server {
     pub options: String,
     /// Offer to keep the password in the vault.
     pub save_password: bool,
+    /// SMB: name of the shared folder.
+    pub share: String,
+    /// SMB: domain or workgroup of the user, usually empty.
+    pub domain: String,
 }
 
 #[cfg(feature = "gui")]
@@ -74,6 +108,7 @@ fn random_id() -> String {
 impl Server {
     pub fn new() -> Server {
         Server {
+            protocol: Protocol::Sftp,
             id: random_id(),
             name: String::new(),
             host: String::new(),
@@ -84,13 +119,15 @@ impl Server {
             initial_dir: String::new(),
             options: String::new(),
             save_password: false,
+            share: String::new(),
+            domain: String::new(),
         }
     }
 
     /// `user@host` or `user@host:port` for non-default ports.
     pub fn label(&self) -> String {
         let user = if self.user.is_empty() { String::new() } else { format!("{}@", self.user) };
-        if self.port == 22 {
+        if self.port == self.protocol.port() {
             format!("{user}{}", self.host)
         } else {
             format!("{user}{}:{}", self.host, self.port)
@@ -126,10 +163,19 @@ impl Server {
             (self.name.as_str(), "Název"),
             (self.initial_dir.as_str(), "Počáteční adresář"),
             (self.options.as_str(), "Volby SSH"),
+            (self.share.as_str(), "Sdílená složka"),
+            (self.domain.as_str(), "Doména"),
         ] {
             if value.contains(['\n', '\r']) {
                 return Err(format!("{what} nesmí obsahovat konec řádku"));
             }
+        }
+        if self.protocol == Protocol::Smb {
+            return if self.share.is_empty() || self.share.contains(['/', '\\']) {
+                Err("Zadejte název sdílené složky bez lomítek; je to první část cesty za adresou serveru".to_owned())
+            } else {
+                Ok(())
+            };
         }
         if self.auth == AuthMethod::Key && self.identity.is_none() {
             return Err("Pro ověření klíčem vyberte soubor se soukromým klíčem".to_owned());
@@ -167,6 +213,9 @@ pub fn parse(text: &str) -> Vec<Server> {
         };
         match key {
             "id" => server.id = value.to_owned(),
+            "protocol" => server.protocol = Protocol::parse(value),
+            "share" => server.share = value.to_owned(),
+            "domain" => server.domain = value.to_owned(),
             "name" => server.name = value.to_owned(),
             "host" => server.host = value.to_owned(),
             "port" => server.port = value.parse().unwrap_or(22),
@@ -200,6 +249,9 @@ pub fn serialize(servers: &[Server]) -> String {
             server.options,
             server.save_password,
         ));
+        if server.protocol == Protocol::Smb {
+            text.push_str(&format!("protocol=smb\nshare={}\ndomain={}\n", server.share, server.domain));
+        }
     }
     text
 }
@@ -244,7 +296,10 @@ mod tests {
         a.save_password = true;
         let mut b = Server::new();
         b.host = "10.0.0.5".to_owned();
-        let servers = vec![a.clone(), b.clone()];
+        let c = Server { protocol: Protocol::Smb, host: "nas".to_owned(), port: 445, share: "Fotky 2026".to_owned(), domain: "DOMA".to_owned(), ..Server::new() };
+        assert!(c.label().ends_with("nas") && c.validate().is_ok());
+        assert!(Server { share: "a/b".to_owned(), ..c.clone() }.validate().is_err());
+        let servers = vec![a.clone(), b.clone(), c];
         assert_eq!(parse(&serialize(&servers)), servers);
         assert_eq!(a.label(), "admin@example.com:2222");
         assert_eq!(a.extra_args(), ["-o", "ProxyJump=bastion"]);

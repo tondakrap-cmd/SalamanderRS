@@ -14,7 +14,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 
-/** A server with SFTP; the core keeps them (src/drive/servers.rs). */
+/** A server with SFTP or a folder shared by SMB; the core keeps them (src/drive/servers.rs). */
 class RemoteServer(
     /** Path of its root for the panels. */
     val root: String,
@@ -29,11 +29,21 @@ class RemoteServer(
     val savePassword: Boolean,
     val hasPassword: Boolean,
     val connected: Boolean,
+    val protocol: String,
+    /** The shared folder and the domain, only for SMB. */
+    val share: String,
+    val domain: String,
 ) {
-    val label get() = "Server: ${root.removePrefix("sftp://")}"
+    val isShare get() = protocol == SMB
+
+    /** As the user knows it. */
+    val title get() = root.substringAfter("://")
+    val label get() = (if (isShare) "Síťový disk: " else "Server: ") + title
 
     companion object {
-        private const val FIELDS = 12
+        private const val FIELDS = 15
+        const val SFTP = "sftp"
+        const val SMB = "smb"
 
         /** The way of signing in, as the core and the user call it. */
         val AUTH = listOf("auto" to "Klíč, potom heslo", "password" to "Jen heslo", "key" to "Jen klíč")
@@ -42,7 +52,7 @@ class RemoteServer(
 
         fun parse(answer: String): List<RemoteServer> =
             answer.split('\u0000').chunked(FIELDS).filter { it.size == FIELDS }.map {
-                RemoteServer(it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7], it[8], it[9] == "1", it[10] == "1", it[11] == "1")
+                RemoteServer(it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7], it[8], it[9] == "1", it[10] == "1", it[11] == "1", it[12], it[13], it[14])
             }
     }
 }
@@ -65,10 +75,10 @@ class Servers(
     fun show() {
         val servers = RemoteServer.all()
         val actions = servers.map { server ->
-            val label = server.root.removePrefix("sftp://") + if (server.connected) " (připojeno)" else ""
+            val label = server.title + if (server.connected) " (připojeno)" else ""
             label to { manage(server) }
-        } + listOf("Přidat server…" to { edit(null) }, "Záznam práce se servery" to { showLog() })
-        choose("Servery SFTP", actions)
+        } + listOf("Přidat síťový disk (SMB)…" to { edit(null, RemoteServer.SMB) }, "Přidat server SFTP…" to { edit(null, RemoteServer.SFTP) }, "Záznam práce se servery" to { showLog() })
+        choose("Servery a síťové disky", actions)
     }
 
     private fun showLog() = if (log.exists()) view(log.path) else toast("Záznam je zatím prázdný.")
@@ -91,13 +101,13 @@ class Servers(
     private fun manage(server: RemoteServer) {
         val actions = mutableListOf<Pair<String, () -> Unit>>(
             "Otevřít" to { enter(server) },
-            "Upravit údaje" to { edit(server) },
+            "Upravit údaje" to { edit(server, server.protocol) },
         )
         if (server.connected) actions.add("Odpojit" to { end("disconnect", server) })
         if (server.hasPassword) actions.add("Zapomenout heslo" to { change("forget-password", server.id) { show() } })
-        actions.add("Zapomenout klíč serveru" to { forgetKey(server) })
+        if (!server.isShare) actions.add("Zapomenout klíč serveru" to { forgetKey(server) })
         actions.add("Odebrat ze seznamu" to { remove(server) })
-        choose("${server.root.removePrefix("sftp://")}\n${server.user}@${server.host}", actions)
+        choose("${server.title}\n" + if (server.isShare) "\\\\${server.host}\\${server.share}" else "${server.user}@${server.host}", actions)
     }
 
     private fun confirm(title: String, text: String, button: String, action: () -> Unit) {
@@ -116,7 +126,7 @@ class Servers(
     ) { change("forget-key", server.id) { toast("Klíč serveru je zapomenutý.") } }
 
     private fun remove(server: RemoteServer) = confirm(
-        "Odebrat ${server.root.removePrefix("sftp://")}?",
+        "Odebrat ${server.title}?",
         "Soubory na serveru zůstanou. Aplikace jen zapomene server a jeho heslo.",
         "Odebrat",
     ) { end("remove", server) }
@@ -138,7 +148,7 @@ class Servers(
     }
 
     /** Asks for the data of a new server (`old` is null) or of a known one; `draft` are the last ones. */
-    private fun edit(old: RemoteServer?, draft: RemoteServer? = old) {
+    private fun edit(old: RemoteServer?, protocol: String, draft: RemoteServer? = old) {
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -160,14 +170,17 @@ class Servers(
                 inputType = type
             })
         val host = field("Adresa serveru", draft?.host)
-        val user = field("Uživatel", draft?.user)
-        val port = field("Port", draft?.port ?: "22", InputType.TYPE_CLASS_NUMBER)
+        val isShare = protocol == RemoteServer.SMB
+        val share = if (isShare) field("Sdílená složka", draft?.share) else null
+        val user = field(if (isShare) "Uživatel (prázdný pro přístup bez účtu)" else "Uživatel", draft?.user)
+        val domain = if (isShare) field("Doména (nepovinná)", draft?.domain) else null
+        val port = field("Port", draft?.port ?: if (isShare) "445" else "22", InputType.TYPE_CLASS_NUMBER)
         val name = field("Název (nepovinný)", draft?.name)
-        val auth = add("Přihlášení", Spinner(activity).apply {
+        val auth = if (isShare) null else add("Přihlášení", Spinner(activity).apply {
             adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, RemoteServer.AUTH.map { it.second })
             setSelection(RemoteServer.AUTH.indexOfFirst { it.first == draft?.auth }.coerceAtLeast(0))
         })
-        val keyFile = field("Soubor se soukromým klíčem (nepovinný)", draft?.keyFile)
+        val keyFile = if (isShare) null else field("Soubor se soukromým klíčem (nepovinný)", draft?.keyFile)
         val directory = field("Počáteční složka (nepovinná)", draft?.directory)
         val save = CheckBox(activity).apply {
             text = "Uložit heslo v zařízení"
@@ -176,20 +189,21 @@ class Servers(
         content.addView(save)
         content.addView(TextView(activity).apply { text = "Na heslo se aplikace zeptá při připojení. Uložené heslo chrání klíč v zabezpečeném úložišti Androidu." })
         AlertDialog.Builder(activity)
-            .setTitle(if (old == null) "Nový server" else "Server")
+            .setTitle((if (old == null) "Přidat " else "Upravit ") + if (isShare) "síťový disk" else "server SFTP")
             .setView(ScrollView(activity).apply { addView(content) })
             .setPositiveButton(if (old == null) "Připojit" else "Uložit") { _, _ ->
                 fun EditText.value() = text.toString().trim()
                 val entered = RemoteServer(
                     "", old?.id.orEmpty(), name.value(), host.value(), port.value(), user.value(),
-                    RemoteServer.AUTH[auth.selectedItemPosition].first, keyFile.value(), directory.value(),
-                    save.isChecked, false, false,
+                    RemoteServer.AUTH[auth?.selectedItemPosition ?: 0].first, keyFile?.value().orEmpty(), directory.value(),
+                    save.isChecked, false, false, protocol, share?.value().orEmpty(), domain?.value().orEmpty(),
                 )
                 val before = RemoteServer.all().map { it.id }
                 change(
                     "put", entered.id, entered.name, entered.host, entered.port, entered.user, entered.auth,
                     entered.keyFile, entered.directory, if (entered.savePassword) "1" else "0",
-                    failed = { edit(old, entered) },
+                    entered.protocol, entered.share, entered.domain,
+                    failed = { edit(old, protocol, entered) },
                 ) {
                     if (old == null) RemoteServer.all().firstOrNull { it.id !in before }?.let { enter(it) }
                 }

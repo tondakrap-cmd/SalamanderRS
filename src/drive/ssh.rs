@@ -34,7 +34,7 @@ const SILENCE: Duration = Duration::from_secs(60);
 const SILENCE_CANCELLED: Duration = Duration::from_secs(5);
 const ATTEMPTS: usize = 3;
 
-fn runtime() -> &'static Runtime {
+pub(super) fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         let mut builder = tokio::runtime::Builder::new_multi_thread();

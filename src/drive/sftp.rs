@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::servers::{Server, Servers};
+use super::servers::{Server, ServerDrive, Servers};
 use super::ssh::{self, Channel, Secrets, Session};
 use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
 use crate::remote::log::log;
@@ -31,7 +31,7 @@ struct Link {
 
 pub struct Remote {
     servers: Weak<Servers>,
-    pub server: Server,
+    server: Server,
     link: Mutex<Link>,
 }
 
@@ -129,23 +129,6 @@ impl Remote {
         self.link.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Does not wait for a connection that is just being made.
-    pub fn is_connected(&self) -> bool {
-        self.link.try_lock().is_ok_and(|link| link.session.as_ref().is_some_and(|session| !session.is_closed()))
-    }
-
-    /// For good; the server may have been changed or removed.
-    pub fn close(&self) {
-        let mut link = self.link();
-        link.closed = true;
-        link.secrets = Secrets::default();
-        link.idle.clear();
-        if let Some(session) = link.session.take() {
-            session.close();
-            log(&self.server.label(), "DISCONNECT", "");
-        }
-    }
-
     fn lease(&self, cancel: &AtomicBool) -> Result<Lease> {
         let mut link = self.link();
         if link.closed {
@@ -213,8 +196,31 @@ impl Remote {
         result
     }
 
+}
+
+impl ServerDrive for Remote {
+    fn server(&self) -> &Server {
+        &self.server
+    }
+
+    /// Does not wait for a connection that is just being made.
+    fn is_connected(&self) -> bool {
+        self.link.try_lock().is_ok_and(|link| link.session.as_ref().is_some_and(|session| !session.is_closed()))
+    }
+
+    fn close(&self) {
+        let mut link = self.link();
+        link.closed = true;
+        link.secrets = Secrets::default();
+        link.idle.clear();
+        if let Some(session) = link.session.take() {
+            session.close();
+            log(&self.server.label(), "DISCONNECT", "");
+        }
+    }
+
     /// Where browsing begins: the chosen directory or the home of the user.
-    pub fn start(&self) -> Result<String> {
+    fn start(&self) -> Result<String> {
         let wanted = if self.server.initial_dir.is_empty() { "." } else { &self.server.initial_dir };
         absolute(self.run(true, &AtomicBool::new(false), |sftp| sftp.realpath(Path::new(wanted)))?)
     }

@@ -317,7 +317,7 @@ class MainActivity : Activity(), PanelView.Host {
         val known = RemoteServer.all()
         known.forEach { places.add(it.label to it.root) }
         places.add("Cloudové účty…" to MANAGE_ACCOUNTS)
-        places.add("Servery SFTP…" to MANAGE_SERVERS)
+        places.add("Servery a síťové disky…" to MANAGE_SERVERS)
         places.add("Zadat cestu…" to "")
 
         val adapter = object : ArrayAdapter<Pair<String, String>>(this, android.R.layout.simple_list_item_1, places) {
@@ -736,7 +736,7 @@ class MainActivity : Activity(), PanelView.Host {
             refresh()
         }
         add("Cloudové účty") { cloud.show() }
-        add("Servery SFTP") { servers.show() }
+        add("Servery a síťové disky") { servers.show() }
         add("Druhý panel na stejnou složku") { other.open(active.path) }
         add("Obnovit") { refresh(false) }
         add("Zkontrolovat aktualizace") { updates.check() }

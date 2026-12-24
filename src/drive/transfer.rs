@@ -207,6 +207,21 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// One computer may offer the same files by more protocols. A file moved onto itself would
+    /// then be lost, and the servers have nothing in common that would tell.
+    fn check_servers(&self, source: &End, item: &Item, target: &End) -> Result<()> {
+        let (End::Cloud(_, from), End::Cloud(service, to)) = (source, target) else { return Ok(()) };
+        if from.kind.protocol().is_none() || to.kind.protocol().is_none() || from.same_account(to) {
+            return Ok(());
+        }
+        match service.stat(&to.path, self.cancel)? {
+            Some(old) if (old.size, old.modified) == (item.size, item.modified) => {
+                super::other("cíl má stejnou velikost i čas a může to být týž soubor na stejném serveru; zdroj proto zůstal")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Copies or moves one item into `directory`. Returns whether all of it arrived.
     fn transfer(&mut self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<bool> {
         self.check_cancel()?;
@@ -244,7 +259,8 @@ impl Job<'_> {
             if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
                 return super::other("zdroj a cíl jsou stejné");
             }
-            if to_key.starts_with(&format!("{from_key}/")) {
+            let is_inside = || item.kind == ItemKind::Directory && service.is_inside(&to.path, &from.path, self.cancel).unwrap_or(true);
+            if to_key.starts_with(&format!("{from_key}/")) || is_inside() {
                 return super::other("složku nelze umístit do ní samotné");
             }
             if self.moving && present.is_none() {
@@ -268,6 +284,9 @@ impl Job<'_> {
             (ItemKind::File, present) => {
                 if present.is_some() && !self.replace(source, target)? {
                     return Ok(false);
+                }
+                if self.moving && present.is_some() {
+                    self.check_servers(source, item, target)?;
                 }
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;

@@ -1,7 +1,7 @@
-//! Remote drives: OneDrive (Microsoft Graph), Google Drive and servers with SFTP.
+//! Remote drives: OneDrive (Microsoft Graph), Google Drive and servers with SFTP or SMB.
 //!
-//! Their entries use paths `onedrive://<account>/path`, `gdrive://<account>/path` and
-//! `sftp://<server>/path`. For the local file system these are relative paths, so a local
+//! Their entries use paths `onedrive://<account>/path`, `gdrive://<account>/path`,
+//! `sftp://<server>/path` and `smb://<server>/path`. For the local file system these are relative paths, so a local
 //! operation applied by mistake fails. Everything here blocks and is meant for a thread.
 
 mod google;
@@ -10,11 +10,14 @@ pub mod http;
 pub mod oauth;
 pub mod servers;
 mod sftp;
+mod smb;
 mod ssh;
 pub mod transfer;
 
 #[cfg(all(test, unix))]
 pub mod server_tests;
+#[cfg(all(test, unix))]
+mod smb_tests;
 #[cfg(test)]
 pub mod tests;
 
@@ -31,7 +34,7 @@ use serde_json::{json, Value};
 use crate::portable::OpenOptionsExt;
 use http::Http;
 use oauth::{Config, Session, SignIn, Tokens};
-use servers::{Prompts, Servers};
+use servers::{Prompts, Protocol, Servers};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -95,6 +98,8 @@ pub enum Kind {
     GoogleDrive,
     /// Its "accounts" are the names of servers, see [`servers`].
     Sftp,
+    /// Shared folders, servers as well.
+    Smb,
 }
 
 impl Kind {
@@ -106,7 +111,8 @@ impl Kind {
         match self {
             Kind::OneDrive => "onedrive",
             Kind::GoogleDrive => "gdrive",
-            Kind::Sftp => "sftp",
+            Kind::Sftp => Protocol::Sftp.key(),
+            Kind::Smb => Protocol::Smb.key(),
         }
     }
 
@@ -115,6 +121,16 @@ impl Kind {
             Kind::OneDrive => "OneDrive",
             Kind::GoogleDrive => "Google Drive",
             Kind::Sftp => "SFTP",
+            Kind::Smb => "SMB",
+        }
+    }
+
+    /// `None` for a cloud service.
+    pub fn protocol(self) -> Option<Protocol> {
+        match self {
+            Kind::OneDrive | Kind::GoogleDrive => None,
+            Kind::Sftp => Some(Protocol::Sftp),
+            Kind::Smb => Some(Protocol::Smb),
         }
     }
 
@@ -176,7 +192,7 @@ impl Place {
         // Joining paths on Windows inserts backslashes.
         let text = if cfg!(windows) { text.replace('\\', "/") } else { text.to_owned() };
         let (scheme, rest) = text.split_once("://")?;
-        let kind = if scheme == Kind::Sftp.key() { Kind::Sftp } else { Kind::parse(scheme)? };
+        let kind = [Kind::Sftp, Kind::Smb].into_iter().find(|kind| kind.key() == scheme).or_else(|| Kind::parse(scheme))?;
         let (account, path) = rest.split_once('/').unwrap_or((rest, ""));
         let mut parts: Vec<&str> = Vec::new();
         for part in path.split('/') {
@@ -283,6 +299,11 @@ pub trait Service: Send + Sync {
     /// `follow` also through a link to an existing file at the end.
     fn canonical(&self, path: &str, _follow: bool, _cancel: &AtomicBool) -> Result<String> {
         Ok(path.to_owned())
+    }
+    /// Whether `path`, which may not exist yet, is the directory `directory` or in it, although
+    /// the paths from [`Service::canonical`] do not show it.
+    fn is_inside(&self, _path: &str, _directory: &str, _cancel: &AtomicBool) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -520,8 +541,8 @@ impl Drives {
     }
 
     pub fn service(self: &Arc<Self>, kind: Kind, name: &str) -> Result<Arc<dyn Service>> {
-        if kind == Kind::Sftp {
-            return Ok(self.servers.remote(name)?);
+        if let Some(protocol) = kind.protocol() {
+            return Ok(self.servers.remote(protocol, name)?);
         }
         let mut entries = self.entries();
         let entry = entries.iter_mut().find(|entry| entry.account.kind == kind && entry.account.name == name);
@@ -547,7 +568,7 @@ impl Drives {
                 let (base, upload) = (self.endpoints.google_drive.clone(), self.endpoints.google_upload.clone());
                 Arc::new(google::Google::new(session, base, upload, Arc::clone(&entry.aliases)))
             }
-            Kind::Sftp => unreachable!("servers have no accounts"),
+            Kind::Sftp | Kind::Smb => unreachable!("servers have no accounts"),
         };
         entry.service = Some(Arc::clone(&service));
         Ok(service)
@@ -560,7 +581,7 @@ impl Drives {
     /// Free and total bytes. Not knowing them is no reason to fail.
     pub fn space(self: &Arc<Self>, place: &Place, cancel: &AtomicBool) -> Option<(u64, u64)> {
         // A server may have more disks and answers at once.
-        if place.kind == Kind::Sftp {
+        if place.kind.protocol().is_some() {
             return self.service_of(place).ok()?.space(&place.path, cancel).ok().flatten();
         }
         let find = |entry: &&mut Entry| entry.account.kind == place.kind && entry.account.name == place.account;

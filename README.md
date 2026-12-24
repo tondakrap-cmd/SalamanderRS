@@ -215,15 +215,20 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   z telefonu; každý účet potřebuje vlastní [registraci](#registrace-pro-cloud)
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; internet
   používá jen pro cloudové účty, servery a ke zjištění a stažení nové verze z GitHubu
-- **servery SFTP** (*Více → Servery SFTP* nebo klepnutí na cestu): adresář serveru se otevře jako
+- **servery SFTP** (*Více → Servery a síťové disky* nebo klepnutí na cestu): adresář serveru se otevře jako
   `sftp://název/cesta` a kopíruje se i přímo mezi servery a cloudem; přihlášení heslem, soukromým
   klíčem (OpenSSH i PEM, také s heslem) nebo s dalším kódem
   - při prvním připojení ukáže otisk klíče serveru k potvrzení; server se změněným klíčem odmítne,
     dokud nepoužijete *Zapomenout klíč serveru*
   - uložená hesla šifruje klíč v zabezpečeném úložišti Androidu, hlavní heslo jako na počítači
-    proto není potřeba; záznam práce je v *Servery SFTP* a hesla neobsahuje
+    proto není potřeba; záznam práce je v témže okně a hesla neobsahuje
   - server nemá koš, mazání je trvalé; odkazy na složky lze otevřít, ale ne kopírovat;
     `~/.ssh/config`, ssh-agent ani ProxyJump tu nejsou
+- **síťové disky SMB** (sdílené složky Windows, NAS a Samby) se přidávají ve stejném okně a otevřou
+  se jako `smb://název/cesta`; kopíruje se i přímo mezi nimi, servery SFTP a cloudem
+  - každý disk je jedna sdílená složka; přihlášení jménem a heslem, případně s doménou, nebo bez
+    účtu, pokud to server dovolí; stará verze SMB 1 podporovaná není
+  - ani tady není koš, mazání je trvalé
 - smazané soubory jdou do koše aplikace (skrytá složka `.SalamanderRS-Trash` na každém úložišti),
   odkud je lze vrátit na původní místo; koš najdete po klepnutí na cestu, vysypává se v *Více*
 - chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí
@@ -374,6 +379,9 @@ Testy SFTP potřebují `sftp-server` a testy spojení neprivilegovaný `sshd` na
 s klíčem `~/srs-sshtest/client_ed25519` (bez nich se přeskočí). Stačí rozbalit balíčky
 `openssh-server` a `openssh-sftp-server` (`dpkg-deb -x … ~/srs-sshtest/root`) a spustit
 `sshd -f` s vlastní konfigurací (`UsePAM no`, `HostKey` a `AuthorizedKeysFile` v témže adresáři).
+
+Testy síťových disků si samy spustí vlastní `smbd` (balíček `samba`) na volném místním portu;
+potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
 
 ## Licence
 

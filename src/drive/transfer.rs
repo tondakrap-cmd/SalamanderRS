@@ -176,6 +176,20 @@ impl Job<'_> {
         }
     }
 
+    /// Two accounts may lead to the same drive. A file moved onto itself would then be lost,
+    /// and paths cannot tell, because equal names on Google Drive get a number in each account.
+    fn check_accounts(&self, source: &End, target: &End) -> Result<()> {
+        if let (End::Cloud(service, from), End::Cloud(other, to)) = (source, target) {
+            if from.kind == to.kind && !from.same_account(to) && service.identity(self.cancel)? == other.identity(self.cancel)? {
+                return Err(Error::Other(format!(
+                    "účty „{}“ a „{}“ vedou do stejného úložiště; otevřete oba panely přes jeden z nich",
+                    from.account, to.account
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Copies or moves one item into `directory`. Returns whether all of it arrived.
     fn transfer(&mut self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<bool> {
         self.check_cancel()?;
@@ -345,6 +359,7 @@ pub fn run(
         };
         for path in sources {
             let found = End::new(drives, path).and_then(|end| {
+                job.check_accounts(&end, &target)?;
                 let item = job.item(&end)?.ok_or_else(|| Error::Other("neexistuje".to_owned()))?;
                 Ok((end, item))
             });

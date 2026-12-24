@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::http::{Header, Request};
 use super::oauth::{check, Session};
 use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
-use super::{Control, Error, Item, ItemKind, Result, Service};
+use super::{Control, Error, Item, ItemKind, Result, Service, Stored};
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
 const OWN_TYPES: &str = "application/vnd.google-apps.";
@@ -232,11 +232,19 @@ impl Service for Google {
             let mut request = Request::new("PUT", url);
             request.headers.push(("Content-Range", range));
             let response = self.session.send(Request { body: Some(data), ..request }, false, None, cancel, &mut |_| {})?;
-            // "Resume Incomplete": the part is stored.
-            if response.status == 308 { Ok(()) } else { check(&response) }
+            // "Resume Incomplete" tells what is stored, e.g. "bytes=0-99"; nothing without the header.
+            if response.status == 308 {
+                let last = response.header(Header::Range).and_then(|range| range.rsplit_once('-')?.1.trim().parse::<u64>().ok());
+                return Ok(Stored::Part(last.map_or(0, |last| last.saturating_add(1))));
+            }
+            check(&response).map(|()| Stored::Complete)
         };
         let sent = if size == 0 {
-            send(b"", "bytes */0".to_owned(), control.cancel)
+            match send(b"", "bytes */0".to_owned(), control.cancel) {
+                Ok(Stored::Part(_)) => other("služba nepotvrdila přijetí celého souboru"),
+                Ok(Stored::Complete) => Ok(()),
+                Err(error) => Err(error),
+            }
         } else {
             send_parts(source, size, PART, control, |data, offset, cancel| {
                 send(data, format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1), cancel)
@@ -303,6 +311,10 @@ impl Service for Google {
         let user = &self.session.json(Request::new("GET", url), cancel)?["user"];
         let name = ["emailAddress", "displayName"].iter().find_map(|key| user[key].as_str().filter(|text| !text.is_empty()));
         Ok(name.unwrap_or_default().to_owned())
+    }
+
+    fn identity(&self, cancel: &AtomicBool) -> Result<String> {
+        self.session.identity(format!("{}/files/root?fields=id", self.base), cancel)
     }
 
     fn ignores_case(&self) -> bool {

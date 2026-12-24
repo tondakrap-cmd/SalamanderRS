@@ -43,6 +43,12 @@ struct State {
     requests: Vec<String>,
     /// Answers "too many requests" this many times.
     busy: usize,
+    /// Stores only a half of the next part of an upload.
+    halves: bool,
+    /// Never confirms that an upload is complete.
+    unfinished: bool,
+    /// Answers with another identity of the drive each time.
+    many_drives: bool,
 }
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
@@ -153,9 +159,16 @@ impl State {
             assert_eq!(start.parse(), Ok(upload.data.len()));
             assert_eq!(end.parse(), Ok(upload.data.len() + body.len() - 1));
         }
-        upload.data.extend_from_slice(body);
-        if upload.data.len().to_string() != total {
-            return if id.starts_with('g') { answer(202, json!({})) } else { (308, Vec::new(), Vec::new()) };
+        let taken = if std::mem::take(&mut self.halves) { body.len() / 2 } else { body.len() };
+        upload.data.extend_from_slice(&body[..taken]);
+        let stored = upload.data.len();
+        if stored.to_string() != total || self.unfinished {
+            return if id.starts_with('g') {
+                answer(202, json!({ "nextExpectedRanges": [format!("{stored}-")] }))
+            } else {
+                let range = (stored > 0).then(|| ("Range", format!("bytes=0-{}", stored - 1)));
+                (308, range.into_iter().collect(), Vec::new())
+            };
         }
         let upload = self.uploads.remove(id).unwrap();
         match upload.replaces.and_then(|id| self.at(&id)) {
@@ -168,6 +181,11 @@ impl State {
         answer(201, json!({}))
     }
 
+    fn identity(&mut self) -> String {
+        self.counter += usize::from(self.many_drives);
+        format!("drive{}", if self.many_drives { self.counter } else { 0 })
+    }
+
     fn graph_item(file: &File) -> Value {
         let mut item = json!({ "name": file.name, "size": file.data.len(), "fileSystemInfo": { "lastModifiedDateTime": file.modified } });
         item[if file.mime == DIRECTORY { "folder" } else { "file" }] = json!({});
@@ -177,7 +195,7 @@ impl State {
     fn graph(&mut self, method: &str, path: &str, query: &HashMap<String, String>, body: &Value) -> Answer {
         match path {
             "/me" => return answer(200, json!({ "mail": null, "userPrincipalName": "user@example.com" })),
-            "/me/drive" => return answer(200, json!({ "quota": { "total": 1000, "remaining": 400 } })),
+            "/me/drive" => return answer(200, json!({ "id": self.identity(), "quota": { "total": 1000, "remaining": 400 } })),
             _ => {}
         }
         let rest = path.strip_prefix("/me/drive/root").unwrap();
@@ -289,6 +307,9 @@ impl State {
             let text = |value: &Value| value.as_str().unwrap().to_owned();
             self.add(File { name: text(&body["name"]), parent: text(&body["parents"][0]), mime: text(&body["mimeType"]), ..File::default() });
             return answer(200, json!({}));
+        }
+        if path == "/files/root" {
+            return answer(200, json!({ "id": self.identity() }));
         }
         let (id, facet) = path.strip_prefix("/files/").map(|rest| rest.split_once('/').unwrap_or((rest, ""))).unwrap();
         let Some(at) = self.at(id) else { return refusal(404, "File not found") };
@@ -759,4 +780,55 @@ fn new_sign_in_replaces_the_revoked_one() {
     let account = test.drives.accounts()[0].0.clone();
     test.drives.set_tokens(&account, &tokens, Some(0)).unwrap();
     assert_eq!(test.drives.entries()[0].tokens.refresh, "another");
+}
+
+#[test]
+fn uploads_need_a_confirmation() {
+    for kind in Kind::ALL {
+        let test = Test::new(kind);
+        let file = test.dir("left").join("file");
+        fs::write(&file, "0123456789").unwrap();
+        test.fake.state().halves = true;
+        test.ok(false, &[file.clone()], &test.cloud(""));
+        assert_eq!(test.read("/file"), "0123456789");
+
+        test.fake.state().unfinished = true;
+        fs::write(&file, "changed").unwrap();
+        let (result, _) = test.run(true, &[file.clone()], &test.cloud(""), ConflictAction::Overwrite);
+        assert_eq!(result.errors.len(), 1);
+        assert!(file.exists() && test.fake.state().uploads.is_empty());
+        assert_eq!(test.read("/file"), "0123456789");
+    }
+    // An empty file is sent in another way there.
+    let test = Test::new(Kind::GoogleDrive);
+    test.fake.state().unfinished = true;
+    let file = test.dir("left").join("empty");
+    fs::write(&file, "").unwrap();
+    assert_eq!(test.run(true, &[file.clone()], &test.cloud(""), ConflictAction::Overwrite).0.errors.len(), 1);
+    assert!(file.exists());
+}
+
+#[test]
+fn two_accounts_of_one_drive_do_not_lose_files() {
+    for kind in Kind::ALL {
+        let test = Test::new(kind);
+        let file = test.dir("left").join("file");
+        fs::write(&file, "data").unwrap();
+        test.ok(false, &[file], &test.cloud(""));
+        let second = account(kind, "Druhý");
+        test.drives.put(None, second.clone()).unwrap();
+        let tokens = test.drives.entries().iter().find(|entry| !entry.tokens.refresh.is_empty()).unwrap().tokens.clone();
+        test.drives.set_tokens(&second, &tokens, None).unwrap();
+        let target = PathBuf::from(second.root());
+        let (result, conflicts) = test.run(true, &[test.cloud("/file")], &target, ConflictAction::Overwrite);
+        assert!(result.errors[0].error.contains("do stejného úložiště") && conflicts.is_empty(), "{:?}", result.errors);
+        assert_eq!(test.read("/file"), "data");
+
+        // Drives of different users exchange files.
+        test.fake.state().many_drives = true;
+        test.drives.entries().iter_mut().for_each(|entry| entry.service = None);
+        test.service().create_directory("/other", &AtomicBool::new(false)).unwrap();
+        test.ok(true, &[test.cloud("/file")], &target.join("other"));
+        assert_eq!((test.names("/"), test.read("/other/file")), (vec!["other".to_owned()], "data".to_owned()));
+    }
 }

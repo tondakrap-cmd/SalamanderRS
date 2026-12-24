@@ -260,6 +260,7 @@ pub struct Session {
     tokens: std::sync::Mutex<Tokens>,
     /// Stores refreshed tokens.
     changed: Box<dyn Fn(&Tokens) + Send + Sync>,
+    identity: std::sync::OnceLock<String>,
 }
 
 fn origin(url: &str) -> &str {
@@ -274,7 +275,7 @@ impl Session {
         tokens: Tokens,
         changed: Box<dyn Fn(&Tokens) + Send + Sync>,
     ) -> Session {
-        Session { http, config, tokens: tokens.into(), changed }
+        Session { http, config, tokens: tokens.into(), changed, identity: Default::default() }
     }
 
     /// `rejected` is a token the service has refused.
@@ -345,6 +346,18 @@ impl Session {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&response.body).map_err(|_| Error::Other("služba poslala nečekanou odpověď".to_owned()))
+    }
+
+    /// The id in the answer from `url`, asked for only once.
+    pub fn identity(&self, url: String, cancel: &AtomicBool) -> Result<String> {
+        if let Some(known) = self.identity.get() {
+            return Ok(known.clone());
+        }
+        let answer = self.json(Request::new("GET", url), cancel)?;
+        match answer["id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => Ok(self.identity.get_or_init(|| id.to_owned()).clone()),
+            None => super::other("služba poslala nečekanou odpověď"),
+        }
     }
 
     /// Follows only addresses of the same service, because they get the token.

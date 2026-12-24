@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::http::Request;
 use super::oauth::{check, Session};
 use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
-use super::{Control, Error, Item, ItemKind, Result, Service};
+use super::{Control, Error, Item, ItemKind, Result, Service, Stored};
 
 const FIELDS: &str = "$select=name,size,folder,file,package,lastModifiedDateTime,fileSystemInfo";
 /// Has to be a multiple of 320 KiB.
@@ -117,7 +117,15 @@ impl Service for Graph {
         let sent = send_parts(source, size, PART, control, |data, offset, cancel| {
             let mut request = Request::new("PUT", url);
             request.headers.push(("Content-Range", format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1)));
-            check(&self.session.send(Request { body: Some(data), ..request }, false, None, cancel, &mut |_| {})?)
+            let response = self.session.send(Request { body: Some(data), ..request }, false, None, cancel, &mut |_| {})?;
+            check(&response)?;
+            if response.status != 202 {
+                return Ok(Stored::Complete);
+            }
+            // The first of the missing ranges, e.g. "100-" or "100-199".
+            let answer: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+            let next = answer["nextExpectedRanges"][0].as_str().and_then(|range| range.split('-').next()?.parse().ok());
+            Ok(Stored::Part(next.unwrap_or(0)))
         });
         if sent.is_err() {
             let _ = self.session.send(Request::new("DELETE", url), false, None, &AtomicBool::new(false), &mut |_| {});
@@ -159,6 +167,10 @@ impl Service for Graph {
         let user = self.session.json(Request::new("GET", url), cancel)?;
         let name = ["mail", "userPrincipalName", "displayName"].iter().find_map(|key| user[key].as_str().filter(|text| !text.is_empty()));
         Ok(name.unwrap_or_default().to_owned())
+    }
+
+    fn identity(&self, cancel: &AtomicBool) -> Result<String> {
+        self.session.identity(format!("{}/me/drive?$select=id", self.base), cancel)
     }
 
     fn ignores_case(&self) -> bool {

@@ -242,6 +242,8 @@ pub trait Service: Send + Sync {
     fn space(&self, cancel: &AtomicBool) -> Result<Option<(u64, u64)>>;
     /// E-mail of the signed-in user.
     fn user(&self, cancel: &AtomicBool) -> Result<String>;
+    /// The same for all accounts that lead to the same drive, whatever they are called here.
+    fn identity(&self, cancel: &AtomicBool) -> Result<String>;
     /// Whether two names that differ only in case are the same.
     fn ignores_case(&self) -> bool;
 }
@@ -534,15 +536,23 @@ fn clean_name(name: &str) -> String {
     if name.is_empty() || name == "." || name == ".." { format!("_{name}") } else { name }
 }
 
+/// What the service has of an uploaded file.
+enum Stored {
+    /// This many bytes from the beginning; it waits for more.
+    Part(u64),
+    Complete,
+}
+
 /// Reads parts of `source` of the announced `size` and passes them to `send` with their offset.
+/// Succeeds only when the service confirms that it has the complete file.
 fn send_parts(
     source: &Path,
     size: u64,
     part: usize,
     control: &mut Control,
-    mut send: impl FnMut(&[u8], u64, &AtomicBool) -> Result<()>,
+    mut send: impl FnMut(&[u8], u64, &AtomicBool) -> Result<Stored>,
 ) -> Result<()> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let failed = |error: std::io::Error| Error::Other(format!("soubor nelze číst: {error}"));
     let mut file = fs::File::open(source).map_err(failed)?;
     let mut offset = 0;
@@ -550,15 +560,24 @@ fn send_parts(
     while offset < size {
         buffer.clear();
         let wanted = (size - offset).min(part as u64);
+        file.seek(SeekFrom::Start(offset)).map_err(failed)?;
         (&mut file).take(wanted).read_to_end(&mut buffer).map_err(failed)?;
         if buffer.len() as u64 != wanted {
             return other("soubor se během nahrávání změnil");
         }
-        send(&buffer, offset, control.cancel)?;
-        offset += wanted;
+        let end = offset + wanted;
+        match send(&buffer, offset, control.cancel)? {
+            Stored::Complete if end == size => {
+                (control.progress)(size);
+                return Ok(());
+            }
+            // The service may take less than it was sent; the rest is sent again.
+            Stored::Part(stored) if stored > offset && stored <= end => offset = stored,
+            _ => break,
+        }
         (control.progress)(offset);
     }
-    Ok(())
+    other("služba nepotvrdila přijetí celého souboru")
 }
 
 /// Size and time of modification of a file to upload.

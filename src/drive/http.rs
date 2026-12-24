@@ -24,15 +24,17 @@ impl Request<'_> {
 pub enum Header {
     Location,
     RetryAfter,
+    Range,
 }
 
 impl Header {
-    pub const ALL: [Header; 2] = [Header::Location, Header::RetryAfter];
+    pub const ALL: [Header; 3] = [Header::Location, Header::RetryAfter, Header::Range];
 
     pub fn name(self) -> &'static str {
         match self {
             Header::Location => "Location",
             Header::RetryAfter => "Retry-After",
+            Header::Range => "Range",
         }
     }
 }
@@ -41,7 +43,7 @@ impl Header {
 pub struct Response {
     pub status: u16,
     /// Values in the order of [`Header::ALL`].
-    pub headers: [Option<String>; 2],
+    pub headers: [Option<String>; 3],
     /// Empty when the body went to a file.
     pub body: Vec<u8>,
 }

@@ -1996,7 +1996,9 @@ impl Panel {
             self.update_map(same_directory && !quiet);
             self.update_map_labels();
         }
-        self.update_preview(same_directory && !quiet);
+        // The list does not tell when the file a link leads to has changed.
+        let on_link = self.list_row().is_some_and(|row| row.with_entry(|item| item.kind == EntryKind::Symlink));
+        self.update_preview(same_directory && (!quiet || on_link));
         self.update_info();
         self.update_status();
 

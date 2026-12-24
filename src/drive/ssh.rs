@@ -50,8 +50,10 @@ async fn within<T, E: Display>(limit: Duration, cancel: &AtomicBool, work: impl 
         }
     };
     tokio::select! {
-        result = work => result.map_err(|error| Error::Other(error.to_string())),
+        // What has been cancelled before must not end with another error.
+        biased;
         () = cancelled => Err(Error::Cancelled),
+        result = work => result.map_err(|error| Error::Other(error.to_string())),
         () = tokio::time::sleep(limit) => other("server neodpovídá"),
     }
 }

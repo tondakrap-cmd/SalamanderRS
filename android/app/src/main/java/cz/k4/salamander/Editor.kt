@@ -7,6 +7,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -126,6 +127,13 @@ class Editor(
             .setPositiveButton("Přepsat") { _, _ -> save(true, then) }
             .setNegativeButton("Zpět k úpravám", null)
             .show()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val isSave = event.keyCode == KeyEvent.KEYCODE_F2 || event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_S
+        if (!isSave || event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        if (isModified && event.repeatCount == 0) save()
+        return true
     }
 
     fun close() {

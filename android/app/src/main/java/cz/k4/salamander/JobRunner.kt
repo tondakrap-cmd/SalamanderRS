@@ -27,6 +27,9 @@ class JobRunner(private val activity: Activity) {
     var running = false
         private set
 
+    /** A job runs in this or another window. */
+    val isBusy get() = busy
+
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
 
     /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
@@ -37,8 +40,9 @@ class JobRunner(private val activity: Activity) {
         message: String = "Připravuji…",
         done: (List<String>) -> Unit,
     ) {
-        if (running) return Toast.makeText(activity, "Předchozí operace ještě běží.", Toast.LENGTH_LONG).show()
+        if (busy) return Toast.makeText(activity, "Předchozí operace ještě běží, možná v jiném okně.", Toast.LENGTH_LONG).show()
         running = true
+        busy = true
         directories = null
         val current = TextView(activity).apply {
             maxLines = 2
@@ -114,6 +118,7 @@ class JobRunner(private val activity: Activity) {
             }
             activity.runOnUiThread {
                 running = false
+                busy = false
                 OperationService.stop(activity)
                 if (closed) return@runOnUiThread
                 activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -166,6 +171,11 @@ class JobRunner(private val activity: Activity) {
     /** The job thread is already waiting in take() or is just about to. */
     private fun reply(action: Int) {
         thread(name = "reply") { replies.put(action) }
+    }
+
+    private companion object {
+        /** The core does one job at a time for all windows; used in the UI thread. */
+        var busy = false
     }
 
     /** The activity is going away for good; the job must not wait for an answer. */

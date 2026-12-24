@@ -239,6 +239,11 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
 - *Atributy* změní čas poslední změny, na serveru SFTP i přístupová práva, také v celé složce
 - označit jde i podle masky (`*.jpg;*.png|tmp*`) nebo podle rozdílů mezi panely
 - každý panel má historii a až deset složek jde uložit mezi rychlé (★ po klepnutí na cestu)
+- s klávesnicí fungují stejné zkratky jako na počítači (F1 ukáže přehled), psaní písmen hledá jméno
+- myší: klepnutí vybere, druhé otevře, pravé tlačítko ukáže nabídku, Ctrl a Shift označují;
+  soubory jdou přetáhnout do druhého panelu, do jiného okna aplikace i do jiných aplikací a zpět
+- soubory sdílené z jiné aplikace uloží volba *Uložit do Salamandera*
+- *Více → Aplikace → Nové okno* otevře další okno; soubory přenáší vždy jen jedno z nich
 - chybí hromadné přejmenování, synchronizace složek a mapa velikostí
 
 ## Registrace pro cloud

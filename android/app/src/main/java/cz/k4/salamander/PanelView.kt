@@ -2,6 +2,7 @@ package cz.k4.salamander
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -9,7 +10,11 @@ import android.text.format.DateFormat
 import android.text.format.Formatter
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
@@ -22,6 +27,7 @@ import java.io.File
 import java.text.Collator
 import java.util.Date
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 enum class SortBy(val label: String) { NAME("Jméno"), EXTENSION("Přípona"), SIZE("Velikost"), DATE("Datum") }
 
@@ -53,6 +59,13 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         fun onOpen(panel: PanelView, entry: Entry)
         fun onPathClicked(panel: PanelView)
         fun onChanged(panel: PanelView)
+        fun onCursorMoved(panel: PanelView)
+
+        /** The right button of the mouse; the row under it has the cursor. */
+        fun onContextMenu(panel: PanelView, x: Float, y: Float)
+
+        /** The mouse began to drag what [selection] returns. */
+        fun onDrag(panel: PanelView)
     }
 
     var path = "/"
@@ -83,6 +96,23 @@ class PanelView(context: Context, private val settings: Settings, private val ho
 
     val history = History()
 
+    /**
+     * Row for the keyboard and the mouse. Fingers do not need it, so it is visible only after one
+     * of them was used, and only then it counts as selected.
+     */
+    private var cursor = 0
+    var hasCursor = false
+        private set
+
+    /** Where a range marked with Shift and the mouse begins. */
+    private var anchor = 0
+
+    /** The beginning of a name being typed. */
+    var typed = ""
+        private set
+
+    val current: Entry? get() = if (hasCursor) entryAt(cursor) else null
+
     /** Files shown, without directories. */
     val files get() = entries.filter { !it.isDirectory }
 
@@ -95,6 +125,9 @@ class PanelView(context: Context, private val settings: Settings, private val ho
     private val notice = Runnable { showWaiting() }
     private val dateFormat = DateFormat.getDateFormat(context)
     private val timeFormat = DateFormat.getTimeFormat(context)
+
+    private val mouse = Mouse()
+    private var isActive = false
 
     init {
         orientation = VERTICAL
@@ -120,8 +153,11 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         addView(message, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         list.adapter = Adapter()
         list.isFastScrollEnabled = true
+        list.setOnTouchListener(mouse)
         list.setOnItemClickListener { _, _, position, _ ->
             host.onActivated(this)
+            if (mouse.used) return@setOnItemClickListener clicked(position)
+            hideCursor()
             val entry = entryAt(position)
             when {
                 entry == null -> goUp()
@@ -130,6 +166,8 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             }
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
+            // Holding the button of the mouse precedes dragging.
+            if (mouse.used) return@setOnItemLongClickListener true
             host.onActivated(this)
             entryAt(position)?.let { toggle(it) }
             true
@@ -172,6 +210,142 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         setActive(false)
     }
 
+    private inner class Mouse : OnTouchListener {
+        /** Whether the last touch came from a mouse, and the keys held during it. */
+        var used = false
+            private set
+        var ctrl = false
+            private set
+        var shift = false
+            private set
+        private var x = 0f
+        private var y = 0f
+        private var dragged = true
+
+        @SuppressLint("ClickableViewAccessibility") // The clicks themselves are left to the list.
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    used = event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    ctrl = event.metaState and KeyEvent.META_CTRL_ON != 0
+                    shift = event.metaState and KeyEvent.META_SHIFT_ON != 0
+                    x = event.x
+                    y = event.y
+                    dragged = false
+                    if (used && event.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
+                        dragged = true
+                        host.onActivated(this@PanelView)
+                        val position = list.pointToPosition(x.toInt(), y.toInt())
+                        if (position >= 0) moveTo(position)
+                        host.onContextMenu(this@PanelView, x, y + list.top)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> if (used && !dragged) {
+                    val slop = ViewConfiguration.get(context).scaledTouchSlop
+                    if (abs(event.x - x) > slop || abs(event.y - y) > slop) {
+                        dragged = true
+                        val position = list.pointToPosition(x.toInt(), y.toInt())
+                        val entry = entryAt(position).takeIf { position >= 0 } ?: return false
+                        host.onActivated(this@PanelView)
+                        moveTo(position)
+                        // Dragging a file that is not marked means only that one.
+                        if (entry.path !in marked) clearMarks()
+                        host.onDrag(this@PanelView)
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    private fun clicked(position: Int) {
+        val entry = entryAt(position)
+        val from = anchor
+        val again = hasCursor && cursor == position
+        moveTo(position)
+        when {
+            mouse.shift -> {
+                anchor = from
+                val range = minOf(from, position)..maxOf(from, position)
+                mark(range.mapNotNull { entryAt(it)?.path }, true)
+            }
+            mouse.ctrl -> entry?.let { toggle(it) }
+            !again -> {}
+            entry == null -> goUp()
+            else -> host.onOpen(this, entry)
+        }
+    }
+
+    private fun hideCursor() {
+        typed = ""
+        if (!hasCursor) return
+        hasCursor = false
+        show()
+    }
+
+    private val rows get() = (list.adapter as Adapter).count
+
+    /** Moves the cursor to a row and shows it. */
+    fun moveTo(row: Int) {
+        if (rows == 0) return
+        val old = cursor
+        cursor = row.coerceIn(0, rows - 1)
+        anchor = cursor
+        val shown = hasCursor
+        hasCursor = true
+        show()
+        val visible = list.firstVisiblePosition..list.lastVisiblePosition
+        if (cursor <= visible.first) {
+            list.setSelection(cursor)
+        } else if (cursor >= visible.last) {
+            list.setSelection(maxOf(0, cursor - maxOf(0, visible.last - visible.first - 1)))
+        }
+        if (old != cursor || !shown) host.onCursorMoved(this)
+    }
+
+    /** The first use only shows the cursor on a row that is visible. */
+    fun moveBy(rows: Int) {
+        if (hasCursor) return moveTo(cursor + rows)
+        moveTo(if (cursor in list.firstVisiblePosition..list.lastVisiblePosition) cursor else list.firstVisiblePosition)
+    }
+
+    val pageRows get() = maxOf(1, list.lastVisiblePosition - list.firstVisiblePosition - 1)
+
+    fun showCursor() = moveBy(0)
+
+    /** Marks the row under the cursor, or takes the mark away, and goes on. */
+    fun markAndMove(delta: Int) {
+        if (!hasCursor) return showCursor()
+        current?.let { toggle(it) }
+        moveTo(cursor + delta)
+    }
+
+    /** Finds a name by its beginning, which may contain `*` and `?`. Returns false when there is none. */
+    fun type(text: String): Boolean {
+        if (text.isNotEmpty() && !find(text, if (hasCursor) cursor else 0, 1)) return false
+        typed = text
+        show()
+        return true
+    }
+
+    fun nextTyped(delta: Int) {
+        find(typed, cursor + delta, delta)
+    }
+
+    private fun find(text: String, from: Int, delta: Int): Boolean {
+        val names = entries.map { it.name }
+        val matches = if ('*' in text || '?' in text) {
+            Core.matching("$text*", names.toTypedArray()).map { it == '1' }
+        } else {
+            names.map { it.startsWith(text, ignoreCase = true) }
+        }
+        val first = if (hasParent) 1 else 0
+        val found = (0 until rows).map { Math.floorMod(from + it * delta, rows) }.firstOrNull { matches.getOrElse(it - first) { false } }
+        if (found != null) moveTo(found)
+        return found != null
+    }
+
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
     /** The first row leads to the parent directory. */
@@ -183,6 +357,9 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         val color = context.getColor(if (active) R.color.active else R.color.bar)
         pathView.setBackgroundColor(color)
         status.setBackgroundColor(color)
+        if (isActive == active) return
+        isActive = active
+        if (hasCursor) (list.adapter as Adapter).notifyDataSetChanged()
     }
 
     fun goUp(): Boolean {
@@ -242,21 +419,36 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             return
         }
         val moved = target != path
-        if (moved) marked.clear()
+        val under = entryAt(cursor)?.name
+        if (moved) {
+            marked.clear()
+            typed = ""
+        }
         path = target
         loaded = true
         if (result.error.isEmpty()) history.add(target)
         listing = result
         entries = sorted
         marked.retainAll(result.entries.mapTo(HashSet()) { it.path })
-        show()
+        val first = if (hasParent) 1 else 0
         val at = select?.let { name -> entries.indexOfFirst { it.name == name } } ?: -1
+        // Reading again keeps the cursor on its file, or at least in its place.
+        val stays = if (moved || at >= 0) -1 else entries.indexOfFirst { it.name == under }
+        cursor = when {
+            at >= 0 -> at + first
+            moved -> 0
+            stays >= 0 -> stays + first
+            else -> cursor
+        }.coerceIn(0, maxOf(0, entries.size + first - 1))
+        anchor = cursor
+        show()
         if (at >= 0) {
             list.setSelection(maxOf(0, at - 2))
         } else if (moved) {
             list.setSelection(0)
         }
         host.onChanged(this)
+        if (hasCursor) host.onCursorMoved(this)
         if (outdated || used.hidden != settings.hidden) refresh() else if (used != settings) sort()
     }
 
@@ -302,7 +494,9 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             val sorted = arranged(shown.entries, used)
             post {
                 if (listing !== shown || used != settings) return@post
+                val under = entryAt(cursor)
                 entries = sorted
+                if (under != null) cursor = entries.indexOf(under) + if (hasParent) 1 else 0
                 show()
             }
         }
@@ -356,8 +550,8 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         host.onChanged(this)
     }
 
-    /** Marked entries in the order of the list. */
-    fun selection(): List<Entry> = entries.filter { it.path in marked }
+    /** Marked entries in the order of the list; without them the one under the cursor. */
+    fun selection(): List<Entry> = if (marked.isEmpty()) listOfNotNull(current) else entries.filter { it.path in marked }
 
     private fun show() {
         pathView.text = path
@@ -374,7 +568,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         }
         listing.free?.let { parts.add("Volno ${Formatter.formatShortFileSize(context, it)}") }
         if (listing.note.isNotEmpty()) parts.add(listing.note)
-        status.text = parts.joinToString("  ·  ")
+        status.text = if (typed.isEmpty()) parts.joinToString("  ·  ") else "Hledání: $typed"
     }
 
     private class Row(val icon: ImageView, val name: TextView, val detail: TextView)
@@ -388,6 +582,9 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             val view = recycled ?: createRow()
             val row = view.tag as Row
             val entry = entryAt(position)
+            view.setBackgroundColor(
+                if (!hasCursor || position != cursor) Color.TRANSPARENT else context.getColor(if (isActive) R.color.active else R.color.bar),
+            )
             if (entry == null) {
                 row.icon.setImageResource(R.drawable.ic_up)
                 row.icon.contentDescription = "Nadřazená složka"
@@ -409,6 +606,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             row.icon.contentDescription = if (isMarked) "Zrušit označení ${entry.name}" else "Označit ${entry.name}"
             row.icon.setOnClickListener {
                 host.onActivated(this@PanelView)
+                hideCursor()
                 toggle(entry)
             }
             row.name.text = entry.name

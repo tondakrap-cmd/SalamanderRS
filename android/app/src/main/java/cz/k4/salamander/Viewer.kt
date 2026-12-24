@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.format.Formatter
 import android.util.TypedValue
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -165,6 +166,17 @@ class Viewer(activity: Activity, private val waiting: Waiting, private val path:
         val part = if (read.shown < read.size) ", zobrazen jen ${if (end) "konec" else "začátek"} (${Formatter.formatFileSize(activity, read.shown)})" else ""
         status.text = "${if (read.isHex) "Hexadecimálně" else read.form}, $size$part"
         show()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        when {
+            event.keyCode == KeyEvent.KEYCODE_F7 || event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_F -> openSearch()
+            event.keyCode == KeyEvent.KEYCODE_F3 -> find(!event.isShiftPressed)
+            event.keyCode == KeyEvent.KEYCODE_H && !wanted.isFocused -> open(if (text?.isHex == true) "" else FileText.HEX)
+            else -> return super.dispatchKeyEvent(event)
+        }
+        return true
     }
 
     fun openSearch() {

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -21,7 +22,10 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.Formatter
 import android.util.TypedValue
+import android.view.ContextMenu
+import android.view.DragEvent
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.MotionEvent
 import android.view.View
@@ -36,14 +40,16 @@ import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.IOException
 import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
-class MainActivity : Activity(), PanelView.Host {
+open class MainActivity : Activity(), PanelView.Host {
     private val settings = Settings()
     private lateinit var leftPanel: PanelView
     private lateinit var rightPanel: PanelView
@@ -59,21 +65,31 @@ class MainActivity : Activity(), PanelView.Host {
 
     /** Stands in for the other panel while the quick preview is on. */
     private var preview: PreviewPane? = null
-    private var version = ""
+    private lateinit var more: View
+
+    /** Files from another application that wait for the access to the storage. */
+    private var shared: List<Uri> = emptyList()
     private var hadAccess = false
 
     private val other get() = if (active === leftPanel) rightPanel else leftPanel
     private val downloads get() = File(cacheDir, "cloud")
+    private val received get() = File(cacheDir, "received")
     private val storage get() = Environment.getExternalStorageDirectory().path
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        version = Core.init(cacheDir.path, File(filesDir, "cloud-accounts").path)
-        // Files opened from the cloud by an earlier run.
-        if (state == null) thread(name = "cleanup") { downloads.deleteRecursively() }
+        // Files opened from the cloud and received by an earlier run. No other window uses them yet.
+        if (Core.start(cacheDir.path, File(filesDir, "cloud-accounts").path) && state == null) {
+            for (old in listOf(downloads, received)) {
+                val away = File(cacheDir, "old-${old.name}-${System.nanoTime()}")
+                old.renameTo(away)
+            }
+            thread(name = "cleanup") { cacheDir.listFiles { file -> file.name.startsWith("old-") }?.forEach { it.deleteRecursively() } }
+        }
+        windows.add(this)
         jobs = JobRunner(this)
         waiting = Waiting(this)
-        updates = Updates(this, version, jobs, waiting)
+        updates = Updates(this, Core.version, jobs, waiting)
         hotFolders = HotFolders(getSharedPreferences("folders", MODE_PRIVATE))
         cloud = CloudAccounts(this, jobs, waiting) { active.open(it) }
         servers = Servers(this, waiting, { active.open(it) }, { viewText(it, end = true) }) { root ->
@@ -85,17 +101,44 @@ class MainActivity : Activity(), PanelView.Host {
         settings.hidden = saved.getBoolean("hidden", false)
         leftPanel = PanelView(this, settings, this)
         rightPanel = PanelView(this, settings, this)
+        for (panel in listOf(leftPanel, rightPanel)) {
+            registerForContextMenu(panel)
+            // Only the mouse opens it, holding a finger marks files.
+            panel.isLongClickable = false
+            panel.setOnDragListener { _, event -> onDragEvent(panel, event) }
+        }
         active = if (saved.getBoolean("right", false)) rightPanel else leftPanel
         buildLayout()
         hadAccess = hasAccess()
-        openInitial()
+        openInitial(state)
+        if (state == null) receive(intent)
     }
 
-    private fun openInitial() {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receive(intent)
+    }
+
+    /** onResume follows. */
+    private fun receive(intent: Intent) {
+        // Returning from the list of recent applications brings the old intent again.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        Received.of(intent).ifEmpty { null }?.let { shared = it }
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        state.putString("leftPath", leftPanel.lasting)
+        state.putString("rightPath", rightPanel.lasting)
+    }
+
+    private fun openInitial(state: Bundle? = null) {
         val saved = getPreferences(MODE_PRIVATE)
+        // A new window begins where the one that opened it was.
+        val given = state ?: intent.extras.takeIf { this is WindowActivity }
         for ((panel, key) in listOf(leftPanel to "leftPath", rightPanel to "rightPath")) {
             // A server could ask for a password before the user wants anything from it.
-            panel.start(saved.getString(key, null)?.takeUnless(::isServer) ?: storage, storage)
+            panel.start((given?.getString(key) ?: saved.getString(key, null))?.takeUnless(::isServer) ?: storage, storage)
         }
         showActive()
     }
@@ -108,6 +151,11 @@ class MainActivity : Activity(), PanelView.Host {
         if (now && !hadAccess) openInitial() else if (!jobs.running) refresh()
         hadAccess = now
         updates.checkWhenDue()
+        if (now && shared.isNotEmpty()) {
+            val uris = shared
+            shared = emptyList()
+            save(uris, active)
+        }
     }
 
     override fun onPause() {
@@ -128,6 +176,7 @@ class MainActivity : Activity(), PanelView.Host {
 
     override fun onDestroy() {
         super.onDestroy()
+        windows.remove(this)
         Prompts.detach(this)
         jobs.close()
         waiting.close()
@@ -190,6 +239,7 @@ class MainActivity : Activity(), PanelView.Host {
         add("Smazat") { delete() }
         add("Složka") { create(true) }
         add("Více") { showMenu(it) }
+        more = buttons.last()
         // Large system fonts do not fit on a narrow screen; the labels then shrink together.
         val available = dp(resources.configuration.screenWidthDp - 8 - buttons.size * 8 - 2)
         val needed = buttons.sumOf { it.paint.measureText(it.text.toString()).toDouble() }
@@ -277,9 +327,289 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
+    private val showCurrent = Runnable { active.current?.let { preview?.show(it, active.inArchive) } }
+
+    override fun onCursorMoved(panel: PanelView) {
+        if (preview == null || panel !== active) return
+        // Not every file that a held key passes.
+        more.removeCallbacks(showCurrent)
+        more.postDelayed(showCurrent, 150)
+    }
+
+    // Mouse
+
+    override fun onContextMenu(panel: PanelView, x: Float, y: Float) {
+        panel.showContextMenu(x, y)
+    }
+
+    override fun onCreateContextMenu(menu: ContextMenu, view: View, info: ContextMenu.ContextMenuInfo?) {
+        super.onCreateContextMenu(menu, view, info)
+        fillMenu(menu, true)
+    }
+
+    override fun onDrag(panel: PanelView) {
+        val entries = panel.selection().ifEmpty { return }
+        // Other applications can get only files; our windows know the paths.
+        val isPlain = !isRemote(panel.path) && !panel.inArchive && entries.none { it.isDirectory }
+        val clip = if (isPlain) {
+            clipOf(entries.map { SharedFiles.uri(packageName, it.path) })
+        } else {
+            ClipData.newPlainText(null, entries.joinToString("\n") { it.name })
+        }
+        val label = TextView(this).apply {
+            text = if (entries.size == 1) entries[0].name else "Položky: ${entries.size}"
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setTextColor(getColor(R.color.text))
+            setBackgroundColor(getColor(R.color.active))
+            maxWidth = dp(280)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            layout(0, 0, measuredWidth, measuredHeight)
+        }
+        dragged = Dragged(panel, entries, panel.inArchive)
+        val flags = View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ
+        val started = try {
+            panel.startDragAndDrop(clip, View.DragShadowBuilder(label), null, flags)
+        } catch (_: RuntimeException) {
+            // Too many files for one message to the system.
+            false
+        }
+        if (!started) {
+            dragged = null
+            toast("Tolik souborů přetáhnout nejde, použijte Kopírovat.")
+        }
+    }
+
+    private fun onDragEvent(panel: PanelView, event: DragEvent): Boolean {
+        when (event.action) {
+            DragEvent.ACTION_DRAG_ENDED -> dragged = null
+            DragEvent.ACTION_DROP -> {
+                val own = dragged
+                if (own?.panel === panel) return false
+                if (own != null) {
+                    onActivated(panel)
+                    drop(own, panel.path)
+                    return true
+                }
+                val clip = event.clipData ?: return false
+                val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+                if (uris.isEmpty()) return false
+                requestDragAndDropPermissions(event)
+                onActivated(panel)
+                save(uris, panel)
+            }
+        }
+        return true
+    }
+
+    private fun drop(files: Dragged, target: String) {
+        val paths = files.entries.map { it.path }
+        AlertDialog.Builder(this)
+            .setTitle("Přenést ${title(files.entries)}?")
+            .setMessage("Do složky $target")
+            .setPositiveButton("Kopírovat") { _, _ -> runJob("Kopírování", "copy", paths, target) }
+            .apply { if (!files.inArchive) setNeutralButton("Přesunout") { _, _ -> runJob("Přesouvání", "move", paths, target) } }
+            .setNegativeButton("Zrušit", null)
+            .show()
+    }
+
+    /** Saves files from another application to the directory of a panel. */
+    private fun save(uris: List<Uri>, panel: PanelView) {
+        if (panel.inArchive) return toast("Do archivu ukládat nejde, otevřete jinou složku a zkuste to znovu.")
+        ask(if (uris.size == 1) "Uložit soubor do" else "Uložit soubory (${uris.size}) do", panel.lasting, "Uložit") { target ->
+            val cancelled = AtomicBoolean()
+            val temporary = File(received, System.nanoTime().toString())
+            jobs.start("Ukládání", { callback ->
+                try {
+                    val paths = Received.save(this, uris, temporary, cancelled, callback)
+                    // The core forgets an earlier cancelling when it begins.
+                    if (cancelled.get()) "1" else Core.run("move", paths.toTypedArray(), target, "", callback)
+                } catch (error: IOException) {
+                    "0\u0000${error.message}"
+                } catch (error: SecurityException) {
+                    "0\u0000Aplikace k souboru nedala přístup."
+                } finally {
+                    temporary.deleteRecursively()
+                }
+            }, {
+                cancelled.set(true)
+                Core.cancel()
+            }) { showResult(it) }
+        }
+    }
+
+    // Keyboard
+
+    private val handledKeys = HashSet<Int>()
+
+    /** Dialogs and menus are windows of their own, so their keys do not come here. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP && handledKeys.remove(event.keyCode)) return true
+        if (event.action != KeyEvent.ACTION_DOWN || event.isMetaPressed || !hadAccess || !handleKey(event)) return super.dispatchKeyEvent(event)
+        handledKeys.add(event.keyCode)
+        return true
+    }
+
+    private fun handleKey(event: KeyEvent): Boolean {
+        val panel = active
+        hotFolderOf(event)?.let { number ->
+            if (event.repeatCount == 0) if (event.isShiftPressed) saveHotFolder(number) else openHotFolder(number)
+            return true
+        }
+        if (panel.typed.isNotEmpty()) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_ESCAPE -> panel.type("")
+                KeyEvent.KEYCODE_DEL -> panel.type(panel.typed.dropLast(1))
+                KeyEvent.KEYCODE_DPAD_UP -> panel.nextTyped(-1)
+                KeyEvent.KEYCODE_DPAD_DOWN -> panel.nextTyped(1)
+                else -> null
+            }?.let { return true }
+        }
+        val isOperator = event.keyCode in listOf(KeyEvent.KEYCODE_NUMPAD_ADD, KeyEvent.KEYCODE_NUMPAD_SUBTRACT, KeyEvent.KEYCODE_NUMPAD_MULTIPLY)
+        val typed = typedCharacter(event).takeIf { !isOperator }
+        if (typed != null && (typed != ' ' || panel.typed.isNotEmpty())) {
+            panel.type(panel.typed + typed)
+            return true
+        }
+        val command = commandOf(event.keyCode, event.isCtrlPressed, event.isShiftPressed, event.isAltPressed) ?: return false
+        if (panel.typed.isNotEmpty()) panel.type("")
+        // Holding a key moves the cursor but does not repeat operations.
+        if (event.repeatCount == 0 || command in REPEATED) run(command)
+        return true
+    }
+
+    private fun run(command: Command) {
+        val panel = active
+        when (command) {
+            Command.SWITCH_PANEL -> {
+                onActivated(other)
+                active.showCursor()
+            }
+            Command.SWAP_PANELS -> {
+                val path = panel.path
+                panel.open(other.path)
+                other.open(path)
+            }
+            Command.UP -> panel.goUp()
+            Command.OPEN -> if (!panel.hasCursor) panel.showCursor() else panel.current?.let { onOpen(panel, it) } ?: panel.goUp()
+            Command.OPEN_WITH -> openWith()
+            Command.IN_LEFT, Command.IN_RIGHT -> {
+                val target = panel.current?.takeIf { it.isDirectory || it.isArchive }?.path ?: panel.path
+                (if (command == Command.IN_LEFT) leftPanel else rightPanel).open(target)
+            }
+            Command.BACK -> panel.step(-1)
+            Command.FORWARD -> panel.step(1)
+            Command.HOME -> panel.open(storage)
+            Command.PLACES_LEFT, Command.PLACES_RIGHT -> {
+                onActivated(if (command == Command.PLACES_LEFT) leftPanel else rightPanel)
+                onPathClicked(active)
+            }
+            Command.PATH -> askPath(panel)
+            Command.CURSOR_UP -> panel.moveBy(-1)
+            Command.CURSOR_DOWN -> panel.moveBy(1)
+            Command.PAGE_UP -> panel.moveBy(-panel.pageRows)
+            Command.PAGE_DOWN -> panel.moveBy(panel.pageRows)
+            Command.FIRST -> panel.moveTo(0)
+            Command.LAST -> panel.moveTo(Int.MAX_VALUE)
+            Command.MARK, Command.MARK_DOWN -> panel.markAndMove(1)
+            Command.MARK_UP -> panel.markAndMove(-1)
+            Command.MARK_ALL -> panel.markAll()
+            Command.CLEAR_MARKS -> panel.clearMarks()
+            Command.INVERT -> panel.invertMarks()
+            Command.MARK_GROUP -> markMatching(true)
+            Command.UNMARK_GROUP -> markMatching(false)
+            Command.COMPARE -> compare()
+            Command.RENAME -> rename()
+            Command.VIEW -> viewSelected()
+            Command.EDIT -> edit()
+            Command.NEW_FILE -> create(false)
+            Command.COPY -> copyOrMove(false)
+            Command.MOVE -> copyOrMove(true)
+            Command.NEW_FOLDER -> create(true)
+            Command.DELETE -> delete()
+            Command.DELETE_FOR_GOOD -> delete(true)
+            Command.PROPERTIES -> properties()
+            Command.ATTRIBUTES -> attributes()
+            Command.CLIP_COPY -> toClipboard(false)
+            Command.CLIP_CUT -> toClipboard(true)
+            Command.CLIP_PASTE -> paste()
+            Command.COPY_PATH -> copyPath()
+            Command.PACK -> pack()
+            Command.UNPACK -> unpack()
+            Command.FIND -> find()
+            Command.HIDDEN -> toggleHidden()
+            Command.REFRESH -> refresh(false)
+            Command.SORT_NAME -> sortBy(SortBy.NAME)
+            Command.SORT_EXTENSION -> sortBy(SortBy.EXTENSION)
+            Command.SORT_DATE -> sortBy(SortBy.DATE)
+            Command.SORT_SIZE -> sortBy(SortBy.SIZE)
+            Command.PREVIEW -> if (bothVisible) togglePreview() else previewSelected()
+            Command.SHARE -> share()
+            Command.NEW_WINDOW -> newWindow()
+            Command.SERVERS -> servers.show()
+            Command.ACCOUNTS -> cloud.show()
+            Command.MENU -> showMenu(more)
+            Command.HELP -> showText("Klávesy a myš", SHORTCUTS)
+            Command.EXIT -> finish()
+            Command.NOTHING -> {}
+        }
+    }
+
+    private fun openHotFolder(number: Int) {
+        val path = hotFolders[number] ?: return toast("Rychlá složka $number není nastavená. Uložíte ji klávesami Ctrl+Shift+$number.")
+        active.open(path)
+    }
+
+    private fun saveHotFolder(number: Int) {
+        hotFolders[number] = active.path
+        toast("Rychlá složka $number: ${placeName(active.path)}")
+    }
+
+    private fun sortBy(sort: SortBy) {
+        settings.descending = settings.sort == sort && !settings.descending
+        settings.sort = sort
+        leftPanel.sort()
+        rightPanel.sort()
+    }
+
+    private fun toggleHidden() {
+        settings.hidden = !settings.hidden
+        refresh()
+    }
+
+    private fun toClipboard(cut: Boolean) {
+        val entries = selection() ?: return
+        if (cut && active.inArchive) return toast("Z archivu lze soubory jen kopírovat.")
+        FileClipboard.put(entries.map { it.path }, cut)
+        toast("${if (cut) "K přesunutí" else "Ke zkopírování"}: ${title(entries)}. Vložíte je v cílové složce.")
+    }
+
+    private fun paste() {
+        val (paths, cut) = FileClipboard.paths to FileClipboard.cut
+        if (paths.isEmpty()) return toast("Není co vložit.")
+        if (jobs.isBusy) return toast("Předchozí operace ještě běží.")
+        if (cut) FileClipboard.put(emptyList(), false)
+        runJob(if (cut) "Přesouvání" else "Kopírování", if (cut) "move" else "copy", paths, active.path)
+    }
+
+    private fun copyPath() {
+        val paths = active.selection().map { it.path }.ifEmpty { listOf(active.path) }
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(null, paths.joinToString("\n")))
+        toast("Cesta je zkopírovaná.")
+    }
+
+    private fun newWindow() = startActivity(
+        Intent(this, WindowActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+            .putExtra("leftPath", leftPanel.lasting)
+            .putExtra("rightPath", rightPanel.lasting),
+    )
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            active.typed.isNotEmpty() -> active.type("")
             active.cancelOpening() -> {}
             preview != null -> togglePreview()
             active.marked.isNotEmpty() -> active.clearMarks()
@@ -353,7 +683,7 @@ class MainActivity : Activity(), PanelView.Host {
                 } else if (path.isNotEmpty()) {
                     panel.open(path)
                 } else {
-                    ask("Zadat cestu", panel.path, "Přejít") { panel.open(it.trimEnd('/').ifEmpty { "/" }) }
+                    askPath(panel)
                 }
             }
             .setView(row)
@@ -384,6 +714,8 @@ class MainActivity : Activity(), PanelView.Host {
             }
         }
     }
+
+    private fun askPath(panel: PanelView) = ask("Zadat cestu", panel.path, "Přejít") { panel.open(it.trimEnd('/').ifEmpty { "/" }) }
 
     private fun showHistory(panel: PanelView) {
         val visited = panel.history.others
@@ -436,6 +768,7 @@ class MainActivity : Activity(), PanelView.Host {
             .create()
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         dialog.show()
+        field.setOnEditorActionListener { _, _, _ -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
         field.requestFocus()
         val dot = initial.lastIndexOf('.')
         if (selectName && dot > 0) field.setSelection(0, dot) else field.selectAll()
@@ -464,19 +797,21 @@ class MainActivity : Activity(), PanelView.Host {
     @JvmName("runJobWithPaths")
     private fun runJob(title: String, job: String, paths: List<String>, target: String, option: String = "") {
         val sources = paths.toTypedArray()
-        jobs.start(title, { Core.run(job, sources, target, option, it) }) { answer ->
-            val errors = answer.drop(1)
-            when {
-                errors.isNotEmpty() -> {
-                    val shown = errors.take(50).joinToString("\n\n")
-                    val rest = if (errors.size > 50) "\n\n… a dalších ${errors.size - 50}" else ""
-                    showText(if (answer[0] == "1") "Zrušeno, s chybami" else "Hotovo s chybami", shown + rest)
-                }
-                answer[0] == "1" -> toast("Zrušeno")
-                else -> active.clearMarks()
+        jobs.start(title, { Core.run(job, sources, target, option, it) }) { showResult(it) }
+    }
+
+    private fun showResult(answer: List<String>) {
+        val errors = answer.drop(1)
+        when {
+            errors.isNotEmpty() -> {
+                val shown = errors.take(50).joinToString("\n\n")
+                val rest = if (errors.size > 50) "\n\n… a dalších ${errors.size - 50}" else ""
+                showText(if (answer[0] == "1") "Zrušeno, s chybami" else "Hotovo s chybami", shown + rest)
             }
-            refresh()
+            answer[0] == "1" -> toast("Zrušeno")
+            else -> active.clearMarks()
         }
+        windows.forEach { it.refresh() }
     }
 
     private fun copyOrMove(move: Boolean) {
@@ -490,10 +825,13 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
-    private fun delete() {
+    private fun delete(permanently: Boolean = false) {
         val entries = selection() ?: return
         val hasTrash = !isRemote(active.path) && !active.inArchive && !Trash.contains(active.path)
-        val forGood = CheckBox(this).apply { text = "Smazat natrvalo" }
+        val forGood = CheckBox(this).apply {
+            text = "Smazat natrvalo"
+            isChecked = permanently
+        }
         AlertDialog.Builder(this)
             .setTitle("Smazat ${title(entries)}?")
             .setMessage(
@@ -730,12 +1068,21 @@ class MainActivity : Activity(), PanelView.Host {
         }
     }
 
+    private fun viewIntent(path: String) = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(SharedFiles.uri(packageName, path), SharedFiles.typeOf(path))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+    private fun openWith() {
+        val entry = selection()?.singleOrNull()?.takeIf { !it.isDirectory } ?: return toast("Otevřít v aplikaci lze jeden soubor.")
+        withRealFile(active, entry) { startActivity(Intent.createChooser(viewIntent(it), "Otevřít „${entry.name}“")) }
+    }
+
+    /** Rights to the files are granted through it. */
+    private fun clipOf(uris: List<Uri>) = ClipData.newRawUri(null, uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+
     private fun openFile(path: String) {
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(SharedFiles.uri(packageName, path), SharedFiles.typeOf(path))
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
-            startActivity(intent)
+            startActivity(viewIntent(path))
         } catch (_: ActivityNotFoundException) {
             viewText(path)
         }
@@ -753,8 +1100,7 @@ class MainActivity : Activity(), PanelView.Host {
             Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         }
         intent.type = types.singleOrNull() ?: "*/*"
-        // Rights are granted through the clip data.
-        intent.clipData = ClipData.newRawUri(null, uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+        intent.clipData = clipOf(uris)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startActivity(Intent.createChooser(intent, "Sdílet ${title(entries)}"))
     }
@@ -795,18 +1141,34 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
-        val actions = mutableListOf<() -> Unit>()
-        var menu: Menu = popup.menu
+        fillMenu(popup.menu, false)
+        popup.show()
+    }
+
+    /** The menu of the mouse has also what the buttons at the bottom do. */
+    private fun fillMenu(root: Menu, ofMouse: Boolean) {
+        val chosen = active.selection().isNotEmpty()
+        var order = 0
+        var menu = root
         fun add(label: String, action: () -> Unit) {
-            menu.add(0, actions.size, actions.size, label)
-            actions.add(action)
+            menu.add(0, order, order++, label).setOnMenuItemClickListener {
+                action()
+                true
+            }
         }
         fun group(label: String, content: () -> Unit) {
-            menu = popup.menu.addSubMenu(0, -1, actions.size, label)
+            menu = root.addSubMenu(0, order, order++, label)
             content()
-            menu = popup.menu
+            menu = root
         }
-        if (active.marked.isNotEmpty()) {
+        if (ofMouse && chosen) {
+            active.current?.let { entry -> add("Otevřít") { onOpen(active, entry) } }
+            add("Kopírovat do…") { copyOrMove(false) }
+            add("Přesunout do…") { copyOrMove(true) }
+            add("Smazat") { delete() }
+        }
+        if (chosen) {
+            add("Otevřít v aplikaci") { openWith() }
             if (Trash.contains(active.path)) add("Vrátit z koše") { runJob("Vracení z koše", "restore", selection() ?: return@add, "") }
             add("Přejmenovat") { rename() }
             add("Zobrazit") { viewSelected() }
@@ -817,6 +1179,14 @@ class MainActivity : Activity(), PanelView.Host {
             add("Rozbalit") { unpack() }
             add("Atributy") { attributes() }
             add("Vlastnosti") { properties() }
+        }
+        group("Schránka") {
+            if (chosen) {
+                add("Kopírovat") { toClipboard(false) }
+                add("Vyjmout") { toClipboard(true) }
+            }
+            if (FileClipboard.paths.isNotEmpty()) add("Vložit") { paste() }
+            add("Kopírovat cestu") { copyPath() }
         }
         if (Trash.contains(active.path)) add("Vysypat koš") { emptyTrash(Trash.storageOf(active.path)) }
         group("Označování") {
@@ -838,30 +1208,23 @@ class MainActivity : Activity(), PanelView.Host {
         }
         group("Zobrazení") {
             add("Řazení: ${settings.sort.label}${if (settings.descending) " ↓" else " ↑"}") { chooseSort() }
-            add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") {
-                settings.hidden = !settings.hidden
-                refresh()
-            }
+            add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") { toggleHidden() }
             if (bothVisible) add(if (preview == null) "Náhled v druhém panelu" else "Zavřít náhled") { togglePreview() }
             add("Obnovit") { refresh(false) }
         }
         add("Cloudové účty") { cloud.show() }
         add("Servery a síťové disky") { servers.show() }
         group("Aplikace") {
+            add("Nové okno") { newWindow() }
+            add("Klávesy a myš") { showText("Klávesy a myš", SHORTCUTS) }
             add("Zkontrolovat aktualizace") { updates.check() }
             add(if (updates.automatic) "Nehledat nové verze automaticky" else "Hledat nové verze automaticky") {
                 updates.automatic = !updates.automatic
             }
             add("O aplikaci") {
-                showText("Salamander RS $version", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
+                showText("Salamander RS ${Core.version}", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
             }
         }
-        popup.setOnMenuItemClickListener {
-            // The groups only open.
-            actions.getOrNull(it.itemId)?.invoke()
-            it.itemId >= 0
-        }
-        popup.show()
     }
 
     private fun chooseSort() {
@@ -917,7 +1280,18 @@ class MainActivity : Activity(), PanelView.Host {
 
     // The result arrives through onResume, which follows.
 
+    private class Dragged(val panel: PanelView, val entries: List<Entry>, val inArchive: Boolean)
+
     private companion object {
+        /** All open windows of the application and what is being dragged between them; for the UI thread. */
+        val windows = mutableSetOf<MainActivity>()
+        var dragged: Dragged? = null
+
+        /** What a held key repeats. */
+        val REPEATED = setOf(
+            Command.CURSOR_UP, Command.CURSOR_DOWN, Command.PAGE_UP, Command.PAGE_DOWN, Command.MARK, Command.MARK_UP, Command.MARK_DOWN,
+        )
+
         /** The same as in src/textfile.rs; asked before a file is downloaded. */
         const val EDIT_LIMIT = 1024 * 1024L
 

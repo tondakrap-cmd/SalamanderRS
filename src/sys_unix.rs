@@ -13,6 +13,20 @@ fn c_path(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cesta obsahuje NUL"))
 }
 
+/// Locks the file, creating it, until the result is dropped; `None` when another process has it.
+#[cfg(feature = "gui")]
+pub fn try_lock(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+    {
+        return Ok(None);
+    }
+    // Some network filesystems have no locks; the settings are to be saved there too.
+    Ok(Some(file))
+}
+
 /// Calls a reentrant `get*_r` function with a growing buffer.
 fn with_buffer<T>(mut call: impl FnMut(&mut [libc::c_char]) -> (libc::c_int, Option<T>)) -> Option<T> {
     let mut buffer = vec![0 as libc::c_char; 4096];

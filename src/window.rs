@@ -879,7 +879,7 @@ fn add_column_toggle(
 
 /// Settings changed in the menu or the settings window are saved right away.
 fn save_settings(state: &WindowState) {
-    if let Err(error) = state.config.borrow().save() {
+    if let Err(error) = state.config.borrow_mut().save() {
         eprintln!("salamander-rs: nelze uložit nastavení: {error}");
     }
 }
@@ -1726,6 +1726,7 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
         WhichPanel::Left => "Levý panel — přejít na",
         WhichPanel::Right => "Pravý panel — přejít na",
     };
+    refresh_hotpaths(state);
     let hotpaths = state.config.borrow().hotpaths.clone();
     let weak_state = Rc::downgrade(state);
     let server_state = Rc::downgrade(state);
@@ -1993,7 +1994,7 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                 &state,
                 panel,
                 new_path,
-                "Přejmenovávám",
+                PathChange::Rename,
                 move || {
                     if !crate::portable::same_file(&old_path, &worker_new) {
                         ensure_free(&worker_new)?;
@@ -2211,7 +2212,6 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         let worker_path = new_path.clone();
         if file {
-            panel.show_despite_filter(&new_path);
             // The editor opens only after the file really exists.
             let edited = new_path.clone();
             run_path_mutation(
@@ -2219,7 +2219,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
                 &state,
                 panel,
                 new_path,
-                "Vytvářím soubor",
+                PathChange::NewFile,
                 move || {
                     ensure_free(&worker_path)?;
                     let created = fs::OpenOptions::new().write(true).create_new(true).open(&worker_path);
@@ -2238,13 +2238,12 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
                 || PathBuf::from(&name),
                 |component| PathBuf::from(component.as_os_str()),
             ));
-        panel.show_despite_filter(&focus);
         run_path_mutation(
             &window,
             &state,
             panel,
             focus,
-            "Vytvářím složku",
+            PathChange::NewDir,
             move || {
                 ensure_free(&worker_path)?;
                 fs::create_dir_all(&worker_path)
@@ -2376,23 +2375,53 @@ fn run_quietly<T: Send + 'static>(
     });
 }
 
+#[derive(Clone, Copy)]
+enum PathChange {
+    Rename,
+    NewFile,
+    NewDir,
+}
+
+impl PathChange {
+    fn verb(self) -> &'static str {
+        match self {
+            PathChange::Rename => "Přejmenovávám",
+            PathChange::NewFile => "Vytvářím soubor",
+            PathChange::NewDir => "Vytvářím složku",
+        }
+    }
+
+    /// Shows the changed path in the panel. A failure changes nothing there: without the filter
+    /// the marks it hides would become a part of the next operation.
+    fn finish(self, panel: &Panel, new_path: &Path, result: &Result<(), String>) {
+        if result.is_err() {
+            return;
+        }
+        match self {
+            // A filter stays for renaming one file after another.
+            PathChange::Rename => panel.reload_and_focus(new_path),
+            PathChange::NewFile | PathChange::NewDir => panel.reload_and_show(new_path),
+        }
+    }
+}
+
 /// Changes one path and places the cursor of the panel on `new_path`.
 fn run_path_mutation(
     window: &gtk::ApplicationWindow,
     state: &Rc<WindowState>,
     panel: Panel,
     new_path: PathBuf,
-    verb: &str,
+    change: PathChange,
     operation: impl FnOnce() -> Result<(), String> + Send + 'static,
     then: impl FnOnce(&gtk::ApplicationWindow) + 'static,
 ) {
-    let text = format!("{verb} {}…", wait::name(&new_path));
-    run_quietly(window, state, &text, operation, move |window, _, result| match result {
-        Ok(()) => {
-            panel.reload_and_focus(&new_path);
-            then(window);
+    let text = format!("{} {}…", change.verb(), wait::name(&new_path));
+    run_quietly(window, state, &text, operation, move |window, _, result| {
+        change.finish(&panel, &new_path, &result);
+        match result {
+            Ok(()) => then(window),
+            Err(error) => show_error(window, &error),
         }
-        Err(error) => show_error(window, &error),
     });
 }
 
@@ -3007,4 +3036,91 @@ fn show_error(window: &gtk::ApplicationWindow, message: &str) {
         .message(message)
         .build();
     dialog.show(Some(window));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handles events until `done`.
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The only test with widgets, because GTK stays with the thread that initialized it.
+    #[test]
+    fn panel_with_filter() {
+        if gtk::init().is_err() {
+            eprintln!("skipped: no display");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        for name in ["a.txt", "b.txt", "taken.pdf"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        let panel = Panel::new(Some(&root), None, false, false);
+        let shown = || panel.shown_names();
+        wait_for("directory", || shown().len() == 3);
+
+        // Operations take only what is listed.
+        panel.mark_all();
+        panel.set_filter("TXT");
+        assert_eq!(shown(), ["a.txt", "b.txt"]);
+        assert_eq!(panel.selected_or_cursor(), [root.join("a.txt"), root.join("b.txt")]);
+
+        // A failure keeps the filter and what is marked.
+        for change in [PathChange::NewFile, PathChange::NewDir, PathChange::Rename] {
+            change.finish(&panel, &root.join("taken.pdf"), &Err("existuje".to_owned()));
+            assert_eq!(panel.filter(), "TXT");
+            assert_eq!(panel.selected_or_cursor(), [root.join("a.txt"), root.join("b.txt")]);
+        }
+
+        // A new item is to be seen; the filter stays when it lists it, and after a rename.
+        fs::write(root.join("c.txt"), "").unwrap();
+        PathChange::NewFile.finish(&panel, &root.join("c.txt"), &Ok(()));
+        wait_for("c.txt", || shown().len() == 3);
+        fs::rename(root.join("c.txt"), root.join("c.md")).unwrap();
+        PathChange::Rename.finish(&panel, &root.join("c.md"), &Ok(()));
+        wait_for("rename", || shown().len() == 2);
+        assert_eq!(panel.filter(), "TXT");
+        panel.clear_marks();
+        fs::create_dir(root.join("new")).unwrap();
+        PathChange::NewDir.finish(&panel, &root.join("new"), &Ok(()));
+        wait_for("new", || panel.cursor_path() == Some(root.join("new")));
+        assert_eq!(panel.filter(), "");
+        assert_eq!(shown().len(), 5);
+
+        // The filter does not follow to another directory.
+        panel.set_filter("new");
+        panel.navigate(&root.join("new"));
+        wait_for("another directory", || panel.dir() == root.join("new"));
+        assert_eq!(panel.filter(), "");
+
+        // A hot path saved inside an archive leads back there.
+        let packed_path = root.join("a.zip");
+        fs::create_dir_all(root.join("new/docs")).unwrap();
+        fs::write(root.join("new/docs/inside.txt"), "x").unwrap();
+        let packed = archive::create(
+            &packed_path,
+            archive::PackFormat::Zip,
+            &[root.join("new/docs")],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(packed.errors.is_empty(), "{:?}", packed.errors);
+        panel.navigate(&packed_path.join("docs"));
+        wait_for("archive", || shown() == ["inside.txt"]);
+        let target = panel.hotpath_target().unwrap();
+        assert_eq!(target, packed_path.join("docs"));
+        panel.navigate(&root);
+        wait_for("back", || panel.dir() == root && panel.archive().is_none());
+        panel.navigate(&target);
+        wait_for("archive again", || shown() == ["inside.txt"]);
+    }
 }

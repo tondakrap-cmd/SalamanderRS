@@ -30,6 +30,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use crate::cloud;
 use crate::portable::wide;
 
+/// Locks the file, creating it, until the result is dropped; `None` when another process has it.
+pub fn try_lock(path: &Path) -> io::Result<Option<std::fs::File>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn user_name(_uid: u32) -> Option<String> {
     None
 }

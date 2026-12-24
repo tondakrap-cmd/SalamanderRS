@@ -509,13 +509,14 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let mut star: Option<usize> = None;
     let mut resume = 0;
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        // First, because the text may have an asterisk too.
+        if p < pattern.len() && pattern[p] == '*' {
             star = Some(p);
             resume = t;
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
         } else if let Some(star) = star {
             p = star + 1;
             resume += 1;
@@ -754,6 +755,10 @@ mod tests {
         assert!(wildcard_match("*", ""));
         assert!(!wildcard_match("?", ""));
         assert!(wildcard_match("*a*b*", "xxaxxbxx"));
+        // An asterisk in the name.
+        assert!(wildcard_match("*.txt", "*copy.txt"));
+        assert!(wildcard_match("*", "***abc"));
+        assert!(wildcard_match("a*c", "a*bc"));
 
         let mask = Mask::parse("*.RS; *.toml | main*");
         assert!(mask.matches("lib.rs"));

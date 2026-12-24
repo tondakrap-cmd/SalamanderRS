@@ -37,10 +37,12 @@ mod imp {
 
     /// Both metadata describe the same file (hard links, or one name in different case).
     pub fn same_file(left: &Path, right: &Path) -> bool {
-        match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-            _ => false,
-        }
+        matches!((file_identity(left), file_identity(right)), (Ok(left), Ok(right)) if left == right)
+    }
+
+    /// The volume and the file on it.
+    pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+        fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
     }
 
     pub fn canonicalize(path: &Path) -> io::Result<std::path::PathBuf> {
@@ -223,7 +225,8 @@ mod imp {
         })
     }
 
-    fn file_identity(path: &Path) -> io::Result<(u32, u64)> {
+    /// The volume and the file on it; the latter is 0 where the file system does not tell.
+    pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
         let file = OpenOptions::new()
             .access_mode(0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -233,7 +236,7 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok((
-            info.dwVolumeSerialNumber,
+            u64::from(info.dwVolumeSerialNumber),
             u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
         ))
     }

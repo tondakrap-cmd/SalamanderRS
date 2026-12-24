@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::http::{Header, Request};
 use super::oauth::{check, Session};
 use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
-use super::{Control, Error, Item, ItemKind, Result, Service, Stored};
+use super::{Control, Error, Item, ItemKind, Result, Service, Stored, CHANGED};
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
 const OWN_TYPES: &str = "application/vnd.google-apps.";
@@ -176,6 +176,18 @@ impl Google {
         self.find(path, cancel)?.ok_or_else(missing)
     }
 
+    fn version_of(&self, node: &Node, cancel: &AtomicBool) -> Result<String> {
+        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("modifiedTime,size,trashed"));
+        let file = self.session.json(Request::new("GET", url), cancel)?;
+        if file["trashed"] == true {
+            return Err(missing());
+        }
+        match file["modifiedTime"].as_str() {
+            Some(modified) => Ok(format!("{modified} {}", file["size"].as_str().unwrap_or_default())),
+            None => other("služba poslala nečekanou odpověď"),
+        }
+    }
+
     fn change(&self, method: &'static str, url: String, body: &Value, cancel: &AtomicBool) -> Result<super::http::Response> {
         let body = body.to_string();
         let mut request = Request::new(method, url);
@@ -213,7 +225,8 @@ impl Service for Google {
         if let Some(time) = modified {
             about["modifiedTime"] = json!(time);
         }
-        let existing = self.find(path, control.cancel)?;
+        // The service itself would create another file with the same name, so no cache here.
+        let existing = self.children(parent, true, control.cancel)?.iter().find(|node| node.item.name == name).cloned();
         let (method, url) = match existing {
             Some(_) if !replace => return other("cíl již existuje"),
             Some(node) if node.item.kind != ItemKind::File => return other("cíl není soubor"),
@@ -269,11 +282,21 @@ impl Service for Google {
         Ok(())
     }
 
-    fn delete(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
+        self.version_of(&self.need(path, cancel)?, cancel)
+    }
+
+    fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()> {
         if path == "/" {
             return other("celé úložiště nelze smazat");
         }
         let node = self.need(path, cancel)?;
+        // The service has no conditional requests.
+        if let Some(version) = version {
+            if self.version_of(&node, cancel)? != version {
+                return other(CHANGED);
+            }
+        }
         let url = format!("{}/files/{}?fields=id", self.base, encode(&node.id));
         self.change("PATCH", url, &json!({ "trashed": true }), cancel)?;
         self.changed(path);

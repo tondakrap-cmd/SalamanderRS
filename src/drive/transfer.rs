@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
 use crate::archive::{self, JobResult};
@@ -62,6 +62,7 @@ fn disk_error(error: io::Error) -> Error {
     Error::Other(match error.kind() {
         io::ErrorKind::PermissionDenied => "přístup odepřen".to_owned(),
         io::ErrorKind::NotFound => "neexistuje".to_owned(),
+        io::ErrorKind::AlreadyExists => "cíl již existuje".to_owned(),
         _ => error.to_string(),
     })
 }
@@ -85,6 +86,20 @@ fn disk_item(path: &Path) -> Result<Option<Item>> {
         size: metadata.len(),
         modified: None,
     }))
+}
+
+/// Tells whether a file is still the one that was transferred.
+#[derive(Eq, PartialEq)]
+enum Version {
+    /// Identity of the file, its size and time of modification.
+    Disk((u64, u64), u64, Option<SystemTime>),
+    Cloud(String),
+}
+
+fn disk_version(path: &Path) -> Result<Version> {
+    let metadata = fs::symlink_metadata(path).map_err(disk_error)?;
+    let identity = portable::file_identity(path).map_err(disk_error)?;
+    Ok(Version::Disk(identity, metadata.len(), metadata.modified().ok()))
 }
 
 /// What is in the target directory, asked for once instead of for every file.
@@ -240,11 +255,12 @@ impl Job<'_> {
                 if present.is_some() && !self.replace(source, target)? {
                     return Ok(false);
                 }
+                let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
-                self.result.done += 1;
-                if self.moving {
-                    self.delete_source(source, false)?;
+                if let Some(version) = version {
+                    self.delete_source(source, &version)?;
                 }
+                self.result.done += 1;
                 Ok(true)
             }
         }
@@ -263,21 +279,40 @@ impl Job<'_> {
         for child in children {
             complete &= self.transfer(&source.join(&child.name), &child, target, existing.as_ref())?;
         }
-        self.result.done += 1;
         if self.moving && complete {
-            self.delete_source(source, true)?;
+            self.delete_source_directory(source)?;
         }
+        self.result.done += 1;
         Ok(complete)
     }
 
-    /// Removes what was moved.
-    fn delete_source(&mut self, source: &End, directory: bool) -> Result<()> {
+    fn version(&self, source: &End) -> Result<Version> {
         match source {
-            // Fails when something has been added meanwhile, which must not be lost.
-            End::Disk(path) if directory => fs::remove_dir(path).map_err(disk_error),
-            End::Disk(path) => fs::remove_file(path).map_err(disk_error),
-            // Everything can be taken back from the trash of the service.
-            End::Cloud(service, place) => service.delete(&place.path, self.cancel),
+            End::Disk(path) => disk_version(path),
+            End::Cloud(service, place) => service.version(&place.path, self.cancel).map(Version::Cloud),
+        }
+    }
+
+    /// Removes a file that was moved, unless it has changed since it had `version`.
+    fn delete_source(&self, source: &End, version: &Version) -> Result<()> {
+        match (source, version) {
+            (End::Cloud(service, place), Version::Cloud(version)) => service.delete(&place.path, Some(version), self.cancel),
+            (End::Disk(path), version) if disk_version(path)? == *version => fs::remove_file(path).map_err(disk_error),
+            _ => super::other(super::CHANGED),
+        }
+    }
+
+    /// Removes a directory whose content was moved, unless something has been added meanwhile.
+    fn delete_source_directory(&self, source: &End) -> Result<()> {
+        match source {
+            End::Disk(path) => fs::remove_dir(path).map_err(disk_error),
+            End::Cloud(service, place) => {
+                let version = service.version(&place.path, self.cancel)?;
+                if !service.list(&place.path, self.cancel)?.is_empty() {
+                    return super::other("do složky mezitím něco přibylo, proto zůstala na místě");
+                }
+                service.delete(&place.path, Some(&version), self.cancel)
+            }
         }
     }
 
@@ -298,7 +333,15 @@ impl Job<'_> {
                     if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
                         let _ = crate::sys::set_times(&part, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
                     }
-                    fs::rename(&part, path).map_err(disk_error)
+                    if !replace {
+                        reserve(path)?;
+                    }
+                    fs::rename(&part, path).map_err(|error| {
+                        if !replace {
+                            let _ = fs::remove_file(path);
+                        }
+                        disk_error(error)
+                    })
                 });
                 if finished.is_err() {
                     let _ = fs::remove_file(&part);
@@ -328,6 +371,13 @@ impl Job<'_> {
         self.result.cancelled |= result.is_err();
         self.result
     }
+}
+
+/// Creates the empty file `path`, which only then may be replaced by a downloaded one. Fails when
+/// something has appeared there meanwhile. Shared storage of Android can neither rename without
+/// replacing nor make hard links.
+fn reserve(path: &Path) -> Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop).map_err(disk_error)
 }
 
 /// An unused hidden name in the directory of `target`.
@@ -386,7 +436,7 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
             job.check_cancel()?;
             job.listener.progress(&path.to_string_lossy(), 0, 0);
             let deleted = match End::new(drives, path) {
-                Ok(End::Cloud(service, place)) => service.delete(&place.path, cancel),
+                Ok(End::Cloud(service, place)) => service.delete(&place.path, None, cancel),
                 Ok(End::Disk(_)) => super::other("není v cloudu"),
                 Err(error) => Err(error),
             };

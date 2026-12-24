@@ -50,6 +50,9 @@ fn other<T>(message: &str) -> Result<T> {
     Err(Error::Other(message.to_owned()))
 }
 
+/// Why something was not deleted after it had been moved.
+const CHANGED: &str = "zdroj se během přesunu změnil, proto zůstal na místě";
+
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
@@ -234,8 +237,11 @@ pub trait Service: Send + Sync {
     /// Without `replace` an existing file is left alone and an error returned.
     fn upload(&self, source: &Path, path: &str, replace: bool, control: &mut Control) -> Result<()>;
     fn create_directory(&self, path: &str, cancel: &AtomicBool) -> Result<()>;
-    /// Moves a file or a whole directory to the trash of the service.
-    fn delete(&self, path: &str, cancel: &AtomicBool) -> Result<()>;
+    /// Changes with every change of the item; asks the service, not a cache.
+    fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String>;
+    /// Moves a file or a whole directory to the trash of the service. With `version`, an item
+    /// that has another one by now is left alone and an error returned.
+    fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()>;
     /// Renames or moves; never replaces anything.
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()>;
     /// Free and total bytes; `None` when the service does not limit them.
@@ -396,27 +402,39 @@ impl Drives {
         if taken {
             return other("Účet s tímto názvem už existuje.");
         }
-        match at {
-            Some(at) => {
-                let entry = &mut entries[at];
-                account.user.clone_from(&entry.account.user);
-                // Tokens belong to the application that got them.
-                let same = |a: &Account, b: &Account| (&a.client_id, &a.client_secret, &a.tenant) == (&b.client_id, &b.client_secret, &b.tenant);
-                if !same(&entry.account, &account) {
-                    entry.tokens = Tokens::default();
-                }
-                entry.service = None;
-                entry.account = account;
-            }
-            None => entries.push(Entry::new(account, Tokens::default())),
+        // What cannot be stored must not stay in memory either.
+        let Some(at) = at else {
+            entries.push(Entry::new(account, Tokens::default()));
+            return self.save(&entries).inspect_err(|_| drop(entries.pop()));
+        };
+        let entry = &mut entries[at];
+        let before = (entry.account.clone(), entry.tokens.clone());
+        account.user.clone_from(&entry.account.user);
+        // Tokens belong to the application that got them.
+        let same = |a: &Account, b: &Account| (&a.client_id, &a.client_secret, &a.tenant) == (&b.client_id, &b.client_secret, &b.tenant);
+        if !same(&entry.account, &account) {
+            entry.tokens = Tokens::default();
         }
-        self.save(&entries)
+        entry.service = None;
+        entry.account = account;
+        let saved = self.save(&entries);
+        if saved.is_err() {
+            (entries[at].account, entries[at].tokens) = before;
+        }
+        saved
     }
 
     pub fn remove(&self, kind: Kind, name: &str) -> Result<()> {
         let mut entries = self.entries();
-        entries.retain(|entry| entry.account.kind != kind || entry.account.name != name);
-        self.save(&entries)
+        let Some(at) = entries.iter().position(|entry| entry.account.kind == kind && entry.account.name == name) else {
+            return Ok(());
+        };
+        let removed = entries.remove(at);
+        let saved = self.save(&entries);
+        if saved.is_err() {
+            entries.insert(at, removed);
+        }
+        saved
     }
 
     /// Returns the address to open in the browser; [`Drives::finish_sign_in`] then waits for it.

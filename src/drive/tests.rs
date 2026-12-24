@@ -49,6 +49,8 @@ struct State {
     unfinished: bool,
     /// Answers with another identity of the drive each time.
     many_drives: bool,
+    /// Of the current request.
+    if_match: Option<String>,
 }
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
@@ -117,6 +119,7 @@ impl State {
             return (429, vec![("Retry-After", "1".to_owned())], Vec::new());
         }
         let body: Value = if path.ends_with("/content") { Value::Null } else { serde_json::from_slice(body).unwrap_or_default() };
+        self.if_match = headers.get("if-match").cloned();
         if let Some(path) = path.strip_prefix("/graph") {
             self.graph(method, path, &form(query), &body)
         } else if let Some(path) = path.strip_prefix("/upload/drive") {
@@ -186,8 +189,12 @@ impl State {
         format!("drive{}", if self.many_drives { self.counter } else { 0 })
     }
 
+    fn etag(file: &File) -> String {
+        format!("\"{},{}\"", file.modified, file.data.len())
+    }
+
     fn graph_item(file: &File) -> Value {
-        let mut item = json!({ "name": file.name, "size": file.data.len(), "fileSystemInfo": { "lastModifiedDateTime": file.modified } });
+        let mut item = json!({ "name": file.name, "eTag": State::etag(file), "size": file.data.len(), "fileSystemInfo": { "lastModifiedDateTime": file.modified } });
         item[if file.mime == DIRECTORY { "folder" } else { "file" }] = json!({});
         item
     }
@@ -257,6 +264,9 @@ impl State {
             (_, "") => {
                 let Some(at) = found.and_then(|id| self.at(&id)) else { return refusal(404, "itemNotFound") };
                 if method == "DELETE" {
+                    if self.if_match.as_ref().is_some_and(|wanted| *wanted != State::etag(&self.files[at])) {
+                        return refusal(412, "preconditionFailed");
+                    }
                     self.files[at].trashed = true;
                     return (204, Vec::new(), Vec::new());
                 }
@@ -316,6 +326,9 @@ impl State {
         let file = &mut self.files[at];
         match (method, facet) {
             ("GET", "export") => (200, Vec::new(), format!("exported {}", query["mimeType"]).into_bytes()),
+            ("GET", _) if query.contains_key("fields") => {
+                answer(200, json!({ "modifiedTime": file.modified, "size": file.data.len().to_string(), "trashed": false }))
+            }
             ("GET", _) => (200, Vec::new(), file.data.clone()),
             _ => {
                 if let Some(name) = body["name"].as_str() {
@@ -479,6 +492,19 @@ impl Listener for Script {
     }
 }
 
+/// Runs something during a transfer.
+struct Meanwhile<F: FnMut(&str, u64)>(F);
+
+impl<F: FnMut(&str, u64)> Listener for Meanwhile<F> {
+    fn progress(&mut self, path: &str, done: u64, _total: u64) {
+        (self.0)(path, done);
+    }
+
+    fn conflict(&mut self, _source: &str, _target: &str) -> ConflictAction {
+        panic!("no conflict was expected")
+    }
+}
+
 struct Test {
     fake: Fake,
     drives: Arc<Drives>,
@@ -510,6 +536,13 @@ impl Test {
         let result = transfer::run(&self.drives, moving, sources, target, &cancel, &mut script);
         assert!(!result.cancelled);
         (result, script.conflicts)
+    }
+
+    /// Moves one item while `body` runs with each progress; returns the only error.
+    fn disturbed(&self, source: PathBuf, target: &Path, body: impl FnMut(&str, u64)) -> String {
+        let result = transfer::run(&self.drives, true, &[source], target, &AtomicBool::new(false), &mut Meanwhile(body));
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        result.errors[0].error.clone()
     }
 
     fn ok(&self, moving: bool, sources: &[PathBuf], target: &Path) {
@@ -619,7 +652,7 @@ impl Test {
         assert!(result.errors.is_empty());
         assert!(self.names("/").is_empty());
         assert!(service.list("/tree", &cancel).is_err());
-        assert!(service.delete("/", &cancel).is_err());
+        assert!(service.delete("/", None, &cancel).is_err());
     }
 }
 
@@ -831,4 +864,134 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
         test.ok(true, &[test.cloud("/file")], &target.join("other"));
         assert_eq!((test.names("/"), test.read("/other/file")), (vec!["other".to_owned()], "data".to_owned()));
     }
+}
+
+#[test]
+fn moved_file_changed_meanwhile_stays() {
+    for kind in Kind::ALL {
+        let test = Test::new(kind);
+        let left = test.dir("left");
+        let (file, other) = (left.join("file"), left.join("other"));
+        fs::write(&file, vec![1; 9 * 1024 * 1024]).unwrap();
+        let mut appended = false;
+        let error = test.disturbed(file.clone(), &test.cloud(""), |_, done| {
+            if done > 0 && !std::mem::replace(&mut appended, true) {
+                fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"new").unwrap();
+            }
+        });
+        assert!(error.contains("změnil"), "{error}");
+        assert_eq!(fs::metadata(&file).unwrap().len(), 9 * 1024 * 1024 + 3);
+
+        // Another file under the same name, with the same size and time.
+        let (first, second) = (left.join("first"), left.join("second"));
+        let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for (path, data) in [(&first, "old"), (&other, "new")] {
+            fs::write(path, data).unwrap();
+            crate::sys::set_times(path, None, Some(time)).unwrap();
+        }
+        let error = test.disturbed(first.clone(), &test.cloud(""), |_, done| {
+            if done > 0 && other.exists() {
+                fs::rename(&first, &second).unwrap();
+                fs::rename(&other, &first).unwrap();
+            }
+        });
+        assert!(error.contains("změnil"), "{error}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new");
+
+        // The same in the cloud.
+        let down = test.dir("down");
+        let mut calls = 0;
+        let error = test.disturbed(test.cloud("/first"), &down, |_, _| {
+            calls += 1;
+            if calls == 2 {
+                let mut state = test.fake.state();
+                let file = state.files.iter_mut().find(|file| file.name == "first").unwrap();
+                file.data = b"newer".to_vec();
+                file.modified = "2025-01-01T00:00:00Z".to_owned();
+            }
+        });
+        assert!(error.contains("změnil"), "{error}");
+        assert!(test.names("/").contains(&"first".to_owned()));
+    }
+}
+
+#[test]
+fn moved_directory_with_new_content_stays() {
+    for kind in Kind::ALL {
+        let test = Test::new(kind);
+        let left = test.dir("left/dir");
+        fs::write(left.join("old.txt"), "old").unwrap();
+        test.ok(false, &[left], &test.cloud(""));
+        let mut added = false;
+        let error = test.disturbed(test.cloud("/dir"), &test.dir("down"), |path, _| {
+            if path.ends_with("old.txt") && !std::mem::replace(&mut added, true) {
+                let mut state = test.fake.state();
+                let parent = state.files.iter().find(|file| file.name == "dir").unwrap().id.clone();
+                state.add(File { name: "new.txt".into(), parent, data: b"new".to_vec(), ..File::default() });
+            }
+        });
+        assert!(error.contains("přibylo"), "{error}");
+        assert_eq!(test.names("/dir"), ["new.txt"]);
+        assert_eq!(fs::read_to_string(test.dir("down").join("dir/old.txt")).unwrap(), "old");
+    }
+}
+
+#[test]
+fn downloaded_file_does_not_replace_a_new_one() {
+    for kind in Kind::ALL {
+        let test = Test::new(kind);
+        let file = test.dir("left").join("a.txt");
+        fs::write(&file, "from cloud").unwrap();
+        test.ok(false, &[file], &test.cloud(""));
+        let down = test.dir("down");
+        let mut calls = 0;
+        let error = test.disturbed(test.cloud("/a.txt"), &down, |_, _| {
+            calls += 1;
+            if calls == 2 {
+                fs::write(down.join("a.txt"), "local").unwrap();
+            }
+        });
+        assert_eq!(error, "cíl již existuje");
+        assert_eq!(fs::read_to_string(down.join("a.txt")).unwrap(), "local");
+        assert_eq!(fs::read_dir(&down).unwrap().count(), 1, "a temporary file was left");
+        assert_eq!(test.names("/"), ["a.txt"]);
+    }
+}
+
+#[test]
+fn new_file_is_not_created_twice() {
+    let test = Test::new(Kind::GoogleDrive);
+    assert!(test.names("/").is_empty());
+    test.fake.state().add(File { name: "a.txt".into(), parent: "root".into(), mime: "text/plain".into(), ..File::default() });
+    let empty = test.dir("left").join("empty");
+    fs::write(&empty, "").unwrap();
+    let cancel = AtomicBool::new(false);
+    let created = test.service().upload(&empty, "/a.txt", false, &mut Control { cancel: &cancel, progress: &mut |_| {} });
+    assert_eq!(created, Err(Error::Other("cíl již existuje".to_owned())));
+    assert_eq!(test.names("/"), ["a.txt"]);
+}
+
+#[test]
+fn accounts_that_cannot_be_stored_are_not_kept() {
+    let (fake, temp) = (Fake::start(), tempfile::tempdir().unwrap());
+    let file = temp.path().join("accounts");
+    let drives = Drives::load(file.clone(), Arc::new(Curl), Box::new(Reversed), fake.endpoints());
+    let new = account(Kind::OneDrive, "Práce");
+    // A file cannot replace a directory.
+    fs::create_dir_all(file.join("x")).unwrap();
+    assert!(drives.put(None, new.clone()).is_err());
+    assert!(drives.accounts().is_empty());
+    fs::remove_dir_all(&file).unwrap();
+    drives.put(None, new.clone()).unwrap();
+
+    let stored = drives.accounts();
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(file.join("x")).unwrap();
+    assert!(drives.put(Some("Práce"), account(Kind::OneDrive, "Doma")).is_err());
+    assert!(drives.remove(Kind::OneDrive, "Práce").is_err());
+    assert_eq!(drives.accounts(), stored);
+    fs::remove_dir_all(&file).unwrap();
+    drives.put(Some("Práce"), account(Kind::OneDrive, "Doma")).unwrap();
+    drives.remove(Kind::OneDrive, "Doma").unwrap();
+    assert!(drives.accounts().is_empty());
 }

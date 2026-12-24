@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::http::Request;
 use super::oauth::{check, Session};
 use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
-use super::{Control, Error, Item, ItemKind, Result, Service, Stored};
+use super::{Control, Error, Item, ItemKind, Result, Service, Stored, CHANGED};
 
 const FIELDS: &str = "$select=name,size,folder,file,package,lastModifiedDateTime,fileSystemInfo";
 /// Has to be a multiple of 320 KiB.
@@ -139,11 +139,24 @@ impl Service for Graph {
         self.change("POST", self.url(parent, "children"), &body, cancel).map(drop)
     }
 
-    fn delete(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+    fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
+        let item = self.session.json(Request::new("GET", format!("{}?$select=eTag", self.url(path, ""))), cancel)?;
+        match item["eTag"].as_str().or_else(|| item["@odata.etag"].as_str()) {
+            Some(version) => Ok(version.to_owned()),
+            None => other("služba poslala nečekanou odpověď"),
+        }
+    }
+
+    fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()> {
         if path == "/" {
             return other("celé úložiště nelze smazat");
         }
-        self.session.json(Request::new("DELETE", self.url(path, "")), cancel).map(drop)
+        let mut request = Request::new("DELETE", self.url(path, ""));
+        request.headers.extend(version.map(|version| ("If-Match", version.to_owned())));
+        match self.session.json(request, cancel) {
+            Err(Error::Status(412, _)) => other(CHANGED),
+            result => result.map(drop),
+        }
     }
 
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()> {

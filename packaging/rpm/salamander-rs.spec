@@ -54,6 +54,11 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Thu Dec 24 2026 Salamander RS contributors - 0.9.0-1
+- Filter of names in the active panel next to the menu (Ctrl+F)
+- Hot paths are opened, saved and removed under a star in the heading of each panel
+- Instances of the program no longer lose hot paths of each other
+
 * Wed Dec 23 2026 Salamander RS contributors - 0.8.0-1
 - New versions are found on GitHub and installed from the application
 

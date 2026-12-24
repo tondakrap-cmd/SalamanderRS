@@ -18,6 +18,8 @@ mod portable;
 mod rename;
 mod search;
 #[cfg(any(target_os = "android", test))]
+mod textfile;
+#[cfg(any(target_os = "android", test))]
 mod trashcan;
 mod treemap;
 #[cfg_attr(unix, path = "sys_unix.rs")]
@@ -36,7 +38,7 @@ mod mobile;
 mod app;
 #[cfg(feature = "gui")]
 mod archive_ui;
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", target_os = "android", test))]
 mod attrs;
 #[cfg(feature = "gui")]
 mod clipboard;
@@ -70,7 +72,7 @@ mod sync;
 mod sync_ui;
 #[cfg(feature = "gui")]
 mod terminal;
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", target_os = "android", test))]
 mod text;
 #[cfg(feature = "gui")]
 mod tree;

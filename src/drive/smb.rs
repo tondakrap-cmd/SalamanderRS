@@ -14,7 +14,7 @@ use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileInfo, FileTimes, ListOpt
 
 use super::servers::{Question, Server, ServerDrive, Servers};
 use super::ssh::runtime;
-use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
+use super::{NO_MODE, join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
 use crate::remote::log::log;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -599,6 +599,19 @@ impl Service for Remote {
             }
             result => Ok(result?),
         }
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        if mode.is_some() {
+            return other(NO_MODE);
+        }
+        let Some(time) = modified else { return Ok(()) };
+        let Some(modified) = u64::try_from(time).ok().and_then(|time| UNIX_EPOCH.checked_add(Duration::from_secs(time))) else {
+            return other("datum před rokem 1970 nastavit nejde");
+        };
+        Ok(self.change("SETTIME", path, cancel, |mut connection, tree| async move {
+            tree.set_times(&mut connection, inner(path), FileTimes::new().set_modified(modified)).await
+        })?)
     }
 
     fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {

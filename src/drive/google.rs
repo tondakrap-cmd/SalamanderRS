@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::http::{Header, Request};
 use super::oauth::{check, Session};
-use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
+use super::{format_time, NO_MODE, clean_name, encode, other, parse_time, send_parts, source_info, split};
 use super::{Control, Error, Item, ItemKind, Result, Service, Stored, CHANGED};
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
@@ -320,6 +320,17 @@ impl Service for Google {
         self.change("PATCH", url, &json!({ "name": name.strip_suffix(extension).unwrap_or(name) }), cancel)?;
         self.changed(from);
         self.changed(to);
+        Ok(())
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        if mode.is_some() {
+            return other(NO_MODE);
+        }
+        let Some(modified) = modified.and_then(format_time) else { return Ok(()) };
+        let url = format!("{}/files/{}?fields=id", self.base, encode(&self.need(path, cancel)?.id));
+        self.change("PATCH", url, &json!({ "modifiedTime": modified }), cancel)?;
+        self.changed(path);
         Ok(())
     }
 

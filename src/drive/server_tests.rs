@@ -17,6 +17,7 @@ use super::servers::{Answer, AuthMethod, Prompts, Question, Server};
 use super::http::Curl;
 use super::tests::Reversed;
 use super::*;
+use crate::attrs::{AttrChange, ModeChange};
 use crate::archive::JobResult;
 use crate::ops::ConflictAction;
 
@@ -687,4 +688,37 @@ fn copies_inside_servers_keep_permissions() {
     set("copy/private/secret", 0o640);
     world.run(false, &[world.remote("private/secret")], &world.remote("copy/private"));
     assert_eq!(mode("copy/private/secret"), 0o640);
+}
+
+#[test]
+fn changes_attributes_of_whole_trees() {
+    let Some(world) = World::connected() else { return };
+    let root = world.root();
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    for (name, mode) in [("dir/run", 0o755), ("dir/sub/text", 0o644), ("outside", 0o644)] {
+        fs::write(root.join(name), "").unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    symlink("../outside", root.join("dir/link")).unwrap();
+    let change = |mode: u32, recursive| AttrChange {
+        mode: Some(ModeChange { set: mode, clear: 0o777, exec_only_dirs: recursive }),
+        modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+        recursive,
+        ..AttrChange::default()
+    };
+    let sources = [world.remote("dir")];
+    let result = transfer::set_attributes(&world.drives, &sources, &change(0o750, true), &NO, &mut Overwrite);
+    assert_eq!(errors(&result), Vec::<String>::new());
+    let mode = |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+    assert_eq!([mode("dir"), mode("dir/sub"), mode("dir/run"), mode("dir/sub/text"), mode("outside")], [0o750, 0o750, 0o750, 0o640, 0o644]);
+    let time = |name: &str| fs::metadata(root.join(name)).unwrap().modified().unwrap();
+    assert_eq!(time("dir/sub/text"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    assert_eq!(time("dir/sub"), time("dir/sub/text"));
+    // Inside first, otherwise it could not be reached any more.
+    let result = transfer::set_attributes(&world.drives, &sources, &change(0, true), &NO, &mut Overwrite);
+    assert_eq!(errors(&result), Vec::<String>::new());
+    assert_eq!(mode("dir"), 0);
+    fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mode("dir/run"), 0);
+    fs::set_permissions(root.join("dir/sub"), fs::Permissions::from_mode(0o700)).unwrap();
 }

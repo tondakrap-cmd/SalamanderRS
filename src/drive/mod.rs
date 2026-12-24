@@ -86,6 +86,8 @@ fn parse_time(text: &Value) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(text.as_str()?).ok().map(|time| time.timestamp())
 }
 
+const NO_MODE: &str = "toto úložiště přístupová práva nemá";
+
 fn format_time(seconds: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(seconds, 0).map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
@@ -287,6 +289,8 @@ pub trait Service: Send + Sync {
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()>;
     /// Renames or moves; never replaces anything.
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()>;
+    /// Sets the permissions, where the drive has them, and the time of the last change.
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()>;
     /// Free and total bytes for `path`; `None` when the service does not limit them.
     fn space(&self, path: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>>;
     /// E-mail of the signed-in user.

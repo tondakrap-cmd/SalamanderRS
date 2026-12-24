@@ -367,6 +367,9 @@ impl State {
                 if let Some(name) = body["name"].as_str() {
                     file.name = name.to_owned();
                 }
+                if let Some(time) = body["modifiedTime"].as_str() {
+                    file.modified = time.to_owned();
+                }
                 file.version += 1;
                 file.trashed = body["trashed"] == true;
                 if let Some(parent) = query.get("addParents") {
@@ -726,6 +729,20 @@ fn google_drive_scenario() {
     assert_eq!(test.drives.accounts()[1].0.user, "user@gmail.com");
     test.scenario(9 * 1024 * 1024);
     assert!(test.fake.state().files.iter().all(|file| file.trashed || file.parent != "root"));
+}
+
+#[test]
+fn sets_times_in_the_cloud() {
+    for kind in Kind::CLOUD {
+        let test = Test::new(kind);
+        let file = test.dir("times").join("a");
+        fs::write(&file, "a").unwrap();
+        test.ok(false, &[file], &test.cloud(""));
+        let (service, cancel) = (test.service(), AtomicBool::new(false));
+        service.set_attributes("/a", None, Some(1_000_000_000), &cancel).unwrap();
+        assert_eq!(service.stat("/a", &cancel).unwrap().unwrap().modified, Some(1_000_000_000));
+        assert!(service.set_attributes("/a", Some(0o600), None, &cancel).is_err());
+    }
 }
 
 #[test]

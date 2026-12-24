@@ -1,0 +1,144 @@
+package cz.k4.salamander
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Typeface
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Toast
+import java.io.File
+
+/**
+ * A simple editor of text files. `path` is a file in the device; for a file on a remote drive its
+ * downloaded copy, `target` then is where it came from and `version` the one downloaded. `saved`
+ * is called after each saving.
+ */
+class Editor(
+    activity: Activity,
+    private val waiting: Waiting,
+    private val jobs: JobRunner,
+    private val path: String,
+    private val target: String,
+    private var version: String,
+    private val saved: () -> Unit,
+) : FullScreen(activity, nameOf(target)) {
+    private val isCopy = path != target
+    private var format = ""
+    private var stored = ""
+    private val field = EditText(activity).apply {
+        typeface = Typeface.MONOSPACE
+        textSize = 13f
+        gravity = Gravity.TOP or Gravity.START
+        background = null
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+    }
+    private val saveButton = button("Uložit") { save() }
+
+    val isModified get() = field.text.toString() != stored
+
+    init {
+        button("Zavřít") { close() }
+        body.addView(field, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
+        setCanceledOnTouchOutside(false)
+        window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(text: Editable?) = showState()
+        })
+        setOnDismissListener { if (isCopy) File(path).parentFile?.deleteRecursively() }
+    }
+
+    fun open() = waiting.run("Otevírám ${nameOf(path)}…", true, { Core.openText(path).split('\u0000') }) { (error, read, how, text) ->
+        if (error.isNotEmpty()) {
+            Toast.makeText(activity, "${nameOf(target)}: $error", Toast.LENGTH_LONG).show()
+            return@run
+        }
+        if (!isCopy) version = read
+        format = how
+        stored = text
+        field.setText(text)
+        field.setSelection(0)
+        showState()
+        show()
+    }
+
+    private fun showState() {
+        val modified = isModified
+        saveButton.isEnabled = modified
+        titleView.text = (if (modified) "● " else "") + nameOf(target)
+        val notes = listOfNotNull("UTF-8", "s BOM".takeIf { "bom" in format }, "konce řádků Windows".takeIf { "crlf" in format })
+        status.text = notes.joinToString(", ") + if (modified) "  ·  neuloženo" else ""
+    }
+
+    fun save(force: Boolean = false, then: () -> Unit = {}) {
+        val text = field.text.toString()
+        val expected = if (force) "" else version
+        val finished = { error: String, current: String ->
+            when {
+                error == CHANGED -> askOverwrite(then)
+                error.isNotEmpty() -> Toast.makeText(activity, "Uložení selhalo. $error", Toast.LENGTH_LONG).show()
+                else -> {
+                    version = current
+                    stored = text
+                    showState()
+                    Toast.makeText(activity, if (isCopy) "Uloženo a nahráno" else "Uloženo", Toast.LENGTH_SHORT).show()
+                    saved()
+                    then()
+                }
+            }
+        }
+        if (!isCopy) {
+            waiting.run("Ukládám ${nameOf(target)}…", false, {
+                val error = Core.saveText(path, text, format, expected)
+                error to if (error.isEmpty()) versionOf(path) else ""
+            }) { (error, current) -> finished(error, current) }
+            return
+        }
+        var current = ""
+        jobs.start("Nahrávání", { callback ->
+            val error = Core.saveText(path, text, format, "")
+            if (error.isNotEmpty()) return@start "0\u0000$error"
+            Core.run("save", arrayOf(path), target, expected, callback).also { if (it == "0") current = versionOf(target) }
+        }) { answer ->
+            if (answer[0] == "1") Toast.makeText(activity, "Zrušeno", Toast.LENGTH_SHORT).show() else finished(answer.getOrElse(1) { "" }, current)
+        }
+    }
+
+    private fun askOverwrite(then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle("Soubor se mezitím změnil")
+            .setMessage("Změnil ho někdo jiný nebo jiná aplikace. Když ho přepíšete, ty změny se ztratí.")
+            .setPositiveButton("Přepsat") { _, _ -> save(true, then) }
+            .setNegativeButton("Zpět k úpravám", null)
+            .show()
+    }
+
+    fun close() {
+        if (!isModified) return dismiss()
+        AlertDialog.Builder(activity)
+            .setTitle("Uložit změny?")
+            .setMessage("Soubor ${nameOf(target)} má neuložené změny.")
+            .setPositiveButton("Uložit") { _, _ -> save { dismiss() } }
+            .setNegativeButton("Zahodit") { _, _ -> dismiss() }
+            .setNeutralButton("Zpět", null)
+            .show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = close()
+
+    companion object {
+        /** An answer of the core, see src/textfile.rs. */
+        private const val CHANGED = "changed"
+
+        /** Empty when it is not known; the next saving then does not check it. */
+        fun versionOf(path: String) = Core.version(path).split('\u0000').getOrElse(1) { "" }
+    }
+}

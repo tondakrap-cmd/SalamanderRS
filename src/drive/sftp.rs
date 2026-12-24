@@ -441,6 +441,23 @@ impl Service for Remote {
         }
     }
 
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        check(path)?;
+        let modified = match modified.map(u32::try_from) {
+            Some(Err(_)) => return other("server tak staré ani tak vzdálené datum neumí"),
+            modified => modified.and_then(|time| time.ok()),
+        };
+        self.change("SETSTAT", path, cancel, |sftp| {
+            // The protocol sets both times or none.
+            let accessed = match modified {
+                Some(modified) => Some(sftp.stat(Path::new(path))?.atime.unwrap_or(modified)),
+                None => None,
+            };
+            let permissions = mode.map(|mode| mode & 0o7777);
+            sftp.setstat(Path::new(path), &Attrs { permissions, atime: accessed, mtime: modified, ..Attrs::default() })
+        })
+    }
+
     fn space(&self, path: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {
         let space = self.run(true, cancel, |sftp| sftp.statvfs(Path::new(path)))?;
         Ok(space.map(|space| (space.available, space.total)))

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::http::Request;
 use super::oauth::{check, Session};
-use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
+use super::{format_time, NO_MODE, clean_name, encode, other, parse_time, send_parts, source_info, split};
 use super::{Control, Error, Item, ItemKind, Result, Service, Stored, CHANGED};
 
 const FIELDS: &str = "$select=name,size,folder,file,package,lastModifiedDateTime,fileSystemInfo";
@@ -174,6 +174,15 @@ impl Service for Graph {
             body["parentReference"] = json!({ "path": format!("/drive/root:{}", parts.join("/")) });
         }
         self.change("PATCH", self.url(from, ""), &body, cancel).map(drop)
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        if mode.is_some() {
+            return other(NO_MODE);
+        }
+        let Some(modified) = modified.and_then(format_time) else { return Ok(()) };
+        let body = json!({ "fileSystemInfo": { "lastModifiedDateTime": modified } });
+        self.change("PATCH", self.url(path, ""), &body, cancel).map(drop)
     }
 
     fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {

@@ -336,36 +336,7 @@ fn render_content(data: &[u8], chosen: Option<Encoding>) -> Rendered {
 }
 
 fn hex_content(data: &[u8]) -> Rendered {
-    Rendered { text: hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]), status: "Hexadecimální výpis".to_owned() }
-}
-
-pub fn hex_dump(data: &[u8]) -> String {
-    let mut output = String::new();
-    for (line, bytes) in data.chunks(16).enumerate() {
-        use std::fmt::Write;
-
-        let _ = write!(output, "{:08x}  ", line * 16);
-        for index in 0..16 {
-            if let Some(byte) = bytes.get(index) {
-                let _ = write!(output, "{byte:02x} ");
-            } else {
-                output.push_str("   ");
-            }
-            if index == 7 {
-                output.push(' ');
-            }
-        }
-        output.push_str(" |");
-        for byte in bytes {
-            output.push(if (0x20..=0x7e).contains(byte) {
-                char::from(*byte)
-            } else {
-                '.'
-            });
-        }
-        output.push_str("|\n");
-    }
-    output
+    Rendered { text: text::hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]), status: "Hexadecimální výpis".to_owned() }
 }
 
 fn show_error(parent: &gtk::ApplicationWindow, message: &str) {

@@ -15,28 +15,31 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.Settings as SystemSettings
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.format.Formatter
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.Menu
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.text.ParseException
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -52,6 +55,10 @@ class MainActivity : Activity(), PanelView.Host {
     private lateinit var updates: Updates
     private lateinit var cloud: CloudAccounts
     private lateinit var servers: Servers
+    private lateinit var hotFolders: HotFolders
+
+    /** Stands in for the other panel while the quick preview is on. */
+    private var preview: PreviewPane? = null
     private var version = ""
     private var hadAccess = false
 
@@ -67,6 +74,7 @@ class MainActivity : Activity(), PanelView.Host {
         jobs = JobRunner(this)
         waiting = Waiting(this)
         updates = Updates(this, version, jobs, waiting)
+        hotFolders = HotFolders(getSharedPreferences("folders", MODE_PRIVATE))
         cloud = CloudAccounts(this, jobs, waiting) { active.open(it) }
         servers = Servers(this, waiting, { active.open(it) }, { viewText(it, end = true) }) { root ->
             for (panel in listOf(leftPanel, rightPanel)) if ("${panel.lasting}/".startsWith("$root/")) panel.open(storage)
@@ -132,7 +140,8 @@ class MainActivity : Activity(), PanelView.Host {
     private val bothVisible get() = resources.configuration.screenWidthDp >= 600
 
     private fun buildLayout() {
-        for (panel in listOf(leftPanel, rightPanel)) (panel.parent as? LinearLayout)?.removeView(panel)
+        for (panel in listOfNotNull(leftPanel, rightPanel, preview)) (panel.parent as? LinearLayout)?.removeView(panel)
+        if (!bothVisible) preview = null
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         tabs = LinearLayout(this)
         root.addView(tabs)
@@ -142,21 +151,12 @@ class MainActivity : Activity(), PanelView.Host {
         val panels = LinearLayout(this).apply {
             addView(leftPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(rightPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginStart = if (bothVisible) dp(2) else 0 })
+            // On the side of the panel it stands in for.
+            preview?.let { addView(it, if (active === leftPanel) 2 else 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)) }
         }
         root.addView(panels, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(functionBar())
-        root.setOnApplyWindowInsetsListener { view, insets ->
-            if (Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                WindowInsets.CONSUMED
-            } else {
-                @Suppress("DEPRECATION")
-                view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
-                @Suppress("DEPRECATION")
-                insets.consumeSystemWindowInsets()
-            }
-        }
+        keepInside(root)
         setContentView(root)
         access.visibility = if (hasAccess()) View.GONE else View.VISIBLE
         showActive()
@@ -203,8 +203,9 @@ class MainActivity : Activity(), PanelView.Host {
     private fun showActive() {
         leftPanel.setActive(active === leftPanel)
         rightPanel.setActive(active === rightPanel)
-        leftPanel.visibility = if (bothVisible || active === leftPanel) View.VISIBLE else View.GONE
-        rightPanel.visibility = if (bothVisible || active === rightPanel) View.VISIBLE else View.GONE
+        val both = bothVisible && preview == null
+        leftPanel.visibility = if (both || active === leftPanel) View.VISIBLE else View.GONE
+        rightPanel.visibility = if (both || active === rightPanel) View.VISIBLE else View.GONE
         tabs.removeAllViews()
         tabs.visibility = if (bothVisible) View.GONE else View.VISIBLE
         for (panel in listOf(leftPanel, rightPanel)) {
@@ -271,6 +272,7 @@ class MainActivity : Activity(), PanelView.Host {
     override fun onOpen(panel: PanelView, entry: Entry) {
         when {
             entry.isDirectory || entry.isArchive -> panel.open(entry.path)
+            preview != null -> preview?.show(entry, panel.inArchive)
             else -> withRealFile(panel, entry) { openFile(it) }
         }
     }
@@ -279,6 +281,7 @@ class MainActivity : Activity(), PanelView.Host {
     override fun onBackPressed() {
         when {
             active.cancelOpening() -> {}
+            preview != null -> togglePreview()
             active.marked.isNotEmpty() -> active.clearMarks()
             active.path != storage && active.goUp() -> {}
             isRemote(active.path) -> active.open(storage)
@@ -312,12 +315,14 @@ class MainActivity : Activity(), PanelView.Host {
         ).map { (label, directory) -> label to join(storage, directory) }
         val storages = places.toList()
         places.addAll(folders)
+        hotFolders.all.forEach { (number, path) -> places.add("★ ${placeName(path)}  ($number)" to path) }
         val accounts = CloudAccount.all()
         accounts.forEach { places.add(it.label to it.root) }
         val known = RemoteServer.all()
         known.forEach { places.add(it.label to it.root) }
         places.add("Cloudové účty…" to MANAGE_ACCOUNTS)
         places.add("Servery a síťové disky…" to MANAGE_SERVERS)
+        if (panel.history.others.isNotEmpty()) places.add("Historie…" to HISTORY)
         places.add("Zadat cestu…" to "")
 
         val adapter = object : ArrayAdapter<Pair<String, String>>(this, android.R.layout.simple_list_item_1, places) {
@@ -339,6 +344,8 @@ class MainActivity : Activity(), PanelView.Host {
                     cloud.enter(account)
                 } else if (server != null) {
                     servers.enter(server)
+                } else if (path == HISTORY) {
+                    showHistory(panel)
                 } else if (path == MANAGE_ACCOUNTS) {
                     cloud.show()
                 } else if (path == MANAGE_SERVERS) {
@@ -370,12 +377,32 @@ class MainActivity : Activity(), PanelView.Host {
                 row.removeCallbacks(notice)
                 if (isDestroyed || !dialog.isShowing) return@runOnUiThread
                 row.visibility = View.GONE
-                places.removeAll(missing)
+                places.removeAll(missing.toSet())
                 places.addAll(1, cards)
                 places.addAll(storages.size + cards.size + folders.size - missing.size, trashes)
                 adapter.notifyDataSetChanged()
             }
         }
+    }
+
+    private fun showHistory(panel: PanelView) {
+        val visited = panel.history.others
+        AlertDialog.Builder(this)
+            .setTitle("Historie")
+            .setItems(visited.toTypedArray()) { _, which -> panel.open(visited[which]) }
+            .setNegativeButton("Zavřít", null)
+            .show()
+    }
+
+    private fun toggleHotFolder() {
+        val path = active.path
+        val number = hotFolders.numberOf(path)
+        if (number != null) {
+            hotFolders[number] = null
+            return toast("Složka už není mezi rychlými.")
+        }
+        val added = hotFolders.add(path) ?: return toast("Všech deset rychlých složek je obsazených. Některou nejdřív odeberte.")
+        toast("Rychlá složka $added: ${placeName(path)}. Najdete ji po klepnutí na cestu.")
     }
 
     // Dialogs
@@ -431,13 +458,12 @@ class MainActivity : Activity(), PanelView.Host {
 
     // Operations
 
-    private fun runJob(title: String, job: String, entries: List<Entry>, target: String, overwrite: Boolean = false) =
-        runJob(title, job, entries.map { it.path }, target, overwrite)
+    private fun runJob(title: String, job: String, entries: List<Entry>, target: String, option: String = "") =
+        runJob(title, job, entries.map { it.path }, target, option)
 
     @JvmName("runJobWithPaths")
-    private fun runJob(title: String, job: String, paths: List<String>, target: String, overwrite: Boolean = false) {
+    private fun runJob(title: String, job: String, paths: List<String>, target: String, option: String = "") {
         val sources = paths.toTypedArray()
-        val option = if (overwrite) "overwrite" else ""
         jobs.start(title, { Core.run(job, sources, target, option, it) }) { answer ->
             val errors = answer.drop(1)
             when {
@@ -460,7 +486,7 @@ class MainActivity : Activity(), PanelView.Host {
         val extra = if (active.inArchive) overwrite else null
         val verb = if (move) "Přesunout" else "Kopírovat"
         ask("$verb ${title(entries)} do", other.path, verb, extra) { target ->
-            runJob(if (move) "Přesouvání" else "Kopírování", if (move) "move" else "copy", entries, target, overwrite.isChecked)
+            runJob(if (move) "Přesouvání" else "Kopírování", if (move) "move" else "copy", entries, target, if (overwrite.isChecked) "overwrite" else "")
         }
     }
 
@@ -545,7 +571,7 @@ class MainActivity : Activity(), PanelView.Host {
         val entries = selection()?.filter { it.isArchive }?.ifEmpty { null } ?: return toast("Označte archivy, které chcete rozbalit.")
         val overwrite = CheckBox(this).apply { text = "Přepsat existující soubory" }
         ask("Rozbalit ${title(entries)} do", archiveTarget, "Rozbalit", overwrite) { target ->
-            runJob("Rozbalování", "unpack", entries, target, overwrite.isChecked)
+            runJob("Rozbalování", "unpack", entries, target, if (overwrite.isChecked) "overwrite" else "")
         }
     }
 
@@ -574,6 +600,78 @@ class MainActivity : Activity(), PanelView.Host {
             }
             showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
         }
+    }
+
+    /** The time of the last change and, on servers with SFTP, the permissions. */
+    private fun attributes() {
+        val entries = selection() ?: return
+        if (active.inArchive) return toast("V archivu atributy měnit nejde.")
+        val format = SimpleDateFormat("d. M. yyyy H:mm:ss", Locale.ROOT).apply { isLenient = false }
+        val changeTime = CheckBox(this).apply { text = "Změnit čas poslední změny" }
+        val time = input(format.format(entries[0].modified?.let { Date(it * 1000) } ?: Date())).apply { hint = "den. měsíc. rok hodina:minuta:sekunda" }
+        val changeMode = CheckBox(this).apply { text = "Změnit přístupová práva" }
+        val mode = input(octalOf(entries[0].permissions) ?: "644").apply { hint = "Osmičkově, např. 644" }
+        val recursive = CheckBox(this).apply { text = "Včetně obsahu složek" }
+        val views = mutableListOf<View>(changeTime, time)
+        if (active.path.startsWith("sftp://")) views.addAll(listOf(changeMode, mode))
+        if (entries.any { it.isDirectory }) views.add(recursive)
+        time.addTextChangedListener(ticking(changeTime))
+        mode.addTextChangedListener(ticking(changeMode))
+        AlertDialog.Builder(this)
+            .setTitle("Atributy: ${title(entries)}")
+            .setView(form(*views.toTypedArray()))
+            .setPositiveButton("Změnit") { _, _ ->
+                val seconds = if (!changeTime.isChecked) "" else {
+                    val entered = try {
+                        format.parse(time.text.toString().trim())
+                    } catch (_: ParseException) {
+                        null
+                    }
+                    if (entered == null) return@setPositiveButton toast("Čas zadejte jako 24. 12. 2026 18:30:00.")
+                    Math.floorDiv(entered.time, 1000L).toString()
+                }
+                val octal = if (changeMode.isChecked) mode.text.toString().trim() else ""
+                if (changeMode.isChecked && !octal.matches(Regex("[0-7]{3}"))) {
+                    return@setPositiveButton toast("Práva zadejte třemi číslicemi od 0 do 7, např. 644.")
+                }
+                if (seconds.isEmpty() && octal.isEmpty()) return@setPositiveButton
+                runJob("Měním atributy", "attributes", entries, "", "$octal;$seconds;${if (recursive.isChecked) 1 else 0}")
+            }
+            .setNegativeButton("Zrušit", null)
+            .show()
+    }
+
+    /** Who edits a value wants to change it. */
+    private fun ticking(box: CheckBox) = object : TextWatcher {
+        override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(text: Editable?) {
+            box.isChecked = true
+        }
+    }
+
+    private fun markMatching(on: Boolean) {
+        val panel = active
+        val hint = TextView(this).apply { text = "Více masek oddělte středníkem, za | napište, co vynechat: *.jpg;*.png|tmp*" }
+        ask(if (on) "Označit podle masky" else "Zrušit označení podle masky", "*", if (on) "Označit" else "Zrušit označení", hint) {
+            panel.markMatching(it, on)
+        }
+    }
+
+    /** Marks files that are only in one panel, are newer there or have another size. */
+    private fun compare() {
+        val (left, right) = leftPanel.files to rightPanel.files
+        fun fields(files: List<Entry>) = files.flatMap { listOf(it.name, it.size.toString(), it.modified?.toString().orEmpty()) }.toTypedArray()
+        val different = Core.compare(fields(left), fields(right))
+        val onLeft = left.filterIndexed { index, _ -> different[index] == '1' }.map { it.path }
+        val onRight = right.filterIndexed { index, _ -> different[left.size + index] == '1' }.map { it.path }
+        for ((panel, paths) in listOf(leftPanel to onLeft, rightPanel to onRight)) {
+            panel.clearMarks()
+            panel.mark(paths, true)
+        }
+        toast(
+            if (onLeft.isEmpty() && onRight.isEmpty()) "Složky obsahují stejné soubory." else "Odlišné soubory jsou označené: vlevo ${onLeft.size}, vpravo ${onRight.size}.",
+        )
     }
 
     private fun find() {
@@ -608,7 +706,7 @@ class MainActivity : Activity(), PanelView.Host {
     // Other applications
 
     /** Unpacks an archive member or downloads a remote file to a temporary file first. */
-    private fun withRealFile(panel: PanelView, entry: Entry, action: (String) -> Unit) {
+    private fun withRealFile(panel: PanelView, entry: Entry, before: () -> Unit = {}, action: (String) -> Unit) {
         if (isRemote(entry.path)) {
             if (entry.kind == 'o') {
                 return toast("Tuto položku nejde stáhnout" + if (isServer(entry.path)) ", není to soubor." else ", otevřete ji na webu služby.")
@@ -616,6 +714,7 @@ class MainActivity : Activity(), PanelView.Host {
             val directory = File(downloads, System.nanoTime().toString())
             val download = { callback: Core.Callback ->
                 directory.mkdirs()
+                before()
                 Core.run("copy", arrayOf(entry.path), directory.path, "", callback)
             }
             return jobs.start("Stahování", download) { answer ->
@@ -665,45 +764,31 @@ class MainActivity : Activity(), PanelView.Host {
         withRealFile(active, entry) { viewText(it) }
     }
 
-    /** The beginning or the end of a file. */
-    private fun readText(path: String, end: Boolean): String {
-        val limit = 256 * 1024
-        return try {
-            val file = File(path)
-            val length = file.length()
-            val data = file.inputStream().use { stream ->
-                if (end && length > limit) stream.channel.position(length - limit)
-                val buffer = ByteArray(minOf(limit.toLong(), length).toInt())
-                var size = 0
-                while (size < buffer.size) {
-                    val read = stream.read(buffer, size, buffer.size - size)
-                    if (read < 0) break
-                    size += read
-                }
-                buffer.copyOf(size)
-            }
-            val text = String(data, Charsets.UTF_8).replace('\u0000', '·')
-            when {
-                length <= limit -> text
-                end -> "(zobrazeno posledních 256 KiB) …\n\n" + text.substringAfter('\n')
-                else -> "$text\n\n… (zobrazeno prvních 256 KiB)"
-            }
-        } catch (error: java.io.IOException) {
-            error.message ?: error.toString()
+    private fun viewText(path: String, end: Boolean = false) = Viewer(this, waiting, path, nameOf(path), end).open()
+
+    private fun edit() {
+        val panel = active
+        val entry = selection()?.singleOrNull()?.takeIf { !it.isDirectory } ?: return toast("Upravit lze jeden označený soubor.")
+        if (panel.inArchive) return toast("Soubor z archivu nejdřív rozbalte.")
+        if (!isRemote(entry.path)) return Editor(this, waiting, jobs, entry.path, entry.path, "") { panel.refresh() }.open()
+        if (entry.size > EDIT_LIMIT) return toast("Soubor je pro editor příliš velký, upravit jde nejvýš 1 MiB.")
+        var version = ""
+        // Asked before the download: a later change then is a difference.
+        withRealFile(panel, entry, { version = Editor.versionOf(entry.path) }) { path ->
+            Editor(this, waiting, jobs, path, entry.path, version) { panel.refresh() }.open()
         }
     }
 
-    /** A simple text viewer. */
-    private fun viewText(path: String, end: Boolean = false) = waiting.run("Otevírám ${nameOf(path)}…", true, { readText(path, end) }) { text ->
-        val view = TextView(this).apply {
-            this.text = text
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextIsSelectable(true)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        val scroll = ScrollView(this).apply { addView(HorizontalScrollView(context).apply { addView(view) }) }
-        AlertDialog.Builder(this).setTitle(nameOf(path)).setView(scroll).setPositiveButton("Zavřít", null).show()
+    /** Between two panels in place of the other one, otherwise over the whole screen. */
+    private fun togglePreview() {
+        preview = if (preview == null) PreviewPane(this) else null
+        buildLayout()
+    }
+
+    private fun previewSelected() {
+        val panel = active
+        val entry = selection()?.singleOrNull()?.takeIf { !it.isDirectory } ?: return toast("Náhled jde ukázat u jednoho označeného souboru.")
+        withRealFile(panel, entry) { path -> PreviewWindow(this, path).show() }
     }
 
     // Menu
@@ -711,44 +796,70 @@ class MainActivity : Activity(), PanelView.Host {
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         val actions = mutableListOf<() -> Unit>()
+        var menu: Menu = popup.menu
         fun add(label: String, action: () -> Unit) {
-            popup.menu.add(0, actions.size, actions.size, label)
+            menu.add(0, actions.size, actions.size, label)
             actions.add(action)
+        }
+        fun group(label: String, content: () -> Unit) {
+            menu = popup.menu.addSubMenu(0, -1, actions.size, label)
+            content()
+            menu = popup.menu
         }
         if (active.marked.isNotEmpty()) {
             if (Trash.contains(active.path)) add("Vrátit z koše") { runJob("Vracení z koše", "restore", selection() ?: return@add, "") }
             add("Přejmenovat") { rename() }
-            add("Zobrazit jako text") { viewSelected() }
+            add("Zobrazit") { viewSelected() }
+            add("Upravit") { edit() }
+            add("Náhled") { previewSelected() }
             add("Sdílet") { share() }
             add("Zabalit") { pack() }
             add("Rozbalit") { unpack() }
+            add("Atributy") { attributes() }
             add("Vlastnosti") { properties() }
-            add("Zrušit označení") { active.clearMarks() }
         }
         if (Trash.contains(active.path)) add("Vysypat koš") { emptyTrash(Trash.storageOf(active.path)) }
-        add("Označit vše") { active.markAll() }
-        add("Obrátit označení") { active.invertMarks() }
+        group("Označování") {
+            if (active.marked.isNotEmpty()) add("Zrušit označení") { active.clearMarks() }
+            add("Označit vše") { active.markAll() }
+            add("Obrátit označení") { active.invertMarks() }
+            add("Označit podle masky") { markMatching(true) }
+            if (active.marked.isNotEmpty()) add("Zrušit označení podle masky") { markMatching(false) }
+            add("Porovnat složky v panelech") { compare() }
+        }
         add("Hledat") { find() }
         add("Nový soubor") { create(false) }
-        add("Řazení: ${settings.sort.label}${if (settings.descending) " ↓" else " ↑"}") { chooseSort() }
-        add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") {
-            settings.hidden = !settings.hidden
-            refresh()
+        group("Přejít") {
+            add("Zpět") { if (!active.step(-1)) toast("Předchozí složka není.") }
+            add("Vpřed") { if (!active.step(1)) toast("Další složka není.") }
+            add("Historie") { if (active.history.others.isEmpty()) toast("Historie je prázdná.") else showHistory(active) }
+            add(if (hotFolders.numberOf(active.path) == null) "Přidat do rychlých složek" else "Odebrat z rychlých složek") { toggleHotFolder() }
+            add("Druhý panel na stejnou složku") { other.open(active.path) }
+        }
+        group("Zobrazení") {
+            add("Řazení: ${settings.sort.label}${if (settings.descending) " ↓" else " ↑"}") { chooseSort() }
+            add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") {
+                settings.hidden = !settings.hidden
+                refresh()
+            }
+            if (bothVisible) add(if (preview == null) "Náhled v druhém panelu" else "Zavřít náhled") { togglePreview() }
+            add("Obnovit") { refresh(false) }
         }
         add("Cloudové účty") { cloud.show() }
         add("Servery a síťové disky") { servers.show() }
-        add("Druhý panel na stejnou složku") { other.open(active.path) }
-        add("Obnovit") { refresh(false) }
-        add("Zkontrolovat aktualizace") { updates.check() }
-        add(if (updates.automatic) "Nehledat nové verze automaticky" else "Hledat nové verze automaticky") {
-            updates.automatic = !updates.automatic
-        }
-        add("O aplikaci") {
-            showText("Salamander RS $version", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
+        group("Aplikace") {
+            add("Zkontrolovat aktualizace") { updates.check() }
+            add(if (updates.automatic) "Nehledat nové verze automaticky" else "Hledat nové verze automaticky") {
+                updates.automatic = !updates.automatic
+            }
+            add("O aplikaci") {
+                showText("Salamander RS $version", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
+            }
         }
         popup.setOnMenuItemClickListener {
-            actions[it.itemId]()
-            true
+            // The groups only open.
+            actions.getOrNull(it.itemId)?.invoke()
+            it.itemId >= 0
         }
         popup.show()
     }
@@ -807,8 +918,12 @@ class MainActivity : Activity(), PanelView.Host {
     // The result arrives through onResume, which follows.
 
     private companion object {
+        /** The same as in src/textfile.rs; asked before a file is downloaded. */
+        const val EDIT_LIMIT = 1024 * 1024L
+
         /** Stands for a path in the list of places. */
         const val MANAGE_ACCOUNTS = "accounts:"
         const val MANAGE_SERVERS = "servers:"
+        const val HISTORY = "history:"
     }
 }

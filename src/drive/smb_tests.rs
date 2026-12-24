@@ -170,6 +170,10 @@ fn works_with_shared_files() {
     assert!(service.delete("/Složka", Some(&version), &NO).is_err());
     service.delete("/Složka", None, &NO).unwrap();
     assert!(!share.join("Složka").exists() && service.delete("/", None, &NO).is_err());
+
+    service.set_attributes("/A.txt", None, Some(1_000_000_000), &NO).unwrap();
+    assert_eq!(service.stat("/A.txt", &NO).unwrap().unwrap().modified, Some(1_000_000_000));
+    assert!(service.set_attributes("/A.txt", Some(0o600), None, &NO).is_err());
     assert!(service.space("/", &NO).unwrap().unwrap().1 > 0);
 }
 

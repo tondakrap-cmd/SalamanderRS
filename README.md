@@ -209,8 +209,8 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
 - **OneDrive a Google Drive** (*Více → Cloudové účty* nebo klepnutí na cestu): složky v cloudu se
   procházejí a kopírují jako místní, i přímo mezi dvěma účty; přerušený přenos nechá původní
   soubor beze změny a smazané položky jdou do koše služby
-- dokumenty Google se stahují převedené do formátů Office; soubor otevřený z cloudu je jen kopie,
-  jeho změny se zpět nenahrávají; archivy v cloudu je třeba nejdřív stáhnout
+- dokumenty Google se stahují převedené do formátů Office; soubor otevřený z cloudu v jiné
+  aplikaci je jen kopie, její změny se zpět nenahrávají; archivy v cloudu je třeba nejdřív stáhnout
 - přihlášení probíhá v prohlížeči, aplikace heslo nevidí a přihlášení ukládá zašifrované klíčem
   z telefonu; každý účet potřebuje vlastní [registraci](#registrace-pro-cloud)
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; internet
@@ -232,7 +232,14 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
     nebo na kterou vede odkaz vedle ní, aplikace nesmaže ani nepřesune, aby se neztratily cizí soubory
 - smazané soubory jdou do koše aplikace (skrytá složka `.SalamanderRS-Trash` na každém úložišti),
   odkud je lze vrátit na původní místo; koš najdete po klepnutí na cestu, vysypává se v *Více*
-- chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí
+- soubor jde bez jiné aplikace *Zobrazit* (text v několika kódováních nebo hexadecimálně,
+  s hledáním) a *Upravit*, pokud je to text v UTF-8 do 1 MiB; soubor z cloudu nebo ze serveru se
+  po uložení nahraje zpět, a když ho mezitím změnil někdo jiný, aplikace se zeptá
+- *Náhled* ukáže obrázek, první stranu PDF nebo text; na tabletu může být místo druhého panelu
+- *Atributy* změní čas poslední změny, na serveru SFTP i přístupová práva, také v celé složce
+- označit jde i podle masky (`*.jpg;*.png|tmp*`) nebo podle rozdílů mezi panely
+- každý panel má historii a až deset složek jde uložit mezi rychlé (★ po klepnutí na cestu)
+- chybí hromadné přejmenování, synchronizace složek a mapa velikostí
 
 ## Registrace pro cloud
 

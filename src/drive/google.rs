@@ -177,14 +177,15 @@ impl Google {
     }
 
     fn version_of(&self, node: &Node, cancel: &AtomicBool) -> Result<String> {
-        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("modifiedTime,size,trashed"));
+        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("id,version,trashed"));
         let file = self.session.json(Request::new("GET", url), cancel)?;
         if file["trashed"] == true {
             return Err(missing());
         }
-        match file["modifiedTime"].as_str() {
-            Some(modified) => Ok(format!("{modified} {}", file["size"].as_str().unwrap_or_default())),
-            None => other("služba poslala nečekanou odpověď"),
+        // The size and the time can stay the same when the content changes.
+        match (file["id"].as_str(), file["version"].as_str()) {
+            (Some(id), Some(version)) => Ok(format!("{id} {version}")),
+            _ => other("služba poslala nečekanou odpověď"),
         }
     }
 

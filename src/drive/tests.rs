@@ -21,6 +21,8 @@ struct File {
     data: Vec<u8>,
     modified: String,
     trashed: bool,
+    /// Grows with each change.
+    version: usize,
 }
 
 struct Upload {
@@ -49,6 +51,8 @@ struct State {
     unfinished: bool,
     /// Answers with another identity of the drive each time.
     many_drives: bool,
+    /// What a file contains right after its next download; the size and the time stay.
+    rewrite: Option<&'static str>,
     /// Of the current request.
     if_match: Option<String>,
 }
@@ -85,6 +89,17 @@ impl State {
         self.files.iter().find(|file| file.parent == parent && file.name.to_lowercase() == name.to_lowercase() && !file.trashed)
     }
 
+    fn content(&mut self, at: usize) -> Answer {
+        let (file, rewrite) = (&mut self.files[at], self.rewrite.take());
+        let old = file.data.clone();
+        if let Some(new) = rewrite {
+            assert_eq!(new.len(), old.len());
+            file.data = new.into();
+            file.version += 1;
+        }
+        (200, Vec::new(), old)
+    }
+
     /// The id of an item of OneDrive, which is addressed by its path.
     fn resolve(&self, path: &str) -> Option<String> {
         path.split('/').filter(|part| !part.is_empty()).try_fold("root".to_owned(), |parent, name| {
@@ -109,7 +124,7 @@ impl State {
         }
         if let Some(id) = path.strip_prefix("/data/") {
             let at = self.at(id).unwrap();
-            return if token.is_some() { refusal(400, "token") } else { (200, Vec::new(), self.files[at].data.clone()) };
+            return if token.is_some() { refusal(400, "token") } else { self.content(at) };
         }
         if !token.is_some_and(|token| self.tokens.iter().any(|known| known == token)) {
             return refusal(401, "invalid token");
@@ -178,6 +193,7 @@ impl State {
             Some(at) => {
                 self.files[at].data = upload.data;
                 self.files[at].modified = upload.file.modified;
+                self.files[at].version += 1;
             }
             None => drop(self.add(File { data: upload.data, ..upload.file })),
         }
@@ -190,7 +206,7 @@ impl State {
     }
 
     fn etag(file: &File) -> String {
-        format!("\"{},{}\"", file.modified, file.data.len())
+        format!("\"{},{}\"", file.id, file.version)
     }
 
     fn graph_item(file: &File) -> Value {
@@ -244,7 +260,10 @@ impl State {
                     return refusal(409, "nameAlreadyExists");
                 }
                 match found.and_then(|id| self.at(&id)) {
-                    Some(at) => self.files[at].data.clear(),
+                    Some(at) => {
+                        self.files[at].data.clear();
+                        self.files[at].version += 1;
+                    }
                     None => drop(self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() })),
                 }
                 answer(201, json!({}))
@@ -270,6 +289,7 @@ impl State {
                     self.files[at].trashed = true;
                     return (204, Vec::new(), Vec::new());
                 }
+                self.files[at].version += 1;
                 if let Some(time) = body["fileSystemInfo"]["lastModifiedDateTime"].as_str() {
                     self.files[at].modified = time.to_owned();
                 }
@@ -335,13 +355,19 @@ impl State {
         match (method, facet) {
             ("GET", "export") => (200, Vec::new(), format!("exported {}", query["mimeType"]).into_bytes()),
             ("GET", _) if query.contains_key("fields") => {
-                answer(200, json!({ "modifiedTime": file.modified, "size": file.data.len().to_string(), "trashed": false }))
+                let all = json!({
+                    "id": file.id, "modifiedTime": file.modified, "size": file.data.len().to_string(),
+                    "trashed": false, "version": file.version.to_string(),
+                });
+                // Only what was asked for, like the real service.
+                answer(200, query["fields"].split(',').map(|field| (field.to_owned(), all[field].clone())).collect::<serde_json::Map<_, _>>().into())
             }
-            ("GET", _) => (200, Vec::new(), file.data.clone()),
+            ("GET", _) => self.content(at),
             _ => {
                 if let Some(name) = body["name"].as_str() {
                     file.name = name.to_owned();
                 }
+                file.version += 1;
                 file.trashed = body["trashed"] == true;
                 if let Some(parent) = query.get("addParents") {
                     assert_eq!(file.parent, query["removeParents"]);
@@ -929,10 +955,21 @@ fn moved_file_changed_meanwhile_stays() {
                 let file = state.files.iter_mut().find(|file| file.name == "first").unwrap();
                 file.data = b"newer".to_vec();
                 file.modified = "2025-01-01T00:00:00Z".to_owned();
+                file.version += 1;
             }
         });
         assert!(error.contains("změnil"), "{error}");
         assert!(test.names("/").contains(&"first".to_owned()));
+
+        // Only the content is different.
+        let down = test.dir("down again");
+        test.fake.state().rewrite = Some("third");
+        let error = test.disturbed(test.cloud("/first"), &down, |_, _| {});
+        assert!(error.contains("změnil"), "{error}");
+        assert_eq!(fs::read_to_string(down.join("first")).unwrap(), "newer");
+        let state = test.fake.state();
+        let file = state.files.iter().find(|file| file.name == "first").unwrap();
+        assert_eq!((file.trashed, &file.data[..]), (false, &b"third"[..]));
     }
 }
 

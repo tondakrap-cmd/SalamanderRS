@@ -468,11 +468,9 @@ struct Writer {
 impl Writer {
     fn create(path: &Path, format: &WriteFormat) -> Result<Writer, String> {
         portable::ensure_utf8_locale();
-        let mut writer = Writer {
-            raw: unsafe { archive_write_new() },
-            stream: Stream::new(File::create(path).map_err(|error| error.to_string())?, 0),
-            closed: false,
-        };
+        // First, because without the writer nothing would free what libarchive allocates.
+        let stream = Stream::new(File::create(path).map_err(|error| error.to_string())?, 0);
+        let mut writer = Writer { raw: unsafe { archive_write_new() }, stream, closed: false };
         if writer.raw.is_null() {
             return Err("libarchive: nedostatek paměti".to_owned());
         }

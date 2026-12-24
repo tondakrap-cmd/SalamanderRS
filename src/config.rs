@@ -3,6 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::sys;
 
 pub const HOTPATH_COUNT: usize = 10;
 
@@ -61,6 +64,23 @@ fn replace(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::rename(temporary, path)
 }
 
+/// Keeps other instances from changing the settings until the result is dropped. They hold the
+/// lock only for a moment.
+fn lock(dir: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("config.lock");
+    let start = Instant::now();
+    loop {
+        if let Some(lock) = sys::try_lock(&path)? {
+            return Ok(lock);
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "nastavení právě ukládá jiné okno programu"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The last look for a new version. It has a file of its own, because it is written without the
 /// user doing anything: the settings of this instance may be older than those another one saved.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,23 +116,78 @@ impl UpdateCheck {
     }
 }
 
+/// The path as a value on a line; paths with newlines cannot be represented.
+fn line_text(path: &Path) -> Option<&str> {
+    path.to_str().filter(|text| !text.contains('\n') && !text.ends_with('\r'))
+}
+
 impl Config {
     pub fn load() -> Config {
         Config::load_from(&config_dir())
     }
 
     fn load_from(dir: &Path) -> Config {
-        fs::read_to_string(dir.join("config"))
-            .map(|text| Config::parse(&text))
-            .unwrap_or_default()
+        Config::stored(dir).ok().flatten().unwrap_or_default()
     }
 
-    pub fn save(&self) -> io::Result<()> {
+    /// The settings on the disk; `None` when there are none, or something else than text.
+    fn stored(dir: &Path) -> io::Result<Option<Config>> {
+        match fs::read_to_string(dir.join("config")) {
+            Ok(text) => Ok(Some(Config::parse(&text))),
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Saves everything but the hot paths. Those are saved at once when they change, so the disk
+    /// has them right, while another instance may have changed them since this one read them.
+    pub fn save(&mut self) -> io::Result<()> {
         self.save_to(&config_dir())
     }
 
-    fn save_to(&self, dir: &Path) -> io::Result<()> {
+    fn save_to(&mut self, dir: &Path) -> io::Result<()> {
+        let _lock = lock(dir)?;
+        self.refresh_hotpaths_from(dir)?;
         replace(dir, "config", &self.serialize())
+    }
+
+    /// Takes over the hot paths changed by other instances.
+    pub fn refresh_hotpaths(&mut self) -> io::Result<()> {
+        self.refresh_hotpaths_from(&config_dir())
+    }
+
+    fn refresh_hotpaths_from(&mut self, dir: &Path) -> io::Result<()> {
+        if let Some(stored) = Config::stored(dir)? {
+            self.hotpaths = stored.hotpaths;
+        }
+        Ok(())
+    }
+
+    /// Saves one hot path and nothing else, provided that it still is `expected`, which the
+    /// user knows about. Otherwise only takes over the current ones and returns false.
+    pub fn change_hotpath(&mut self, index: usize, expected: Option<&Path>, path: Option<PathBuf>) -> io::Result<bool> {
+        self.change_hotpath_in(&config_dir(), index, expected, path)
+    }
+
+    fn change_hotpath_in(
+        &mut self,
+        dir: &Path,
+        index: usize,
+        expected: Option<&Path>,
+        path: Option<PathBuf>,
+    ) -> io::Result<bool> {
+        if path.as_deref().is_some_and(|path| line_text(path).is_none()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cesta obsahuje nepodporované znaky"));
+        }
+        let _lock = lock(dir)?;
+        let mut stored = Config::stored(dir)?.unwrap_or_else(|| self.clone());
+        let unchanged = stored.hotpaths[index].as_deref() == expected;
+        if unchanged {
+            stored.hotpaths[index] = path;
+            replace(dir, "config", &stored.serialize())?;
+        }
+        self.hotpaths = stored.hotpaths;
+        Ok(unchanged)
     }
 
     pub fn parse(text: &str) -> Config {
@@ -160,11 +235,8 @@ impl Config {
     pub fn serialize(&self) -> String {
         let mut output = String::from("# Salamander RS settings\n");
         let mut push_path = |key: &str, path: &Option<PathBuf>| {
-            // Paths with newlines cannot be represented in this line format.
-            if let Some(text) = path.as_deref().and_then(Path::to_str) {
-                if !text.contains('\n') {
-                    output.push_str(&format!("{key}={text}\n"));
-                }
+            if let Some(text) = path.as_deref().and_then(line_text) {
+                output.push_str(&format!("{key}={text}\n"));
             }
         };
         push_path("left_dir", &self.left_dir);
@@ -228,8 +300,8 @@ mod tests {
         let mut first = Config::load_from(&dir);
         let second = Config::load_from(&dir);
         first.update_check = false;
-        first.hotpaths[3] = Some(PathBuf::from("/srv/data"));
         first.save_to(&dir).unwrap();
+        assert!(first.change_hotpath_in(&dir, 3, None, Some(PathBuf::from("/srv/data"))).unwrap());
         let check = UpdateCheck { time: 1_800_000_000, found: "0.8.1".to_owned() };
         check.save_to(&dir).unwrap();
 
@@ -240,6 +312,64 @@ mod tests {
         // And its settings do not lose the answer.
         first.save_to(&dir).unwrap();
         assert_eq!(UpdateCheck::load_from(&dir), check);
+    }
+
+    #[test]
+    fn instances_do_not_lose_hot_paths_of_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("salamander-rs");
+        let path = |text: &str| Some(PathBuf::from(text));
+        let mut first = Config::load_from(&dir);
+        let mut second = Config::load_from(&dir);
+
+        // Another position than the one saved by the first instance meanwhile.
+        assert!(first.change_hotpath_in(&dir, 1, None, path("/a")).unwrap());
+        assert!(second.change_hotpath_in(&dir, 2, None, path("/b")).unwrap());
+        let stored = Config::load_from(&dir);
+        assert_eq!((&stored.hotpaths[1], &stored.hotpaths[2]), (&path("/a"), &path("/b")));
+
+        // The same position: refused, and the second instance learns what is there.
+        assert!(first.change_hotpath_in(&dir, 3, None, path("/first")).unwrap());
+        assert!(!second.change_hotpath_in(&dir, 3, None, path("/second")).unwrap());
+        assert_eq!(second.hotpaths[3], path("/first"));
+        assert_eq!(Config::load_from(&dir).hotpaths[3], path("/first"));
+        // After the user has confirmed it.
+        assert!(second.change_hotpath_in(&dir, 3, Some(Path::new("/first")), path("/second")).unwrap());
+
+        // Other settings, saved also when a window closes, return neither old paths nor removed ones.
+        assert!(second.change_hotpath_in(&dir, 1, Some(Path::new("/a")), None).unwrap());
+        first.show_hidden = true;
+        first.save_to(&dir).unwrap();
+        let stored = Config::load_from(&dir);
+        assert!(stored.show_hidden);
+        assert_eq!(stored.hotpaths[..4], [None, None, path("/b"), path("/second")]);
+        // And a hot path does not return old settings.
+        assert!(second.change_hotpath_in(&dir, 4, None, path("/c")).unwrap());
+        assert!(Config::load_from(&dir).show_hidden);
+    }
+
+    #[test]
+    fn hot_paths_saved_at_once_are_all_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("salamander-rs");
+        std::thread::scope(|scope| {
+            for index in 0..HOTPATH_COUNT {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let path = PathBuf::from(format!("/{index}"));
+                    assert!(Config::default().change_hotpath_in(dir, index, None, Some(path)).unwrap());
+                });
+            }
+        });
+        assert!(Config::load_from(&dir).hotpaths.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn hot_path_that_cannot_be_stored_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        assert!(config.change_hotpath_in(temp.path(), 1, None, Some(PathBuf::from("/a\nb"))).is_err());
+        assert_eq!(config, Config::default());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use gtk::prelude::*;
 
 use super::{
     absolute_in, edit_file, open_file, run_job, run_path_mutation, set_active_panel, show_error,
-    try_begin_busy, validate_name, WhichPanel, WindowState,
+    try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
 };
 use crate::archive_ui;
 use crate::dialogs;
@@ -706,8 +706,8 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
         }
         let path = dir.join(&name);
         let focus = remote::virtual_path(&connection.server.id, &path);
-        panel.show_despite_filter(&focus);
-        run_path_mutation(&window, &state, panel, focus, if file { "Vytvářím soubor" } else { "Vytvářím složku" }, move || {
+        let change = if file { PathChange::NewFile } else { PathChange::NewDir };
+        run_path_mutation(&window, &state, panel, focus, change, move || {
             let (created, title) = if file {
                 (transfer::create_file(&connection, &path), "Vytvoření souboru selhalo")
             } else {
@@ -734,7 +734,7 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
             return;
         }
         let focus = remote::virtual_path(&connection.server.id, &new);
-        run_path_mutation(&window, &state, panel, focus, "Přejmenovávám", move || {
+        run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
                 .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))
         }, |_| {});

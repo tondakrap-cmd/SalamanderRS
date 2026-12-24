@@ -791,6 +791,17 @@ impl Panel {
         self.state.borrow().location.fs_dir()
     }
 
+    #[cfg(test)]
+    pub fn shown_names(&self) -> Vec<String> {
+        entries(&self.sorted).map(|entry| entry.with_entry(|item| item.name.to_string_lossy().into_owned())).collect()
+    }
+
+    /// What a hot path leads to, also inside an archive. A directory on a server has none.
+    pub fn hotpath_target(&self) -> Option<PathBuf> {
+        let location = self.location();
+        (!matches!(location, Location::Remote { .. })).then(|| location.display())
+    }
+
     pub fn location(&self) -> Location {
         self.state.borrow().location.clone()
     }
@@ -1032,6 +1043,12 @@ impl Panel {
             }
         }
         self.reload();
+    }
+
+    /// The same with an item just created, which is shown whatever the filter.
+    pub fn reload_and_show(&self, path: &Path) {
+        self.show_despite_filter(path);
+        self.reload_and_focus(path);
     }
 
     pub fn navigate(&self, requested: &Path) {
@@ -1640,10 +1657,14 @@ impl Panel {
         self.filtered.connect_filter_notify(move |_| changed());
     }
 
-    /// Drops the filter when the item `path` would not be listed, because the user is to see it.
-    pub fn show_despite_filter(&self, path: &Path) {
+    /// Drops the filter when it hides the item `path` of the directory shown, because the user
+    /// is to see it.
+    fn show_despite_filter(&self, path: &Path) {
         let hidden = {
             let state = self.state.borrow();
+            if path.parent() != Some(&state.location.display()) {
+                return;
+            }
             let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase());
             match (NameFilter::new(&state.filter, state.filter_anywhere), name) {
                 (Some(filter), Some(name)) => !filter.matches(&name),
@@ -2464,6 +2485,8 @@ mod tests {
         assert!(matches("img_???.", false, "IMG_001.jpg"));
         assert!(!matches("img_???.", false, "IMG_01.jpg"));
         assert!(matches("*.*", true, "Makefile"));
+        assert!(matches("*.txt", false, "*copy.txt"));
+        assert!(matches("*.*", false, "***abc"));
         // Nothing else is special.
         assert!(matches("[a]", true, "x[a].txt"));
         assert!(!matches("[a]", true, "a.txt"));

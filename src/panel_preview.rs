@@ -202,6 +202,7 @@ impl Panel {
                 return;
             }
         }
+        self.preview_page.tree.search_end();
         self.finish_tree();
     }
 
@@ -218,6 +219,10 @@ impl Panel {
     /// The user works with the item selected in the tree rather than with the list.
     pub fn tree_targeted(&self) -> bool {
         self.preview_reading() && self.preview_page.shows_tree()
+    }
+
+    pub fn folder_tree(&self) -> &FolderTree {
+        &self.preview_page.tree
     }
 
     pub fn tree_step(&self, step: TreeStep) {
@@ -497,6 +502,9 @@ impl Panel {
         };
         self.preview_page.title.set_text(&title);
         let page = &self.preview_page;
-        page.info.set_text(&if page.shows_tree() { self.tree_info() } else { info });
+        match page.tree.search_text().filter(|_| page.shows_tree()) {
+            Some(search) => page.info.set_markup(&search),
+            None => page.info.set_text(&if page.shows_tree() { self.tree_info() } else { info }),
+        }
     }
 }

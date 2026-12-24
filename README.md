@@ -106,6 +106,9 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   pracují dál se souborem v seznamu, jen ve stromu s vybranou složkou nebo souborem v něm
 - ve stromu: → rozbalí nebo jde dovnitř, ← sbalí nebo jde ven, `*` rozbalí všechno pod složkou,
   Enter nebo dvojklik otevře složku v panelu, Tab přejde na soubory pod stromem
+- psaní ve stromu hledá složku podle začátku jména i ve sbalených větvích (podporuje `*` a `?`,
+  začít jde jen `?`, protože `*` rozbaluje): ↑/↓ další shoda, Backspace ubere písmeno, Esc hledání ukončí; co se cestou rozbalilo, se samo zase
+  sbalí; v souborech pod stromem se stejně hledá soubor
 
 **Mapa velikostí** (Ctrl+G) aktivního panelu se zobrazí v místě druhého: čím větší soubor nebo
 složka, tím větší plocha

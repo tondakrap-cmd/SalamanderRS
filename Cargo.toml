@@ -10,7 +10,7 @@ authors = ["Salamander RS contributors"]
 [features]
 default = ["gui"]
 # The GTK application; the Android library is built without it.
-gui = ["dep:gtk", "dep:serde_json"]
+gui = ["dep:gtk"]
 
 [[bin]]
 name = "salamander-rs"
@@ -21,13 +21,15 @@ gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = tru
 async-channel = "2"
 chrono = "0.4"
 libc = "0.2"
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 trash = "5"
 
 [target.'cfg(target_os = "android")'.dependencies]
+getrandom = "0.4"
 jni = "0.21"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -48,6 +50,8 @@ windows-sys = { version = "0.61", features = [
 pkg-config = "0.3"
 
 [dev-dependencies]
+getrandom = "0.4"
+sha2 = "0.10"
 tempfile = "3"
 
 [package.metadata.deb]

@@ -30,14 +30,20 @@ class JobRunner(private val activity: Activity) {
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
 
     /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
-    fun start(title: String, job: (Core.Callback) -> String, cancel: () -> Unit = Core::cancel, done: (List<String>) -> Unit) {
+    fun start(
+        title: String,
+        job: (Core.Callback) -> String,
+        cancel: () -> Unit = Core::cancel,
+        message: String = "Připravuji…",
+        done: (List<String>) -> Unit,
+    ) {
         if (running) return Toast.makeText(activity, "Předchozí operace ještě běží.", Toast.LENGTH_LONG).show()
         running = true
         directories = null
         val current = TextView(activity).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.MIDDLE
-            text = "Připravuji…"
+            text = message
         }
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
@@ -143,10 +149,18 @@ class JobRunner(private val activity: Activity) {
             .show()
     }
 
+    /** Asks the disk or the cloud, so not for the UI thread. */
     private fun describe(path: String): String {
-        val file = File(path)
+        val (size, modified) = if (isCloud(path)) {
+            Core.stat(path).split('\u0000').map { it.toLongOrNull() }
+        } else {
+            File(path).let { listOf(it.length(), it.lastModified() / 1000) }
+        }
         val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
-        return "${Formatter.formatFileSize(activity, file.length())}, ${date.format(java.util.Date(file.lastModified()))}"
+        return listOfNotNull(
+            size?.let { Formatter.formatFileSize(activity, it) },
+            modified?.let { date.format(java.util.Date(it * 1000)) },
+        ).joinToString(", ").ifEmpty { "nezjištěno" }
     }
 
     /** The job thread is already waiting in take() or is just about to. */

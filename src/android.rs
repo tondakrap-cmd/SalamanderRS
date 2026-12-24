@@ -5,10 +5,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jstring};
-use jni::JNIEnv;
+use std::fs;
+use std::io::Write;
+use std::sync::Arc;
 
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
+use jni::sys::{jboolean, jstring};
+use jni::{JNIEnv, JavaVM};
+
+use crate::drive::http::{Header, Http, Request, Response};
+use crate::drive::{self, Drives, Endpoints, Seal};
 use crate::mobile::{self, Ui};
 use crate::ops::ConflictAction;
 
@@ -57,6 +63,157 @@ impl Ui for JavaUi<'_, '_> {
     }
 }
 
+/// The classes of Kotlin that the core calls on its own.
+struct Java {
+    vm: JavaVM,
+    net: GlobalRef,
+    token_key: GlobalRef,
+}
+
+impl From<jni::errors::Error> for drive::Error {
+    fn from(error: jni::errors::Error) -> drive::Error {
+        drive::Error::Other(error.to_string())
+    }
+}
+
+/// Runs `body` in a frame that frees its objects; a Java exception becomes an error with its text.
+fn call_java<R>(vm: &JavaVM, body: impl FnOnce(&mut JNIEnv) -> drive::Result<R>) -> drive::Result<R> {
+    let mut env = vm.attach_current_thread()?;
+    let result = env.with_local_frame(32, body);
+    if !env.exception_check()? {
+        return result;
+    }
+    let exception = env.exception_occurred()?;
+    env.exception_clear()?;
+    let message = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+        let text = JString::from(env.call_method(&exception, "toString", "()Ljava/lang/String;", &[])?.l()?);
+        let message = JString::from(env.call_method(&exception, "getMessage", "()Ljava/lang/String;", &[])?.l()?);
+        string(env, if message.is_null() { &text } else { &message })
+    });
+    env.delete_local_ref(exception)?;
+    Err(drive::Error::Other(message?))
+}
+
+impl Http for Java {
+    fn send(
+        &self,
+        request: &Request,
+        output: Option<&Path>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> drive::Result<Response> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(drive::Error::Cancelled);
+        }
+        let result = call_java(&self.vm, |env| {
+            let headers = env.new_object_array(2 * request.headers.len() as i32, "java/lang/String", JObject::null())?;
+            let texts = request.headers.iter().flat_map(|(name, value)| [*name, value.as_str()]);
+            for (index, text) in texts.enumerate() {
+                let text = env.new_string(text)?;
+                env.set_object_array_element(&headers, index as i32, &text)?;
+                env.delete_local_ref(text)?;
+            }
+            let body = match request.body {
+                Some(body) => env.byte_array_from_slice(body)?.into(),
+                None => JObject::null(),
+            };
+            let (method, url) = (JObject::from(env.new_string(request.method)?), JObject::from(env.new_string(&request.url)?));
+            // Only what belongs to the job is interrupted together with it.
+            let of_job = std::ptr::eq(cancel, &CANCEL);
+            let exchange = env
+                .call_static_method(
+                    &self.net,
+                    "open",
+                    "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BZ)Lcz/k4/salamander/Net$Exchange;",
+                    &[(&method).into(), (&url).into(), (&headers).into(), (&body).into(), of_job.into()],
+                )?
+                .l()?;
+            let received = receive(env, &exchange, output, cancel, progress);
+            // The exception that ended the exchange has to wait until it is closed.
+            let pending = if env.exception_check()? { Some(env.exception_occurred()?) } else { None };
+            env.exception_clear()?;
+            env.call_method(&exchange, "close", "()V", &[])?;
+            if let Some(exception) = pending {
+                env.throw(exception)?;
+            }
+            received
+        });
+        // An interrupted exchange ends with some error of its own.
+        if result.is_err() && cancel.load(Ordering::Relaxed) {
+            return Err(drive::Error::Cancelled);
+        }
+        result
+    }
+}
+
+fn receive(
+    env: &mut JNIEnv,
+    exchange: &JObject,
+    output: Option<&Path>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> drive::Result<Response> {
+    let mut response = Response { status: env.call_method(exchange, "getStatus", "()I", &[])?.i()? as u16, ..Response::default() };
+    for header in Header::ALL {
+        let name = JObject::from(env.new_string(header.name())?);
+        let value = env.call_method(exchange, "header", "(Ljava/lang/String;)Ljava/lang/String;", &[(&name).into()])?.l()?;
+        if !value.is_null() {
+            response.headers[header as usize] = Some(string(env, &JString::from(value))?);
+        }
+    }
+    let written = |error: std::io::Error| drive::Error::Other(format!("soubor nelze zapsat: {error}"));
+    let mut file = match output {
+        Some(output) if response.is_success() => {
+            Some(fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(written)?)
+        }
+        _ => None,
+    };
+    let array: JByteArray = env.new_byte_array(1 << 16)?;
+    let mut buffer = vec![0i8; 1 << 16];
+    let mut done = 0;
+    loop {
+        let length = env.call_method(exchange, "read", "([B)I", &[(&array).into()])?.i()?;
+        // An interrupted exchange may look like a finished one.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(drive::Error::Cancelled);
+        }
+        let Ok(length) = usize::try_from(length) else { return Ok(response) };
+        env.get_byte_array_region(&array, 0, &mut buffer[..length])?;
+        let data = buffer[..length].iter().map(|byte| *byte as u8);
+        match &mut file {
+            Some(file) => {
+                file.write_all(&data.collect::<Vec<u8>>()).map_err(written)?;
+                done += length as u64;
+                progress(done);
+            }
+            None => response.body.extend(data),
+        }
+    }
+}
+
+impl Java {
+    fn crypt(&self, method: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+        let result = call_java(&self.vm, |env| {
+            let data = JObject::from(env.byte_array_from_slice(data)?);
+            let result = env.call_static_method(&self.token_key, method, "([B)[B", &[(&data).into()])?.l()?;
+            Ok(env.convert_byte_array(JByteArray::from(result))?)
+        });
+        result.map_err(|error| format!("Klíč v telefonu nejde použít: {error}"))
+    }
+}
+
+struct TokenKey(Arc<Java>);
+
+impl Seal for TokenKey {
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        self.0.crypt("seal", plain)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+        self.0.crypt("open", sealed)
+    }
+}
+
 /// Converts the result; a panic becomes a Java exception instead of killing the process.
 fn respond<'local>(mut env: JNIEnv<'local>, body: impl FnOnce(&mut JNIEnv<'local>) -> jni::errors::Result<String>) -> jstring {
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -89,12 +246,27 @@ fn paths(env: &mut JNIEnv, array: &JObjectArray) -> jni::errors::Result<Vec<Path
 }
 
 #[no_mangle]
-extern "system" fn Java_cz_k4_salamander_Core_init<'l>(env: JNIEnv<'l>, _: JClass<'l>, temp: JString<'l>) -> jstring {
+extern "system" fn Java_cz_k4_salamander_Core_init<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    temp: JString<'l>,
+    accounts: JString<'l>,
+) -> jstring {
     respond(env, |env| {
         std::env::set_var("TMPDIR", string(env, &temp)?);
         // Makes libarchive treat names as UTF-8; the initial "C" locale is plain ASCII.
         unsafe { libc::setlocale(libc::LC_CTYPE, b"C.UTF-8\0".as_ptr() as *const c_char) };
         crate::archive::cleanup_temp();
+        if drive::global().is_err() {
+            let mut class = |name: &str| {
+                let class = env.find_class(name)?;
+                env.new_global_ref(class)
+            };
+            let (net, token_key) = (class("cz/k4/salamander/Net")?, class("cz/k4/salamander/TokenKey")?);
+            let java = Arc::new(Java { vm: env.get_java_vm()?, net, token_key });
+            let accounts = PathBuf::from(string(env, &accounts)?);
+            drive::set_global(Drives::load(accounts, java.clone(), Box::new(TokenKey(java)), Endpoints::default()));
+        }
         Ok(env!("CARGO_PKG_VERSION").to_owned())
     })
 }
@@ -151,7 +323,7 @@ extern "system" fn Java_cz_k4_salamander_Core_measure<'l>(env: JNIEnv<'l>, _: JC
 }
 
 #[no_mangle]
-extern "system" fn Java_cz_k4_salamander_Core_cancel<'l>(_: JNIEnv<'l>, _: JClass<'l>) {
+extern "system" fn Java_cz_k4_salamander_Core_cancelJob<'l>(_: JNIEnv<'l>, _: JClass<'l>) {
     CANCEL.store(true, Ordering::Relaxed);
 }
 
@@ -171,4 +343,42 @@ extern "system" fn Java_cz_k4_salamander_Core_rename<'l>(env: JNIEnv<'l>, _: JCl
 #[no_mangle]
 extern "system" fn Java_cz_k4_salamander_Core_extractToTemp<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) -> jstring {
     respond(env, |env| Ok(mobile::extract_to_temp(Path::new(&string(env, &path)?))))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_stat<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::stat(Path::new(&string(env, &path)?))))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_cloudAccounts<'l>(env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
+    respond(env, |_| Ok(mobile::cloud_accounts()))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_startSignIn<'l>(env: JNIEnv<'l>, _: JClass<'l>, kind: JString<'l>, name: JString<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::start_sign_in(&string(env, &kind)?, &string(env, &name)?)))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_finishSignIn<'l>(env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
+    respond(env, |_| {
+        CANCEL.store(false, Ordering::Relaxed);
+        Ok(mobile::change_account("finish", &[], &CANCEL))
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_changeAccount<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    job: JString<'l>,
+    arguments: JObjectArray<'l>,
+) -> jstring {
+    respond(env, |env| {
+        let job = string(env, &job)?;
+        let arguments: Vec<String> =
+            paths(env, &arguments)?.into_iter().map(|text| text.to_string_lossy().into_owned()).collect();
+        Ok(mobile::change_account(&job, &arguments, &AtomicBool::new(false)))
+    })
 }

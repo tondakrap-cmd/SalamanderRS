@@ -139,9 +139,13 @@ impl PreviewPage {
         }
         self.message.set_text(&message);
         self.picture.set_paintable(texture.as_ref());
-        self.text.buffer().set_text(&text);
-        self.text_scroll.hadjustment().set_value(0.0);
-        self.text_scroll.vadjustment().set_value(0.0);
+        // The same text read again stays where the user has scrolled it.
+        let buffer = self.text.buffer();
+        if buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) != text {
+            buffer.set_text(&text);
+            self.text_scroll.hadjustment().set_value(0.0);
+            self.text_scroll.vadjustment().set_value(0.0);
+        }
         self.status.set_text(&preview.status);
         if had_focus {
             self.focus();

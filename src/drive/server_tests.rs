@@ -553,6 +553,13 @@ fn never_loses_a_file_moved_onto_itself() {
         assert_eq!(errors(&world.run(true, &[world.remote(source)], &world.remote(target))), ["zdroj a cíl jsou stejné"]);
     }
     assert!(!errors(&world.run(true, &[world.remote("dir")], &world.remote("alias"))).is_empty());
+    // The target is a link to the source, or the other way round.
+    fs::create_dir(root.join("links")).unwrap();
+    symlink("../dir/a.txt", root.join("links/a.txt")).unwrap();
+    for (source, target) in [("dir/a.txt", "links"), ("links/a.txt", "dir")] {
+        assert_eq!(errors(&world.run(true, &[world.remote(source)], &world.remote(target))), ["zdroj a cíl jsou stejné"]);
+        assert_eq!(fs::read_to_string(root.join("dir/a.txt")).unwrap(), "alpha");
+    }
     // The same computer under another name.
     world.drives.servers.put(Server { host: "localhost".into(), ..world.ssh.server("Jinak") }).unwrap();
     world.script.expect(&[YES, Some(("tajné", false))]);

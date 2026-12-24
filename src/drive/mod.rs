@@ -276,8 +276,9 @@ pub trait Service: Send + Sync {
     fn identity(&self, cancel: &AtomicBool) -> Result<String>;
     /// Whether two names that differ only in case are the same.
     fn ignores_case(&self) -> bool;
-    /// The same for all paths that lead to the same item through links to directories.
-    fn canonical(&self, path: &str, _cancel: &AtomicBool) -> Result<String> {
+    /// The same for all paths that lead to the same item through links to directories; with
+    /// `follow` also through a link to an existing file at the end.
+    fn canonical(&self, path: &str, _follow: bool, _cancel: &AtomicBool) -> Result<String> {
         Ok(path.to_owned())
     }
 }

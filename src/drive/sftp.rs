@@ -421,7 +421,10 @@ impl Service for Remote {
         false
     }
 
-    fn canonical(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
+    fn canonical(&self, path: &str, follow: bool, cancel: &AtomicBool) -> Result<String> {
+        if follow {
+            return absolute(self.run(true, cancel, |sftp| sftp.realpath(Path::new(path)))?);
+        }
         if path == "/" {
             return Ok(path.to_owned());
         }

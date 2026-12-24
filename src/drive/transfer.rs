@@ -235,8 +235,13 @@ impl Job<'_> {
         };
         if let Some((service, from, to)) = same_account {
             let key = |path: &str| if service.ignores_case() { path.to_lowercase() } else { path.to_owned() };
-            let (from_key, to_key) = (key(&service.canonical(&from.path, self.cancel)?), key(&service.canonical(&to.path, self.cancel)?));
+            let canonical = |path: &str, follow| service.canonical(path, follow, self.cancel).map(|path| key(&path));
+            let (from_key, to_key) = (canonical(&from.path, false)?, canonical(&to.path, false)?);
             if from_key == to_key {
+                return super::other("zdroj a cíl jsou stejné");
+            }
+            // An upload goes through a link, which may lead to the source.
+            if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
                 return super::other("zdroj a cíl jsou stejné");
             }
             if to_key.starts_with(&format!("{from_key}/")) {

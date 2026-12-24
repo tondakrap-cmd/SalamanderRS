@@ -38,6 +38,8 @@ struct Ssh {
     connections: AtomicUsize,
     /// Closes connections made so far.
     generation: AtomicUsize,
+    /// The SFTP server does not answer, although the connection works.
+    stalled: AtomicBool,
 }
 
 struct Connection {
@@ -106,10 +108,14 @@ impl server::Handler for Connection {
         let (sender, receiver) = mpsc::channel::<Vec<u8>>();
         self.inputs.insert(channel, sender);
         std::thread::spawn(move || receiver.iter().take_while(|data| stdin.write_all(data).is_ok()).count());
+        let ssh = Arc::clone(&self.ssh);
         let (handle, runtime) = (session.handle(), tokio::runtime::Handle::current());
         std::thread::spawn(move || {
             let mut buffer = vec![0; 32 * 1024];
             while let Ok(length @ 1..) = stdout.read(&mut buffer) {
+                while ssh.stalled.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 if runtime.block_on(handle.data(channel, buffer[..length].to_vec())).is_err() {
                     break;
                 }
@@ -120,7 +126,10 @@ impl server::Handler for Connection {
     }
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], _: &mut server::Session) -> Outcome<()> {
-        let _ = self.inputs[&channel].send(data.to_vec());
+        // Some may still come after the channel was closed.
+        if let Some(input) = self.inputs.get(&channel) {
+            let _ = input.send(data.to_vec());
+        }
         Ok(())
     }
 
@@ -149,6 +158,7 @@ impl Ssh {
             host_key: new_key().into(),
             connections: AtomicUsize::new(0),
             generation: AtomicUsize::new(0),
+            stalled: AtomicBool::new(false),
         });
         let served = Arc::clone(&ssh);
         std::thread::spawn(move || {
@@ -618,4 +628,36 @@ fn unreadable_names_never_lead_to_another_file() {
     assert!(unreadable.exists() && world.local().join("dir/\u{fffd}").exists());
     assert!(!errors(&transfer::delete(&world.drives, &[world.remote("dir")], &NO, &mut Overwrite)).is_empty());
     assert!(unreadable.exists());
+}
+
+#[test]
+fn a_stopped_server_does_not_block_cancelling() {
+    let Some(world) = World::connected() else { return };
+    let (service, root) = (world.service(), world.root());
+    fs::write(root.join("big"), vec![7; 20_000_000]).unwrap();
+    let path = root.join("big").to_str().unwrap().to_owned();
+    let source = world.local().join("source");
+    fs::write(&source, vec![7; 20_000_000]).unwrap();
+    service.stat(&path, &NO).unwrap();
+    let connections = world.ssh.connections();
+    for upload in [false, true] {
+        let cancel = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let mut progress = |_| {
+            world.ssh.stalled.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let mut control = Control { cancel: &cancel, progress: &mut progress };
+        let result = if upload {
+            service.upload(&source, &format!("{path}-copy"), false, &mut control)
+        } else {
+            service.download(&path, &world.local().join("target"), &mut control)
+        };
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(30));
+        // Only the channel is given up, not the connection.
+        world.ssh.stalled.store(false, Ordering::Relaxed);
+        assert!(service.stat(&path, &NO).unwrap().is_some());
+        assert_eq!(world.ssh.connections(), connections, "upload: {upload}");
+    }
 }

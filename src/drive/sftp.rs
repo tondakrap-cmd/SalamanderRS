@@ -2,12 +2,12 @@
 
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::servers::{Server, Servers};
-use super::ssh::{self, Secrets, Session};
+use super::ssh::{self, Channel, Secrets, Session};
 use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
 use crate::remote::log::log;
 use crate::remote::sftp::{
@@ -22,7 +22,7 @@ struct Link {
     session: Option<Session>,
     /// Counts the connections; a channel of an earlier one must not come back.
     number: u64,
-    idle: Vec<Sftp>,
+    idle: Vec<Channel>,
     busy: usize,
     used: Option<Instant>,
     secrets: Secrets,
@@ -38,7 +38,7 @@ pub struct Remote {
 /// An SFTP session taken from the connection for one operation, so that a long transfer does
 /// not block browsing.
 struct Lease {
-    sftp: Sftp,
+    channel: Channel,
     number: u64,
 }
 
@@ -160,13 +160,13 @@ impl Remote {
             link.number += 1;
             link.session = Some(ssh::connect(&servers, &self.server, &mut link.secrets, cancel)?);
         }
-        let sftp = match (link.idle.pop(), &link.session) {
-            (Some(sftp), _) => sftp,
+        let channel = match (link.idle.pop(), &link.session) {
+            (Some(channel), _) => channel,
             (None, Some(session)) => session.open(cancel)?,
             (None, None) => return Err(Error::Cancelled),
         };
         link.busy += 1;
-        Ok(Lease { sftp, number: link.number })
+        Ok(Lease { channel, number: link.number })
     }
 
     /// Takes the session back unless it is broken.
@@ -176,7 +176,7 @@ impl Remote {
             link.busy = link.busy.saturating_sub(1);
             link.used = Some(Instant::now());
             if usable && !link.closed {
-                link.idle.push(lease.sftp);
+                link.idle.push(lease.channel);
             }
         }
     }
@@ -187,9 +187,13 @@ impl Remote {
         let mut repeat = repeat;
         loop {
             let mut lease = self.lease(cancel)?;
-            let result = work(&mut lease.sftp);
+            let result = lease.channel.run(cancel, &mut work);
             let broken = result.as_ref().is_err_and(SftpError::is_connection);
             self.release(lease, !broken);
+            // A server that has stopped was not waited for.
+            if broken && cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
             if !broken || !repeat {
                 return result.map_err(explain);
             }
@@ -223,7 +227,7 @@ fn failure(message: &str) -> SftpError {
 }
 
 fn delete_tree(sftp: &mut Sftp, path: &str, cancel: &AtomicBool) -> Answer<()> {
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) {
         return Err(SftpError::Cancelled);
     }
     // A link to a directory is only a link.

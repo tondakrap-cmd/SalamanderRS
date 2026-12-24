@@ -7,7 +7,7 @@ use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse as Reply};
@@ -26,6 +26,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection that has been idle may take to prove that it still works.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an open channel may be silent in the middle of an operation. The connection can
+/// work and answer keepalives even when the SFTP server behind it has stopped.
+const SILENCE: Duration = Duration::from_secs(60);
+/// The same after the user cancelled: replies on their way are awaited, so that the channel can
+/// be used again and an incomplete file removed.
+const SILENCE_CANCELLED: Duration = Duration::from_secs(5);
 const ATTEMPTS: usize = 3;
 
 fn runtime() -> &'static Runtime {
@@ -48,6 +54,57 @@ async fn within<T, E: Display>(limit: Duration, cancel: &AtomicBool, work: impl 
         () = cancelled => Err(Error::Cancelled),
         () = tokio::time::sleep(limit) => other("server neodpovídá"),
     }
+}
+
+/// Waits for the server during an operation, but not when it stays silent.
+fn attend(cancelled: &AtomicBool, work: impl Future<Output = io::Result<usize>>) -> io::Result<usize> {
+    let silence = async {
+        let start = tokio::time::Instant::now();
+        let limit = || if cancelled.load(Ordering::Relaxed) { SILENCE_CANCELLED } else { SILENCE };
+        while start.elapsed() < limit() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    runtime().block_on(async {
+        tokio::select! {
+            biased;
+            result = work => result,
+            () = silence => Err(io::Error::new(io::ErrorKind::TimedOut, "server neodpovídá")),
+        }
+    })
+}
+
+/// An SFTP session whose streams know when the running operation was cancelled.
+pub struct Channel {
+    sftp: Sftp,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Channel {
+    /// Runs `work`; `cancel` also ends its waiting for a server that has stopped.
+    pub fn run<T>(&mut self, cancel: &AtomicBool, work: impl FnOnce(&mut Sftp) -> T) -> T {
+        watch(cancel, &self.cancelled, || work(&mut self.sftp))
+    }
+}
+
+/// Copies `cancel` to `copy` while `work` runs. The streams live longer than `cancel`, so they
+/// cannot borrow it.
+fn watch<T>(cancel: &AtomicBool, copy: &AtomicBool, work: impl FnOnce() -> T) -> T {
+    copy.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        // Dropped after the work, even when it panics, which ends the thread.
+        let (_running, ended) = mpsc::channel::<()>();
+        // Without the thread the longer limit still applies.
+        let _ = std::thread::Builder::new().name("ssh-cancel".to_owned()).spawn_scoped(scope, move || {
+            while ended.recv_timeout(Duration::from_millis(100)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if cancel.load(Ordering::Relaxed) {
+                    copy.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        work()
+    })
 }
 
 /// What the user entered; kept only in memory for connecting again.
@@ -121,37 +178,50 @@ impl Session {
     }
 
     /// Starts another SFTP session in this connection.
-    pub fn open(&self, cancel: &AtomicBool) -> Result<Sftp> {
+    pub fn open(&self, cancel: &AtomicBool) -> Result<Channel> {
         let stream = runtime().block_on(async {
             let channel = within(ANSWER_TIMEOUT, cancel, self.handle.channel_open_session()).await?;
             within(ANSWER_TIMEOUT, cancel, channel.request_subsystem(true, "sftp")).await?;
             Ok::<Stream, Error>(channel.into_stream())
         })?;
         let (reader, writer) = tokio::io::split(stream);
-        Sftp::new(Box::new(Reader(Some(reader))), Box::new(Writer(Some(writer))))
-            .map_err(|error| Error::Other(format!("server nenabízí SFTP: {error}")))
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader = Reader { half: Some(reader), cancelled: Arc::clone(&cancelled) };
+        let writer = Writer { half: Some(writer), cancelled: Arc::clone(&cancelled) };
+        match watch(cancel, &cancelled, || Sftp::new(Box::new(reader), Box::new(writer))) {
+            Ok(sftp) => Ok(Channel { sftp, cancelled }),
+            Err(_) if cancel.load(Ordering::Relaxed) => Err(Error::Cancelled),
+            Err(error) => other(&format!("server nenabízí SFTP: {error}")),
+        }
     }
 }
 
 type Stream = ChannelStream<client::Msg>;
 
-struct Reader(Option<ReadHalf<Stream>>);
-struct Writer(Option<WriteHalf<Stream>>);
+struct Reader {
+    half: Option<ReadHalf<Stream>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct Writer {
+    half: Option<WriteHalf<Stream>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 impl Read for Reader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // A dead connection ends by itself, because the server does not answer keepalives.
-        self.0.as_mut().map_or(Ok(0), |half| runtime().block_on(half.read(buffer)))
+        self.half.as_mut().map_or(Ok(0), |half| attend(&self.cancelled, half.read(buffer)))
     }
 }
 
 impl Write for Writer {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.0.as_mut().map_or(Ok(0), |half| runtime().block_on(half.write(data)))
+        self.half.as_mut().map_or(Ok(0), |half| attend(&self.cancelled, half.write(data)))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.as_mut().map_or(Ok(()), |half| runtime().block_on(half.flush()))
+        let Some(half) = &mut self.half else { return Ok(()) };
+        attend(&self.cancelled, async { half.flush().await.map(|()| 0) }).map(drop)
     }
 }
 
@@ -159,14 +229,14 @@ impl Write for Writer {
 impl Drop for Reader {
     fn drop(&mut self) {
         let _guard = runtime().enter();
-        self.0 = None;
+        self.half = None;
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
         let _guard = runtime().enter();
-        self.0 = None;
+        self.half = None;
     }
 }
 

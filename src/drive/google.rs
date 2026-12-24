@@ -42,12 +42,18 @@ struct Node {
 
 type Nodes = Arc<Vec<Node>>;
 
+/// Names given to files, by the id of the directory and of the file, each with the name it was
+/// made from. A file keeps its name when another one with the same name goes away; otherwise a
+/// job with several of them would continue with a file the user has not chosen.
+pub type Aliases = Arc<Mutex<HashMap<String, HashMap<String, (String, String)>>>>;
+
 pub struct Google {
     session: Session,
     base: String,
     upload_base: String,
     /// Directory path and what is in it.
     cache: Mutex<HashMap<String, (Instant, Nodes)>>,
+    aliases: Aliases,
 }
 
 fn missing() -> Error {
@@ -63,8 +69,8 @@ fn numbered(name: &str, counter: usize) -> String {
 }
 
 impl Google {
-    pub fn new(session: Session, base: String, upload_base: String) -> Google {
-        Google { session, base, upload_base, cache: Mutex::default() }
+    pub fn new(session: Session, base: String, upload_base: String, aliases: Aliases) -> Google {
+        Google { session, base, upload_base, cache: Mutex::default(), aliases }
     }
 
     fn cache(&self) -> MutexGuard<'_, HashMap<String, (Instant, Nodes)>> {
@@ -84,7 +90,6 @@ impl Google {
         // The order keeps the numbers of files with the same name.
         let url = format!("{}/files?q={}&pageSize=1000&orderBy=createdTime&fields={fields}", self.base, encode(&query));
         let mut nodes: Vec<Node> = Vec::new();
-        let mut names = std::collections::HashSet::new();
         let mut page_token = String::new();
         loop {
             let url = if page_token.is_empty() { url.clone() } else { format!("{url}&pageToken={}", encode(&page_token)) };
@@ -94,12 +99,6 @@ impl Google {
                 let mime = text("mimeType");
                 let export = export_of(mime);
                 let wanted = clean_name(text("name")) + export.map_or("", |(extension, _)| extension);
-                let mut name = wanted.clone();
-                let mut counter = 2;
-                while !names.insert(name.clone()) {
-                    name = numbered(&wanted, counter);
-                    counter += 1;
-                }
                 let kind = if mime == DIRECTORY {
                     ItemKind::Directory
                 } else if export.is_some() || !mime.starts_with(OWN_TYPES) {
@@ -108,7 +107,7 @@ impl Google {
                     ItemKind::Special
                 };
                 let size = if kind == ItemKind::File { text("size").parse().unwrap_or(0) } else { 0 };
-                let item = Item { name, kind, size, modified: parse_time(&file["modifiedTime"]) };
+                let item = Item { name: wanted, kind, size, modified: parse_time(&file["modifiedTime"]) };
                 nodes.push(Node { id: text("id").to_owned(), mime: mime.to_owned(), item });
             }
             match page["nextPageToken"].as_str() {
@@ -116,9 +115,33 @@ impl Google {
                 _ => break,
             }
         }
+        self.name_apart(id, &mut nodes);
         let nodes = Arc::new(nodes);
         self.cache().insert(directory.to_owned(), (Instant::now(), Arc::clone(&nodes)));
         Ok(nodes)
+    }
+
+    /// Gives different names to files with the same one.
+    fn name_apart(&self, directory: &str, nodes: &mut [Node]) {
+        let mut aliases = self.aliases.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let known = aliases.remove(directory).unwrap_or_default();
+        let kept = |node: &Node| known.get(&node.id).filter(|(wanted, _)| *wanted == node.item.name).map(|(_, name)| name.clone());
+        let mut used: std::collections::HashSet<String> = nodes.iter().filter_map(kept).collect();
+        let mut named = HashMap::new();
+        for node in nodes {
+            let wanted = node.item.name.clone();
+            if let Some(name) = kept(node) {
+                node.item.name = name;
+            } else {
+                let mut counter = 2;
+                while !used.insert(node.item.name.clone()) {
+                    node.item.name = numbered(&wanted, counter);
+                    counter += 1;
+                }
+            }
+            named.insert(node.id.clone(), (wanted, node.item.name.clone()));
+        }
+        aliases.insert(directory.to_owned(), named);
     }
 
     fn children(&self, directory: &str, fresh: bool, cancel: &AtomicBool) -> Result<Nodes> {

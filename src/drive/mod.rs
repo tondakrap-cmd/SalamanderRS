@@ -282,6 +282,15 @@ struct Entry {
     service: Option<Arc<dyn Service>>,
     /// Free and total bytes, asked for only once in a while.
     space: Option<(Instant, Option<(u64, u64)>)>,
+    /// Counts the sign-ins; a session from an earlier one must not store its tokens.
+    sign_ins: u64,
+    aliases: google::Aliases,
+}
+
+impl Entry {
+    fn new(account: Account, tokens: Tokens) -> Entry {
+        Entry { account, tokens, service: None, space: None, sign_ins: 0, aliases: Default::default() }
+    }
 }
 
 /// All accounts, kept in one file.
@@ -330,7 +339,7 @@ impl Drives {
                 expires: opened["expires"].as_i64().unwrap_or(0),
                 refresh: opened["refresh"].as_str().unwrap_or_default().to_owned(),
             };
-            entries.push(Entry { account, tokens, service: None, space: None });
+            entries.push(Entry::new(account, tokens));
         }
         Arc::new(Drives { file, http, seal, endpoints, entries: entries.into(), waiting: Mutex::default() })
     }
@@ -397,7 +406,7 @@ impl Drives {
                 entry.service = None;
                 entry.account = account;
             }
-            None => entries.push(Entry { account, tokens: Tokens::default(), service: None, space: None }),
+            None => entries.push(Entry::new(account, Tokens::default())),
         }
         self.save(&entries)
     }
@@ -423,7 +432,7 @@ impl Drives {
         let waiting = self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         let (account, sign_in) = waiting.ok_or_else(|| Error::Other("Přihlášení nezačalo.".to_owned()))?;
         let tokens = sign_in.finish(&*self.http, SIGN_IN_TIMEOUT, cancel)?;
-        self.set_tokens(&account, &tokens)?;
+        self.set_tokens(&account, &tokens, None)?;
         let user = self.service(account.kind, &account.name)?.user(cancel)?;
         let mut entries = self.entries();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.account == account) {
@@ -432,7 +441,8 @@ impl Drives {
         self.save(&entries)
     }
 
-    fn set_tokens(&self, account: &Account, tokens: &Tokens) -> Result<()> {
+    /// `session` is the number of the sign-in that refreshed the tokens, `None` for a new sign-in.
+    fn set_tokens(&self, account: &Account, tokens: &Tokens, session: Option<u64>) -> Result<()> {
         let mut entries = self.entries();
         // The account may have been changed or removed in the meantime.
         let entry = entries.iter_mut().find(|entry| {
@@ -440,6 +450,15 @@ impl Drives {
             (known.kind, &known.name, &known.client_id) == (account.kind, &account.name, &account.client_id)
         });
         let Some(entry) = entry else { return Ok(()) };
+        match session {
+            Some(session) if session != entry.sign_ins => return Ok(()),
+            Some(_) => {}
+            // The service still has the old tokens, maybe of another user.
+            None => {
+                entry.sign_ins += 1;
+                entry.service = None;
+            }
+        }
         entry.tokens = tokens.clone();
         entry.space = None;
         self.save(&entries)
@@ -455,11 +474,11 @@ impl Drives {
         if let Some(service) = &entry.service {
             return Ok(Arc::clone(service));
         }
-        let (drives, account) = (Arc::downgrade(self), entry.account.clone());
+        let (drives, account, session) = (Arc::downgrade(self), entry.account.clone(), entry.sign_ins);
         let changed = move |tokens: &Tokens| {
             if let Some(drives) = drives.upgrade() {
                 // The tokens in memory work even when they cannot be stored.
-                let _ = drives.set_tokens(&account, tokens);
+                let _ = drives.set_tokens(&account, tokens, Some(session));
             }
         };
         let config = Config::new(&entry.account, &self.endpoints);
@@ -467,7 +486,8 @@ impl Drives {
         let service: Arc<dyn Service> = match kind {
             Kind::OneDrive => Arc::new(graph::Graph::new(session, self.endpoints.graph.clone())),
             Kind::GoogleDrive => {
-                Arc::new(google::Google::new(session, self.endpoints.google_drive.clone(), self.endpoints.google_upload.clone()))
+                let (base, upload) = (self.endpoints.google_drive.clone(), self.endpoints.google_upload.clone());
+                Arc::new(google::Google::new(session, base, upload, Arc::clone(&entry.aliases)))
             }
         };
         entry.service = Some(Arc::clone(&service));

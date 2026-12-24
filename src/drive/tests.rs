@@ -38,6 +38,8 @@ struct State {
     tokens: Vec<String>,
     refreshes: usize,
     challenge: String,
+    /// The refresh token that is valid now.
+    refresh: String,
     requests: Vec<String>,
     /// Answers "too many requests" this many times.
     busy: usize,
@@ -122,7 +124,7 @@ impl State {
         let value = |key: &str| form.get(key).map_or("", String::as_str);
         let known = match value("grant_type") {
             "authorization_code" => value("code") == "the code" && oauth::challenge(value("code_verifier")) == self.challenge,
-            "refresh_token" => value("refresh_token") == "refresh",
+            "refresh_token" => value("refresh_token") == self.refresh,
             _ => false,
         };
         if !known || value("client_id") != "client" {
@@ -133,7 +135,7 @@ impl State {
         self.tokens.push(access.clone());
         let mut tokens = json!({ "access_token": access, "expires_in": 3600 });
         if value("grant_type") == "authorization_code" {
-            tokens["refresh_token"] = json!("refresh");
+            tokens["refresh_token"] = json!(self.refresh);
         } else {
             self.refreshes += 1;
         }
@@ -349,7 +351,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> Option<()> {
 impl Fake {
     pub fn start() -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let state = State { url: format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port()), ..State::default() };
+        let state = State { url: format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port()), refresh: "refresh".into(), ..State::default() };
         let state = Arc::new(Mutex::new(state));
         let served = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -713,4 +715,48 @@ fn places_and_encoding() {
     assert_eq!(oauth::base64(b"\xfb\xff\xfe\x00"), "-__-AA");
     // RFC 7636, appendix B.
     assert_eq!(oauth::challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+}
+
+#[test]
+fn equal_names_keep_belonging_to_the_same_files() {
+    let test = Test::new(Kind::GoogleDrive);
+    let add = |data: &str| {
+        let file = File { name: "same.txt".into(), mime: "text/plain".into(), parent: "root".into(), data: data.into(), ..File::default() };
+        test.fake.state().add(file);
+    };
+    ["1", "2", "3", "4", "5"].into_iter().for_each(add);
+    assert_eq!(test.names("/").len(), 5);
+    let mut script = Script { action: ConflictAction::Abort, conflicts: Vec::new(), cancel_at: None, cancel: Arc::default() };
+    let chosen = [test.cloud("/same.txt"), test.cloud("/same (2).txt")];
+    assert!(transfer::delete(&test.drives, &chosen, &AtomicBool::new(false), &mut script).errors.is_empty());
+    assert_eq!(test.names("/"), ["same (3).txt", "same (4).txt", "same (5).txt"]);
+    let down = test.dir("down");
+    test.ok(true, &[test.cloud("/same (3).txt"), test.cloud("/same (4).txt")], &down);
+    assert_eq!(fs::read_to_string(down.join("same (3).txt")).unwrap(), "3");
+    assert_eq!(fs::read_to_string(down.join("same (4).txt")).unwrap(), "4");
+    assert_eq!(test.names("/"), ["same (5).txt"]);
+    // The name that is free again goes to a new file.
+    add("6");
+    assert_eq!(test.names("/"), ["same (5).txt", "same.txt"]);
+    assert_eq!((test.read("/same (5).txt"), test.read("/same.txt")), ("5".to_owned(), "6".to_owned()));
+}
+
+#[test]
+fn new_sign_in_replaces_the_revoked_one() {
+    let test = Test::new(Kind::OneDrive);
+    let old = test.service();
+    {
+        let mut state = test.fake.state();
+        state.tokens.clear();
+        state.refresh = "another".to_owned();
+    }
+    let cancel = AtomicBool::new(false);
+    assert_eq!(old.list("/", &cancel).err(), Some(Error::Status(401, oauth::SIGN_IN_AGAIN.to_owned())));
+    test.fake.sign_in(&test.drives, Kind::OneDrive);
+    assert!(test.names("/").is_empty());
+    // A session from before must not store its tokens over the new ones.
+    let tokens = Tokens { refresh: "refresh".to_owned(), ..Tokens::default() };
+    let account = test.drives.accounts()[0].0.clone();
+    test.drives.set_tokens(&account, &tokens, Some(0)).unwrap();
+    assert_eq!(test.drives.entries()[0].tokens.refresh, "another");
 }

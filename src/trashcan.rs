@@ -182,9 +182,10 @@ mod tests {
 
     #[test]
     fn storages_are_recognized() {
-        let of = |path: &str| storage_of(Path::new(path)).map(|root| root.to_str().unwrap().to_owned());
-        assert_eq!(of("/storage/emulated/0/DCIM/a.jpg").as_deref(), Some("/storage/emulated/0"));
-        assert_eq!(of("/storage/1234-ABCD/a").as_deref(), Some("/storage/1234-ABCD"));
+        let of = |path: &str| storage_of(Path::new(path));
+        // Paths are compared, their text has backslashes on Windows.
+        assert_eq!(of("/storage/emulated/0/DCIM/a.jpg").as_deref(), Some(Path::new("/storage/emulated/0")));
+        assert_eq!(of("/storage/1234-ABCD/a").as_deref(), Some(Path::new("/storage/1234-ABCD")));
         assert_eq!((of("/storage"), of("/storage/emulated"), of("/data/a")), (None, None, None));
     }
 

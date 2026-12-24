@@ -8,6 +8,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::model::format_bytes;
+use crate::text;
 use crate::wait;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -15,7 +16,7 @@ const MAX_HEX_BYTES: usize = 64 * 1024;
 
 struct Rendered {
     text: String,
-    status: &'static str,
+    status: String,
 }
 
 struct ViewerState {
@@ -111,10 +112,7 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
             };
             let data = &state.data;
             let rendered = if state.hex.get() {
-                Rendered {
-                    text: hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]),
-                    status: "Hexadecimální výpis",
-                }
+                hex_content(data)
             } else {
                 render_content(data)
             };
@@ -274,41 +272,25 @@ fn read_limited(reader: impl Read) -> io::Result<Vec<u8>> {
 fn render_content(data: &[u8]) -> Rendered {
     let truncated = data.len() > MAX_BYTES;
     let data = &data[..data.len().min(MAX_BYTES)];
-    let status = if truncated {
-        "Zobrazeno prvních 10 MiB"
-    } else if data.contains(&0) || std::str::from_utf8(data).is_err() {
-        "Hexadecimální výpis"
-    } else {
-        "Textový soubor"
-    };
-
-    if !data.contains(&0) {
-        match std::str::from_utf8(data) {
-            Ok(text) => {
-                return Rendered {
-                    text: text.to_owned(),
-                    status,
-                };
-            }
-            Err(error) if truncated && error.error_len().is_none() => {
-                let prefix = std::str::from_utf8(&data[..error.valid_up_to()])
-                    .expect("UTF-8 prefix reported valid by Utf8Error");
-                return Rendered {
-                    text: prefix.to_owned(),
-                    status,
-                };
-            }
-            Err(_) => {}
+    match text::decode(data, truncated) {
+        Some(decoded) => {
+            let kind = if truncated { "Zobrazeno prvních 10 MiB" } else { "Textový soubor" };
+            // UTF-8 goes without saying.
+            let status = match decoded.encoding {
+                "UTF-8" => kind.to_owned(),
+                encoding => format!("{kind}, {encoding}"),
+            };
+            Rendered { text: decoded.text, status }
         }
-    }
-
-    Rendered {
-        text: hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]),
-        status,
+        None => hex_content(data),
     }
 }
 
-fn hex_dump(data: &[u8]) -> String {
+fn hex_content(data: &[u8]) -> Rendered {
+    Rendered { text: hex_dump(&data[..data.len().min(MAX_HEX_BYTES)]), status: "Hexadecimální výpis".to_owned() }
+}
+
+pub fn hex_dump(data: &[u8]) -> String {
     let mut output = String::new();
     for (line, bytes) in data.chunks(16).enumerate() {
         use std::fmt::Write;
@@ -370,6 +352,12 @@ mod tests {
         let rendered = render_content("Příliš žluťoučký kůň\n".as_bytes());
         assert_eq!(rendered.text, "Příliš žluťoučký kůň\n");
         assert_eq!(rendered.status, "Textový soubor");
+    }
+
+    #[test]
+    fn older_czech_text_is_no_binary_data() {
+        let rendered = render_content(b"\x9akola\n");
+        assert_eq!((rendered.text.as_str(), rendered.status.as_str()), ("škola\n", "Textový soubor, Windows-1250"));
     }
 
     #[test]

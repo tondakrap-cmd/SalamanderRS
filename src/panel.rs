@@ -25,6 +25,10 @@ use crate::treemap::{self, Counts, Listed, Node, Scanner};
 use crate::treemap_ui::{SizeMap, Step};
 use crate::wait;
 
+#[path = "panel_preview.rs"]
+mod preview_page;
+use preview_page::{PreviewPage, PreviewState};
+
 const HISTORY_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -305,6 +309,7 @@ struct PanelState {
     refresh_pending: bool,
     disk_space: Option<DiskSpace>,
     map: MapState,
+    preview: PreviewState,
 }
 
 /// The size map of the directory shown in the panel.
@@ -410,9 +415,10 @@ pub struct Panel {
     places_button: gtk::Button,
     hotpaths_button: gtk::Button,
     pub path_entry: gtk::Entry,
-    /// The list with its labels, and the size map of the other panel.
+    /// The list with its labels, and the size map and the preview of the other panel.
     pages: gtk::Stack,
     map_page: Rc<MapPage>,
+    preview_page: Rc<PreviewPage>,
     waiting: Rc<WaitingCard>,
     view: gtk::ColumnView,
     /// Everything in the directory; what the filter lets through is in `filtered`, and
@@ -434,6 +440,7 @@ struct WeakPanel {
     path_entry: glib::WeakRef<gtk::Entry>,
     pages: glib::WeakRef<gtk::Stack>,
     map_page: Weak<MapPage>,
+    preview_page: Weak<PreviewPage>,
     waiting: Weak<WaitingCard>,
     view: glib::WeakRef<gtk::ColumnView>,
     store: glib::WeakRef<gio::ListStore>,
@@ -455,6 +462,7 @@ impl WeakPanel {
             path_entry: self.path_entry.upgrade()?,
             pages: self.pages.upgrade()?,
             map_page: self.map_page.upgrade()?,
+            preview_page: self.preview_page.upgrade()?,
             waiting: self.waiting.upgrade()?,
             view: self.view.upgrade()?,
             store: self.store.upgrade()?,
@@ -646,10 +654,12 @@ impl Panel {
         page.append(&status_label);
 
         let map_page = MapPage::new();
-        // The map starts at the same height as the list next to it.
+        let preview_page = PreviewPage::new();
+        // They start at the same height as the list next to them.
         let heading = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         heading.add_widget(&path_entry);
         heading.add_widget(&map_page.title);
+        heading.add_widget(&preview_page.title);
 
         let panel = Panel {
             root,
@@ -658,6 +668,7 @@ impl Panel {
             path_entry,
             pages,
             map_page: Rc::new(map_page),
+            preview_page: Rc::new(preview_page),
             waiting,
             view,
             store,
@@ -692,6 +703,7 @@ impl Panel {
                 refresh_pending: false,
                 disk_space: None,
                 map: MapState::default(),
+                preview: PreviewState::default(),
             })),
         };
 
@@ -716,6 +728,7 @@ impl Panel {
             if let Some(panel) = weak.upgrade() {
                 panel.update_info();
                 panel.follow_cursor();
+                panel.update_preview(false);
             }
         });
         let weak = panel.downgrade();
@@ -752,14 +765,16 @@ impl Panel {
         &self.view
     }
 
-    /// Sets what the buttons before the path do, also while the map of `other` covers the
-    /// panel: an action and a tooltip for the places and for the hot paths.
+    /// Sets what the buttons before the path do, also while the map or the preview of
+    /// `other` covers the panel: an action and a tooltip for the places and for the hot paths.
     pub fn set_heading_actions(&self, other: &Panel, places: (&str, &str), hotpaths: (&str, &str)) {
         for (button, (action, tooltip)) in [
             (&self.places_button, places),
             (&other.map_page.places_button, places),
+            (&other.preview_page.places_button, places),
             (&self.hotpaths_button, hotpaths),
             (&other.map_page.hotpaths_button, hotpaths),
+            (&other.preview_page.hotpaths_button, hotpaths),
         ] {
             button.set_action_name(Some(action));
             button.set_tooltip_text(Some(tooltip));
@@ -770,15 +785,19 @@ impl Panel {
     pub fn hotpaths_button<'a>(&'a self, other: &'a Panel) -> &'a gtk::Button {
         if other.map_active() {
             &other.map_page.hotpaths_button
+        } else if other.preview_active() {
+            &other.preview_page.hotpaths_button
         } else {
             &self.hotpaths_button
         }
     }
 
-    /// Gives keyboard focus to the list, or to its size map when the user works there.
+    /// Gives keyboard focus to the list, or to its size map or preview when the user works there.
     pub fn focus(&self) {
         if self.map_targeted() {
             self.map().grab_focus();
+        } else if self.preview_reading() {
+            self.focus_preview();
         } else {
             self.view.grab_focus();
             // The row focused last may differ from the cursor, which the map moves too.
@@ -1295,9 +1314,10 @@ impl Panel {
         self.map().step(step);
     }
 
-    /// The map of this panel will be shown in the place of `host`.
-    pub fn place_map_in(&self, host: &Panel) {
+    /// The map and the preview of this panel will be shown in the place of `host`.
+    pub fn place_pages_in(&self, host: &Panel) {
         host.pages.add_child(&self.map_page.root);
+        host.pages.add_child(&self.preview_page.root);
     }
 
     fn map_host(&self) -> Option<gtk::Stack> {
@@ -1308,6 +1328,7 @@ impl Panel {
         let Some(host) = self.map_host().filter(|_| !self.map_active()) else {
             return;
         };
+        self.hide_preview();
         self.state.borrow_mut().map.active = true;
         host.set_visible_child(&self.map_page.root);
         self.map().select(self.list_cursor_name());
@@ -1324,10 +1345,11 @@ impl Panel {
         self.state.borrow_mut().map = MapState::default();
         // The tree may be large; it is read again next time.
         self.map().set_tree(Node::directory(OsString::new()));
-        host.set_visible_child(&host.first_child().expect("page with the list"));
+        // First, otherwise the panel that appears would take the focus.
         if targeted {
             self.focus();
         }
+        host.set_visible_child(&host.first_child().expect("page with the list"));
     }
 
     /// Selects the item under the cursor of the list in the map.
@@ -1762,6 +1784,7 @@ impl Panel {
             path_entry: self.path_entry.downgrade(),
             pages: self.pages.downgrade(),
             map_page: Rc::downgrade(&self.map_page),
+            preview_page: Rc::downgrade(&self.preview_page),
             waiting: Rc::downgrade(&self.waiting),
             view: self.view.downgrade(),
             store: self.store.downgrade(),
@@ -1972,6 +1995,7 @@ impl Panel {
             self.update_map(same_directory && !quiet);
             self.update_map_labels();
         }
+        self.update_preview(same_directory && !quiet);
         self.update_info();
         self.update_status();
 

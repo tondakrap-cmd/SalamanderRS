@@ -69,12 +69,14 @@ pub(super) fn install_filter(window: &gtk::ApplicationWindow, state: &Rc<WindowS
         });
     }
 
-    // The filter works with the list, so the size map does not stay the target of operations.
+    // The filter works with the list, so the size map does not stay the target of operations
+    // and Enter leads to the list, not to the preview.
     let focus = gtk::EventControllerFocus::new();
     let weak_state = Rc::downgrade(state);
     focus.connect_enter(move |_| {
         if let Some(state) = weak_state.upgrade() {
             state.active_panel().set_map_targeted(false);
+            state.active_panel().set_preview_reading(false);
             highlight_active(&state);
         }
     });

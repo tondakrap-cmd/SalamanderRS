@@ -614,6 +614,9 @@ impl Index {
     }
 }
 
+/// The preview reads every archive the cursor stops at.
+const CACHE_LIMIT: usize = 32;
+
 type CacheEntry = (SystemTime, u64, Arc<Index>);
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
@@ -650,10 +653,11 @@ pub fn index(path: &Path) -> Result<Arc<Index>, String> {
         format,
         write_format,
     });
-    cache()
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (stamp.0, stamp.1, Arc::clone(&index)));
+    let mut cache = cache().lock().unwrap();
+    if cache.len() >= CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (stamp.0, stamp.1, Arc::clone(&index)));
     Ok(index)
 }
 

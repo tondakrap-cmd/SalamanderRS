@@ -89,6 +89,15 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   porovnání se nepřepíšou a když se nezkopíruje vše, nic se nesmaže
 - symbolické odkazy a nečitelné složky se vynechají a v seznamu je to vidět
 
+**Náhled** (Ctrl+P) souboru pod kurzorem se zobrazí v místě druhého panelu a sleduje kurzor
+- text (UTF-8, UTF-16, Windows-1250 i ISO 8859-2), obrázky včetně správného otočení fotek, obsah
+  archivu nebo složky, ostatní soubory hexadecimálně; formáty obrázků podle knihovny gdk-pixbuf
+- ukazuje začátek souboru (256 KiB), celý ho zobrazí F3; funguje i uvnitř archivů, tam se samy
+  rozbalují jen soubory do 20 MiB
+- ze serveru ani z cloudu nic sám nestahuje
+- Tab přejde do náhledu a zpět, šipky v něm posouvají, Esc ho zavře; F5, F8 a další klávesy
+  pracují dál se souborem v seznamu
+
 **Mapa velikostí** (Ctrl+G) aktivního panelu se zobrazí v místě druhého: čím větší soubor nebo
 složka, tím větší plocha
 - sleduje kurzor v seznamu, klepnutí v mapě naopak přesune kurzor v seznamu; Tab přejde do
@@ -157,6 +166,7 @@ výpisy adresářů, každé stažení, nahrání, smazání, přejmenování, c
 Zobrazí se přes Vzdálené → Log vzdálených operací.
 
 **Prohlížeč (F3)** — text/hex (H), zalamování (W), hledání (Ctrl+F, F3/Shift+F3), Esc zavře.
+Texty mimo UTF-8 pozná a zobrazí: UTF-16, Windows-1250 a ISO 8859-2.
 
 Úplný přehled kláves je v aplikaci pod F1.
 
@@ -186,7 +196,7 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
 - aplikace žádá o přístup ke všem souborům, jinak by viděla jen svou vlastní složku; internet
   používá jen ke zjištění a stažení nové verze z GitHubu
 - chybí vzdálené servery SSH/SFTP (Android nemá program `ssh`) a koš; mazání je trvalé
-- chybí také hromadné přejmenování, synchronizace složek a mapa velikostí
+- chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí
 
 ## Sestavení
 

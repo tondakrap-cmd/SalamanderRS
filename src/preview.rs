@@ -14,7 +14,7 @@ use crate::archive::{self, ExtractRequest};
 use crate::model::{format_bytes, EntryKind};
 use crate::sys;
 use crate::text;
-use crate::tree::Tree;
+use crate::tree::{Tree, LONG_LIMIT, SHORT_LIMIT};
 use crate::viewer::hex_dump;
 
 const MAX_TEXT: usize = 256 * 1024;
@@ -39,6 +39,8 @@ pub enum Source {
 
 pub enum Content {
     Text(String),
+    /// A directory, also in an archive.
+    Tree(Box<Tree>),
     Image(gdk::Texture),
     /// Why there is nothing to see.
     Message(String),
@@ -56,7 +58,8 @@ impl Preview {
     }
 }
 
-pub fn load(source: &Source, show_hidden: bool, cancel: &AtomicBool) -> Preview {
+/// With `patient` a large directory is read for longer, because the user works with it.
+pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &AtomicBool) -> Preview {
     // An archive could have been moved to the cloud since the panel opened it.
     let (Source::Local(on_disk) | Source::Member { archive: on_disk, .. }) = source;
     // The listing in the panel may be old, so the attributes are read now, before any data.
@@ -64,7 +67,7 @@ pub fn load(source: &Source, show_hidden: bool, cancel: &AtomicBool) -> Preview 
         return Preview::message(message);
     }
     let result = match source {
-        Source::Local(path) => load_local(path, show_hidden, cancel),
+        Source::Local(path) => load_local(path, show_hidden, patient, cancel),
         Source::Member { archive, inner, is_dir: true, .. } => load_archive(archive, inner, show_hidden),
         Source::Member { size, .. } if *size > MAX_MEMBER => Ok(large_member()),
         Source::Member { archive, inner, .. } => load_member(archive, inner, cancel),
@@ -87,10 +90,11 @@ fn large_member() -> Preview {
     Preview::message(format!("Soubor v archivu má víc než {limit}, proto se nerozbaluje sám.\nZobrazí ho F3."))
 }
 
-fn load_local(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Preview, String> {
+fn load_local(path: &Path, show_hidden: bool, patient: bool, cancel: &AtomicBool) -> Result<Preview, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_dir() {
-        return Ok(show_tree(&Tree::read(path, show_hidden, cancel)?));
+        let limit = if patient { LONG_LIMIT } else { SHORT_LIMIT };
+        return Ok(show_tree(Tree::read(path, show_hidden, limit, cancel)?));
     }
     if !metadata.is_file() {
         // Reading a pipe or a device could wait forever.
@@ -107,7 +111,7 @@ fn load_archive(archive: &Path, inner: &Path, show_hidden: bool) -> Result<Previ
     if index.children(inner).is_none() {
         return Err("adresář v archivu neexistuje".to_owned());
     }
-    let mut preview = show_tree(&Tree::of_archive(&index, inner, show_hidden));
+    let mut preview = show_tree(Tree::of_archive(&index, inner, show_hidden));
     if inner.as_os_str().is_empty() {
         let files = index.entries.iter().filter(|entry| entry.kind != EntryKind::Directory);
         let (count, size) = files.fold((0, 0u64), |(count, size), entry| (count + 1, size.saturating_add(entry.size)));
@@ -203,13 +207,14 @@ fn texture(pixbuf: &Pixbuf) -> Option<gdk::Texture> {
     Some(texture.upcast())
 }
 
-fn show_tree(tree: &Tree) -> Preview {
+fn show_tree(tree: Tree) -> Preview {
+    let status = tree.status();
     let content = if tree.is_empty() {
         Content::Message("Složka je prázdná.".to_owned())
     } else {
-        Content::Text(tree.text())
+        Content::Tree(Box::new(tree))
     };
-    Preview { content, status: tree.status() }
+    Preview { content, status }
 }
 
 fn shorten_lines(text: &str) -> String {
@@ -234,14 +239,21 @@ mod tests {
     use crate::archive::PackFormat;
 
     fn load_path(path: &Path) -> Preview {
-        load(&Source::Local(path.to_path_buf()), false, &AtomicBool::new(false))
+        load(&Source::Local(path.to_path_buf()), false, false, &AtomicBool::new(false))
     }
 
     fn text_of(preview: &Preview) -> &str {
         match &preview.content {
             Content::Text(text) | Content::Message(text) => text,
             Content::Image(_) => panic!("a picture instead of a text"),
+            Content::Tree(_) => panic!("a tree instead of a text"),
         }
+    }
+
+    /// Files right in a directory.
+    fn files_of(preview: &Preview) -> Vec<&str> {
+        let Content::Tree(tree) = &preview.content else { panic!("not a tree") };
+        tree.folder(0).files.iter().filter_map(|file| file.name.to_str()).collect()
     }
 
     #[test]
@@ -289,13 +301,13 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("inside.txt"), "x").unwrap();
         assert_eq!(text_of(&load_path(&file)), "obsah");
-        assert!(text_of(&load_path(&folder)).contains("inside.txt"));
+        assert_eq!(files_of(&load_path(&folder)), ["inside.txt"]);
         for path in [&file, &folder] {
             sys::test_set_offline(path);
             assert!(text_of(&load_path(path)).contains("jen v cloudu"), "{path:?}");
         }
         let source = Source::Member { archive: file, inner: "a".into(), is_dir: true, size: 0 };
-        assert!(text_of(&load(&source, false, &AtomicBool::new(false))).contains("jen v cloudu"));
+        assert!(text_of(&load(&source, false, false, &AtomicBool::new(false))).contains("jen v cloudu"));
     }
 
     #[test]
@@ -308,7 +320,7 @@ mod tests {
         // The size as the panel knows it.
         let member = || {
             let source = Source::Member { archive: archive.clone(), inner: "report.txt".into(), is_dir: false, size: 5 };
-            load(&source, false, &cancel)
+            load(&source, false, false, &cancel)
         };
         raw_archive(&archive, &[("report.txt", REGULAR, "first"), ("report.txt", REGULAR, "last")]);
         assert_eq!(text_of(&member()), "last");
@@ -336,14 +348,14 @@ mod tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         let preview = load_path(&archive);
-        assert_eq!(text_of(&preview).trim(), "5 B  └─ tree/");
+        assert!(files_of(&preview).is_empty());
         assert!(preview.status.contains("celkem 1 souborů"), "{}", preview.status);
 
         let member = |inner: &str, is_dir, size| {
             let source = Source::Member { archive: archive.clone(), inner: inner.into(), is_dir, size };
-            load(&source, false, &cancel)
+            load(&source, false, false, &cancel)
         };
-        assert!(text_of(&member("tree", true, 0)).contains("note.txt"));
+        assert_eq!(files_of(&member("tree", true, 0)), ["note.txt"]);
         assert_eq!(text_of(&member("tree/note.txt", false, 5)), "obsah");
         assert!(text_of(&member("tree/note.txt", false, MAX_MEMBER + 1)).contains("F3"));
         assert!(text_of(&member("tree/other", false, 5)).contains("nelze"));

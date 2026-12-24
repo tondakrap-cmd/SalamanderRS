@@ -1,7 +1,7 @@
 //! The preview of the item under the cursor. Like the size map it takes the place of the other
 //! panel and follows the cursor of the list.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 use gtk::glib;
 use gtk::prelude::*;
 
-use super::{bottom_labels, heading_buttons, Location, Panel};
+use super::{bottom_labels, heading_buttons, EntryObject, Location, Panel};
 use crate::model::{format_modified, EntryKind, FileEntry};
 use crate::preview::{self, Content, Preview, Source};
+use crate::tree_ui::{FolderTree, TreeStep};
 use crate::wait::NOTICE_DELAY;
 
 /// Files the cursor only passes are not read.
@@ -47,6 +48,7 @@ pub(super) struct PreviewPage {
     content: gtk::Stack,
     text: gtk::TextView,
     text_scroll: gtk::ScrolledWindow,
+    tree: FolderTree,
     picture_page: gtk::Overlay,
     picture: gtk::Picture,
     message: gtk::Label,
@@ -93,6 +95,8 @@ impl PreviewPage {
         content.set_hexpand(true);
         content.add_child(&picture_page);
         content.add_child(&text_scroll);
+        let tree = FolderTree::new();
+        content.add_child(tree.widget());
 
         let (info, status) = bottom_labels();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -108,6 +112,7 @@ impl PreviewPage {
             content,
             text,
             text_scroll,
+            tree,
             picture_page,
             picture,
             message,
@@ -116,21 +121,41 @@ impl PreviewPage {
         }
     }
 
+    fn shows_tree(&self) -> bool {
+        self.content.visible_child().as_ref() == Some(self.tree.widget())
+    }
+
     fn focus(&self) {
-        if self.content.visible_child().as_ref() == Some(self.text_scroll.upcast_ref()) {
+        if self.shows_tree() {
+            self.tree.focus();
+        } else if self.content.visible_child().as_ref() == Some(self.text_scroll.upcast_ref()) {
             self.text.grab_focus();
         } else {
             self.picture.grab_focus();
         }
     }
 
-    fn show(&self, preview: Preview) {
+    /// `path` is the item shown.
+    fn show(&self, preview: Preview, path: &Path) {
         let had_focus = self.content.focus_child().is_some();
+        if let Content::Tree(tree) = preview.content {
+            let is_other = !self.shows_tree();
+            self.tree.set_tree(*tree, path.to_path_buf());
+            self.content.set_visible_child(self.tree.widget());
+            self.set_text("");
+            self.picture.set_paintable(None::<&gtk::gdk::Paintable>);
+            self.status.set_text(&preview.status);
+            if had_focus && is_other {
+                self.focus();
+            }
+            return;
+        }
         // Large contents are not kept once they are not visible.
         let (text, texture, message) = match preview.content {
             Content::Text(text) => (text, None, String::new()),
             Content::Image(texture) => (String::new(), Some(texture), String::new()),
             Content::Message(message) => (String::new(), None, message),
+            Content::Tree(_) => unreachable!("shown above"),
         };
         if text.is_empty() {
             self.content.set_visible_child(&self.picture_page);
@@ -139,16 +164,21 @@ impl PreviewPage {
         }
         self.message.set_text(&message);
         self.picture.set_paintable(texture.as_ref());
-        // The same text read again stays where the user has scrolled it.
-        let buffer = self.text.buffer();
-        if buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) != text {
-            buffer.set_text(&text);
-            self.text_scroll.hadjustment().set_value(0.0);
-            self.text_scroll.vadjustment().set_value(0.0);
-        }
+        self.set_text(&text);
+        self.tree.clear();
         self.status.set_text(&preview.status);
         if had_focus {
             self.focus();
+        }
+    }
+
+    fn set_text(&self, text: &str) {
+        // The same text read again stays where the user has scrolled it.
+        let buffer = self.text.buffer();
+        if buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) != text {
+            buffer.set_text(text);
+            self.text_scroll.hadjustment().set_value(0.0);
+            self.text_scroll.vadjustment().set_value(0.0);
         }
     }
 }
@@ -165,8 +195,99 @@ impl Panel {
     }
 
     pub fn set_preview_reading(&self, reading: bool) {
-        let preview = &mut self.state.borrow_mut().preview;
-        preview.reading = reading && preview.active;
+        {
+            let preview = &mut self.state.borrow_mut().preview;
+            let reading = reading && preview.active;
+            if std::mem::replace(&mut preview.reading, reading) == reading {
+                return;
+            }
+        }
+        // A large directory was read only for a moment; now it is worth reading the rest.
+        if reading && self.tree_targeted() && self.preview_page.tree.is_unfinished() {
+            self.update_preview(true);
+        }
+    }
+
+    // ---- Tree of a directory ----
+
+    /// The user works with the item selected in the tree rather than with the list.
+    pub fn tree_targeted(&self) -> bool {
+        self.preview_reading() && self.preview_page.shows_tree()
+    }
+
+    pub fn tree_step(&self, step: TreeStep) {
+        if !self.preview_page.tree.is_in_files() {
+            self.preview_page.tree.step(step);
+        }
+    }
+
+    pub fn tree_in_files(&self) -> bool {
+        self.preview_page.tree.is_in_files()
+    }
+
+    /// Goes between the tree and the files below it. False when there is nowhere to go.
+    pub fn tree_go_to_files(&self, files: bool) -> bool {
+        self.preview_page.tree.go_to_files(files)
+    }
+
+    /// The item selected in the tree, for operations. Those inside an archive can be used only
+    /// when the panel has the archive open.
+    pub(super) fn tree_entry(&self) -> Option<EntryObject> {
+        let tree = &self.preview_page.tree;
+        let (root, selected) = (tree.root()?, tree.selected()?);
+        if selected.path.as_os_str().is_empty() {
+            return self.list_row().filter(|row| row.with_entry(|item| item.path == root));
+        }
+        let path = root.join(&selected.path);
+        if !tree.in_archive() {
+            return crate::model::stat_entry(&path).ok().map(EntryObject::new);
+        }
+        self.archive()?;
+        let kind = match (selected.is_dir, selected.is_link) {
+            (true, _) => EntryKind::Directory,
+            (false, true) => EntryKind::Symlink,
+            (false, false) => EntryKind::File,
+        };
+        Some(EntryObject::new(FileEntry::simple(path, kind, selected.size)))
+    }
+
+    fn tree_info(&self) -> String {
+        let tree = &self.preview_page.tree;
+        let mut info = tree.info();
+        let inside = tree.selected().is_some_and(|selected| !selected.path.as_os_str().is_empty());
+        if inside && tree.in_archive() && self.archive().is_none() {
+            info.push_str("   (pracovat s ním jde až po otevření archivu, Enter)");
+        }
+        info
+    }
+
+    /// Opens in the list the directory selected in the tree, or the one with the selected file.
+    pub fn open_from_tree(&self) {
+        let tree = &self.preview_page.tree;
+        let (Some(root), Some(selected)) = (tree.root(), tree.selected()) else { return };
+        let path = if selected.path.as_os_str().is_empty() { root } else { root.join(selected.path) };
+        self.set_preview_reading(false);
+        self.focus();
+        if selected.is_dir {
+            self.navigate(&path);
+        } else if let Some(parent) = path.parent() {
+            self.navigate_and_focus(parent, Some(&path));
+        }
+    }
+
+    pub(super) fn connect_tree(&self) {
+        let weak = self.downgrade();
+        self.preview_page.tree.connect_select(move || {
+            if let Some(panel) = weak.upgrade() {
+                panel.update_preview_labels();
+            }
+        });
+        let weak = self.downgrade();
+        self.preview_page.tree.connect_open(move || {
+            if let Some(panel) = weak.upgrade() {
+                panel.open_from_tree();
+            }
+        });
     }
 
     pub fn preview_widget(&self) -> &gtk::Box {
@@ -208,7 +329,7 @@ impl Panel {
             self.focus();
         }
         host.set_visible_child(&host.first_child().expect("page with the list"));
-        self.preview_page.show(Preview::message(""));
+        self.preview_page.show(Preview::message(""), Path::new(""));
     }
 
     /// Throws away what is being read.
@@ -253,11 +374,13 @@ impl Panel {
         let source = match self.preview_source() {
             Ok(source) => source,
             Err(message) => {
+                self.preview_page.show(Preview::message(message), Path::new(""));
                 self.update_preview_labels();
-                self.preview_page.show(Preview::message(message));
                 return;
             }
         };
+        let path = self.state.borrow().preview.stamp.as_ref().map(|(path, ..)| path.clone()).unwrap_or_default();
+        let patient = self.preview_reading();
         let cancel = {
             let preview = &mut self.state.borrow_mut().preview;
             if preview.running >= MAX_RUNNING {
@@ -271,11 +394,19 @@ impl Panel {
 
         // The last file stays until then, so that the preview does not flicker.
         let weak = self.downgrade();
+        let shown_path = path.clone();
         glib::timeout_add_local_once(NOTICE_DELAY, move || {
             let Some(panel) = weak.upgrade().filter(|panel| panel.is_last_preview(generation)) else { return };
-            if !panel.state.borrow().preview.cancel.load(Ordering::Relaxed) {
+            if panel.state.borrow().preview.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let page = &panel.preview_page;
+            if page.tree.root().as_deref() == Some(&shown_path) {
+                // The user may already walk in it.
+                page.status.set_text("Dočítám strom…");
+            } else {
+                page.show(Preview::message("Načítám…"), &shown_path);
                 panel.update_preview_labels();
-                panel.preview_page.show(Preview::message("Načítám…"));
             }
         });
 
@@ -284,7 +415,7 @@ impl Panel {
         let (sender, receiver) = async_channel::bounded(1);
         let thread_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            let _ = sender.send_blocking(preview::load(&source, show_hidden, &thread_cancel));
+            let _ = sender.send_blocking(preview::load(&source, show_hidden, patient, &thread_cancel));
         });
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
@@ -298,8 +429,9 @@ impl Panel {
             if panel.is_last_preview(generation) {
                 // Done; nothing is awaited any more.
                 cancel.store(true, Ordering::Relaxed);
+                let preview = result.unwrap_or_else(|_| Preview::message("Náhled nelze zobrazit."));
+                panel.preview_page.show(preview, &path);
                 panel.update_preview_labels();
-                panel.preview_page.show(result.unwrap_or_else(|_| Preview::message("Náhled nelze zobrazit.")));
             } else if let Some(waiting) = queued {
                 panel.read_preview(waiting);
             }
@@ -344,6 +476,7 @@ impl Panel {
             None => ("Náhled".to_owned(), String::new()),
         };
         self.preview_page.title.set_text(&title);
-        self.preview_page.info.set_text(&info);
+        let page = &self.preview_page;
+        page.info.set_text(&if page.shows_tree() { self.tree_info() } else { info });
     }
 }

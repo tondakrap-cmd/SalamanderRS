@@ -94,11 +94,16 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   archivu nebo složky, ostatní soubory hexadecimálně; formáty obrázků podle knihovny gdk-pixbuf
 - ukazuje začátek souboru (256 KiB), celý ho zobrazí F3; funguje i uvnitř archivů, tam se samy
   rozbalují jen soubory do 20 MiB
-- u složky a archivu ukáže celý strom podsložek s velikostmi a pod ním soubory přímo v ní; čtení
-  složky trvá nejvýš asi sekundu, co se nestihne, je označené (`>` nebo `?` u velikosti)
+- u složky a archivu ukáže strom podsložek s velikostmi a pod ním soubory vybrané složky, jako kdysi
+  XTree; velký strom se otevře jen s horními úrovněmi, složky s jedinou podsložkou se spojí do jednoho
+  řádku (`java/cz/k4`) a hluboké větve se odsazují čím dál méně, celá cesta je pod stromem
+- čtení složky trvá nejvýš asi sekundu, po přechodu do stromu se dočte (nejdéle 20 sekund); co se
+  nestihne, je označené (`>` nebo `?` u velikosti)
 - ze serveru ani z cloudu nic sám nestahuje
 - Tab přejde do náhledu a zpět, šipky v něm posouvají, Esc ho zavře; F5, F8 a další klávesy
-  pracují dál se souborem v seznamu
+  pracují dál se souborem v seznamu, jen ve stromu s vybranou složkou nebo souborem v něm
+- ve stromu: → rozbalí nebo jde dovnitř, ← sbalí nebo jde ven, `*` rozbalí všechno pod složkou,
+  Enter nebo dvojklik otevře složku v panelu, Tab přejde na soubory pod stromem
 
 **Mapa velikostí** (Ctrl+G) aktivního panelu se zobrazí v místě druhého: čím větší soubor nebo
 složka, tím větší plocha

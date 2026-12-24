@@ -369,6 +369,17 @@ impl Tree {
         expanded
     }
 
+    /// Position of a file that was selected in an older tree of the same place. When the file is
+    /// gone, it is the one that took its position, but never one of another directory.
+    pub fn file_again(&self, folder: usize, old: &Tree, old_folder: usize, position: usize) -> Option<usize> {
+        let old_file = old.folders[old_folder].files.get(position)?;
+        if self.path(folder) != old.path(old_folder) {
+            return None;
+        }
+        let files = &self.folders[folder].files;
+        files.iter().position(|file| file.name == old_file.name).or_else(|| Some(position.min(files.len().checked_sub(1)?)))
+    }
+
     /// Expands or collapses the directory with everything in it.
     pub fn set_all(&self, folder: usize, expanded: &mut [bool], expand: bool) {
         let mut stack = vec![folder];
@@ -485,6 +496,33 @@ z.txt 1
         assert!(drawing(&again, &expanded).contains("├ a2 0 B\n├ b+ 23 B\n└ c"));
         again.set_all(0, &mut expanded, true);
         assert!(drawing(&again, &expanded).contains("│ ├ deep/er 3 B\n│ └ new 0 B\n"));
+    }
+
+    #[test]
+    fn selected_file_is_found_by_name() {
+        let dir = sample();
+        let file = |name: &str| dir.path().join("b").join(name);
+        fs::write(file("f.txt"), "").unwrap();
+        let old = read(dir.path(), Duration::MAX);
+        let old_folder = old.nearest(Path::new("b"));
+        // The files are d.txt and f.txt.
+        let again = |position| {
+            let tree = read(dir.path(), Duration::MAX);
+            let folder = tree.nearest(Path::new("b"));
+            let found = tree.file_again(folder, &old, old_folder, position)?;
+            Some(tree.folder(folder).files[found].name.to_string_lossy().into_owned())
+        };
+        fs::write(file("a.txt"), "").unwrap();
+        assert_eq!(again(0).as_deref(), Some("d.txt"));
+        assert_eq!(again(1).as_deref(), Some("f.txt"));
+        fs::remove_file(file("a.txt")).unwrap();
+        fs::remove_file(file("d.txt")).unwrap();
+        assert_eq!(again(0).as_deref(), Some("f.txt"));
+        fs::remove_file(file("f.txt")).unwrap();
+        assert_eq!(again(0), None);
+        // The nearest directory left has other files.
+        fs::remove_dir_all(dir.path().join("b")).unwrap();
+        assert_eq!(again(0), None);
     }
 
     #[test]

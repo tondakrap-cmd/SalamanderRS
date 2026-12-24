@@ -445,13 +445,11 @@ impl FolderTree {
     pub fn set_tree(&self, tree: Tree, root: PathBuf) {
         let inner = &self.0;
         let old = inner.shown.take().filter(|old| old.root == root);
-        let (expanded, selected, file) = match &old {
-            Some(old) => {
-                let selected = self.selected_row().map_or(0, |row| row.folder);
-                let file = inner.files_selection.selected();
-                (tree.open_like(&old.tree, &old.expanded), tree.nearest(&old.tree.path(selected)), Some(file))
-            }
-            None => (tree.open(), 0, None),
+        let old_folder = self.selected_row().filter(|_| old.is_some()).map_or(0, |row| row.folder);
+        let old_file = inner.files_selection.selected();
+        let (expanded, selected) = match &old {
+            Some(old) => (tree.open_like(&old.tree, &old.expanded), tree.nearest(&old.tree.path(old_folder))),
+            None => (tree.open(), 0),
         };
         if old.is_none() {
             inner.in_files.set(false);
@@ -474,7 +472,15 @@ impl FolderTree {
             }
             None => inner.list.scroll_to(0, gtk::ListScrollFlags::empty(), None),
         }
-        self.show_files(file);
+        let file = old.as_ref().zip(self.selected_row()).and_then(|(old, row)| {
+            let shown = inner.shown.borrow();
+            shown.as_ref()?.tree.file_again(row.folder, &old.tree, old_folder, old_file as usize)
+        });
+        self.show_files(file.map(|file| file as u32));
+        // Otherwise the keyboard would come to a file the user has not chosen.
+        if file.is_none() && old_file != gtk::INVALID_LIST_POSITION && inner.in_files.replace(false) && had_focus {
+            self.focus();
+        }
         if had_focus && inner.in_files.get() {
             self.focus();
         }
@@ -587,9 +593,8 @@ impl FolderTree {
         }
     }
 
-    /// Lists the files of the selected directory; `keep` is the position of the file selected
-    /// before.
-    fn show_files(&self, keep: Option<u32>) {
+    /// Lists the files of the selected directory and selects one of them, if any.
+    fn show_files(&self, selected: Option<u32>) {
         let inner = &self.0;
         let Some(row) = self.selected_row() else { return };
         let (files, message) = {
@@ -622,8 +627,6 @@ impl FolderTree {
         let count = files.len() as u32;
         inner.changing.set(true);
         inner.files.splice(0, inner.files.n_items(), &files);
-        // What was selected may be deleted now, then it is the next one.
-        let selected = keep.filter(|keep| *keep != gtk::INVALID_LIST_POSITION && count > 0).map(|keep| keep.min(count - 1));
         inner.files_selection.set_selected(selected.unwrap_or(gtk::INVALID_LIST_POSITION));
         inner.changing.set(false);
         if count > 0 {

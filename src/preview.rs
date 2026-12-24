@@ -11,16 +11,16 @@ use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk::prelude::*;
 
 use crate::archive::{self, ExtractRequest};
-use crate::model::{self, format_bytes, EntryKind};
+use crate::model::{format_bytes, EntryKind};
 use crate::sys;
 use crate::text;
+use crate::tree::Tree;
 use crate::viewer::hex_dump;
 
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_HEX: usize = 16 * 1024;
 /// Laying out one very long line would hold up the window.
 const MAX_LINE: usize = 2000;
-const MAX_ROWS: usize = 2000;
 /// Larger files are not unpacked just because the cursor stands on them.
 const MAX_MEMBER: u64 = 20 * 1024 * 1024;
 /// Longer side of the picture kept in memory.
@@ -64,7 +64,7 @@ pub fn load(source: &Source, show_hidden: bool, cancel: &AtomicBool) -> Preview 
         return Preview::message(message);
     }
     let result = match source {
-        Source::Local(path) => load_local(path, show_hidden),
+        Source::Local(path) => load_local(path, show_hidden, cancel),
         Source::Member { archive, inner, is_dir: true, .. } => load_archive(archive, inner, show_hidden),
         Source::Member { size, .. } if *size > MAX_MEMBER => Ok(large_member()),
         Source::Member { archive, inner, .. } => load_member(archive, inner, cancel),
@@ -87,11 +87,10 @@ fn large_member() -> Preview {
     Preview::message(format!("Soubor v archivu má víc než {limit}, proto se nerozbaluje sám.\nZobrazí ho F3."))
 }
 
-fn load_local(path: &Path, show_hidden: bool) -> Result<Preview, String> {
+fn load_local(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Preview, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_dir() {
-        let listing = model::read_directory(path, show_hidden).map_err(|error| error.to_string())?;
-        return Ok(list("Složka", listing.entries.iter().map(Row::of).collect()));
+        return Ok(show_tree(&Tree::read(path, show_hidden, cancel)?));
     }
     if !metadata.is_file() {
         // Reading a pipe or a device could wait forever.
@@ -104,10 +103,12 @@ fn load_local(path: &Path, show_hidden: bool) -> Result<Preview, String> {
 }
 
 fn load_archive(archive: &Path, inner: &Path, show_hidden: bool) -> Result<Preview, String> {
-    let listing = model::read_archive_directory(archive, inner, show_hidden).map_err(|error| error.to_string())?;
-    let mut preview = list("V této složce", listing.entries.iter().map(Row::of).collect());
+    let index = archive::index(archive)?;
+    if index.children(inner).is_none() {
+        return Err("adresář v archivu neexistuje".to_owned());
+    }
+    let mut preview = show_tree(&Tree::of_archive(&index, inner, show_hidden));
     if inner.as_os_str().is_empty() {
-        let index = archive::index(archive)?;
         let files = index.entries.iter().filter(|entry| entry.kind != EntryKind::Directory);
         let (count, size) = files.fold((0, 0u64), |(count, size), entry| (count + 1, size.saturating_add(entry.size)));
         preview.status = format!("Archiv {}: celkem {count} souborů, po rozbalení {}", index.format, format_bytes(size));
@@ -202,40 +203,13 @@ fn texture(pixbuf: &Pixbuf) -> Option<gdk::Texture> {
     Some(texture.upcast())
 }
 
-struct Row {
-    name: String,
-    is_dir: bool,
-    size: u64,
-}
-
-impl Row {
-    fn of(entry: &model::FileEntry) -> Row {
-        // A line break in a name would look like another file.
-        let name = entry.name.to_string_lossy().replace(char::is_control, "\u{fffd}");
-        Row { name, is_dir: entry.is_dir_like(), size: entry.size }
-    }
-}
-
-fn list(title: &str, mut rows: Vec<Row>) -> Preview {
-    rows.sort_by_cached_key(|row| (!row.is_dir, row.name.to_lowercase()));
-    let files = rows.iter().filter(|row| !row.is_dir);
-    let (count, size) = files.fold((0, 0u64), |(count, size), row| (count + 1, size.saturating_add(row.size)));
-    let status = format!("{title}: {count} souborů, {} adresářů — {}", rows.len() - count, format_bytes(size));
-    if rows.is_empty() {
-        return Preview { content: Content::Message("Složka je prázdná.".to_owned()), status };
-    }
-    let mut text = String::new();
-    for row in rows.iter().take(MAX_ROWS) {
-        if row.is_dir {
-            text.push_str(&format!("{:>10}  {}/\n", "", row.name));
-        } else {
-            text.push_str(&format!("{:>10}  {}\n", format_bytes(row.size), row.name));
-        }
-    }
-    if rows.len() > MAX_ROWS {
-        text.push_str(&format!("… a dalších {}\n", rows.len() - MAX_ROWS));
-    }
-    Preview { content: Content::Text(text), status }
+fn show_tree(tree: &Tree) -> Preview {
+    let content = if tree.is_empty() {
+        Content::Message("Složka je prázdná.".to_owned())
+    } else {
+        Content::Text(tree.text())
+    };
+    Preview { content, status: tree.status() }
 }
 
 fn shorten_lines(text: &str) -> String {
@@ -351,19 +325,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_lists_directories_first() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("z")).unwrap();
-        fs::write(dir.path().join("b.txt"), "12345").unwrap();
-        fs::write(dir.path().join("A.txt"), "1").unwrap();
-        fs::write(dir.path().join(".hidden"), "1").unwrap();
-        let preview = load_path(dir.path());
-        let names: Vec<_> = text_of(&preview).lines().map(|line| line.split_whitespace().last().unwrap()).collect();
-        assert_eq!(names, ["z/", "A.txt", "b.txt"]);
-        assert!(preview.status.starts_with("Složka: 2 souborů, 1 adresářů"));
-    }
-
-    #[test]
     fn archives_and_files_inside() {
         let dir = tempfile::tempdir().unwrap();
         let tree = dir.path().join("tree");
@@ -375,7 +336,7 @@ mod tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
         let preview = load_path(&archive);
-        assert_eq!(text_of(&preview).trim(), "tree/");
+        assert_eq!(text_of(&preview).trim(), "5 B  └─ tree/");
         assert!(preview.status.contains("celkem 1 souborů"), "{}", preview.status);
 
         let member = |inner: &str, is_dir, size| {

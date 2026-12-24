@@ -94,6 +94,8 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   archivu nebo složky, ostatní soubory hexadecimálně; formáty obrázků podle knihovny gdk-pixbuf
 - ukazuje začátek souboru (256 KiB), celý ho zobrazí F3; funguje i uvnitř archivů, tam se samy
   rozbalují jen soubory do 20 MiB
+- u složky a archivu ukáže celý strom podsložek s velikostmi a pod ním soubory přímo v ní; čtení
+  složky trvá nejvýš asi sekundu, co se nestihne, je označené (`>` nebo `?` u velikosti)
 - ze serveru ani z cloudu nic sám nestahuje
 - Tab přejde do náhledu a zpět, šipky v něm posouvají, Esc ho zavře; F5, F8 a další klávesy
   pracují dál se souborem v seznamu

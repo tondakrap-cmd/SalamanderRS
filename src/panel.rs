@@ -751,6 +751,7 @@ impl Panel {
                 panel.follow_map();
             }
         });
+        panel.connect_tree();
         let view_sorter = panel.view.sorter();
         panel.sorted.set_sorter(view_sorter.as_ref());
         panel
@@ -1002,6 +1003,9 @@ impl Panel {
         if self.map_targeted() {
             return self.map_entry();
         }
+        if self.tree_targeted() {
+            return self.tree_entry();
+        }
         self.list_row()
     }
 
@@ -1024,11 +1028,14 @@ impl Panel {
             .collect()
     }
 
-    /// Marked entries, or the one under the cursor. While the user works with the size map it
-    /// is always the item selected there, whatever is marked in the list.
+    /// Marked entries, or the one under the cursor. While the user works with the size map or
+    /// the tree it is always the item selected there, whatever is marked in the list.
     pub fn selected_entries(&self) -> Vec<EntryObject> {
         if self.map_targeted() {
             return self.map_entry().into_iter().collect();
+        }
+        if self.tree_targeted() {
+            return self.tree_entry().into_iter().collect();
         }
         // In the displayed order: a batch rename numbers the files by it. What the filter hides
         // is left out: nobody would expect an operation on it.

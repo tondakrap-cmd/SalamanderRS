@@ -30,6 +30,7 @@ use crate::settings;
 use crate::sync;
 use crate::sync_ui;
 use crate::terminal;
+use crate::tree_ui::step_for_key;
 use crate::treemap_ui::Step;
 use crate::viewer;
 use crate::wait::{self, Dismiss};
@@ -520,6 +521,16 @@ fn install_style() {
          .hotpaths row { padding: 2px 4px; min-height: 34px; }
          .hotpaths button { padding: 2px 4px; min-width: 0; min-height: 0; }
          .places-button { padding: 2px 6px; min-width: 0; min-height: 0; }
+         .folder-tree, .folder-tree-files { background-color: @theme_base_color; }
+         .folder-tree > row { padding: 0 8px; min-height: 22px; }
+         .folder-tree:not(:focus-within) > row:selected { background-color: alpha(@theme_selected_bg_color, 0.25);
+                                                         color: @theme_fg_color; }
+         .folder-tree-name { margin-left: 6px; margin-right: 8px; }
+         .folder-tree-size { font-feature-settings: \"tnum\"; }
+         .folder-tree-bar { color: @theme_selected_bg_color; }
+         .folder-tree:focus-within > row:selected .folder-tree-bar { color: @theme_selected_fg_color; }
+         .folder-tree-heading { padding: 4px 8px; background-color: alpha(currentColor, 0.06); }
+         .folder-tree-path { font-weight: bold; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -858,7 +869,8 @@ fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
     map.add_controller(keys);
 }
 
-/// Keyboard in the preview of a panel. The arrows and the like scroll it.
+/// Keyboard in the preview of a panel. The arrows and the like scroll it. In the tree of a directory
+/// the keys that act on an item are the same as in the list.
 fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: WhichPanel) {
     let preview = state.panel(which).preview_widget();
     let focus = gtk::EventControllerFocus::new();
@@ -884,6 +896,41 @@ fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, whi
         if let Some(index) = digit_of_keycode(keycode).filter(|_| held == ModifierType::CONTROL_MASK) {
             go_hotpath(&window, &state, state.panel(which), index);
             return glib::Propagation::Stop;
+        }
+        let panel = state.panel(which);
+        if panel.tree_targeted() {
+            let (ctrl, shift, alt) = (ModifierType::CONTROL_MASK, ModifierType::SHIFT_MASK, ModifierType::ALT_MASK);
+            let step = step_for_key(key).filter(|_| (held & !shift).is_empty() && !panel.tree_in_files());
+            if let Some(step) = step {
+                panel.tree_step(step);
+                return glib::Propagation::Stop;
+            }
+            let action = match key {
+                // From the tree to the files, from there to the list, and back with Shift.
+                Key::Tab if held.is_empty() && !panel.tree_in_files() && panel.tree_go_to_files(true) => {
+                    return glib::Propagation::Stop;
+                }
+                Key::Tab | Key::ISO_Left_Tab if held == shift && panel.tree_in_files() => {
+                    panel.tree_go_to_files(false);
+                    return glib::Propagation::Stop;
+                }
+                Key::Return | Key::KP_Enter if held.is_empty() => {
+                    panel.open_from_tree();
+                    return glib::Propagation::Stop;
+                }
+                Key::Return | Key::KP_Enter if held == alt => Some("properties"),
+                Key::Return | Key::KP_Enter if held == shift => Some("open-external"),
+                Key::c | Key::C if held == ctrl | shift => Some("copy-path"),
+                Key::c | Key::C if held == ctrl => Some("clip-copy"),
+                Key::x | Key::X if held == ctrl => Some("clip-cut"),
+                Key::Delete if held == shift => Some("delete"),
+                Key::Delete | Key::KP_Delete if held.is_empty() => Some("trash"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                activate(&window, action);
+                return glib::Propagation::Stop;
+            }
         }
         match key {
             Key::Tab | Key::ISO_Left_Tab => activate(&window, "switch-panel"),
@@ -1326,6 +1373,8 @@ Zobrazení a nástroje
   Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+F3…F6 řadit jméno/přípona/čas/velikost
   Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, strom složky a archivu
     Tab do náhledu a zpět (šipky posouvají), Esc v náhledu ho zavře
+    Ve stromu: →/← rozbalit / sbalit, + - * rozbalit, sbalit, rozbalit vše, Enter otevřít v panelu,
+    Tab na soubory pod stromem; F3, F5, F8 a další pracují s tím, co je vybrané ve stromu
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat

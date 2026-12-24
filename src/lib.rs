@@ -70,6 +70,8 @@ mod text;
 #[cfg(feature = "gui")]
 mod tree;
 #[cfg(feature = "gui")]
+mod tree_ui;
+#[cfg(feature = "gui")]
 mod treemap_ui;
 #[cfg(feature = "gui")]
 mod update;

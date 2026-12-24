@@ -202,8 +202,13 @@ impl Panel {
                 return;
             }
         }
-        // A large directory was read only for a moment; now it is worth reading the rest.
-        if reading && self.tree_targeted() && self.preview_page.tree.is_unfinished() {
+        self.finish_tree();
+    }
+
+    /// A large directory is read only for a moment, until the user works with its tree. Then it
+    /// is worth reading the rest.
+    fn finish_tree(&self) {
+        if self.tree_targeted() && self.preview_page.tree.is_unfinished() {
             self.update_preview(true);
         }
     }
@@ -432,6 +437,10 @@ impl Panel {
                 let preview = result.unwrap_or_else(|_| Preview::message("Náhled nelze zobrazit."));
                 panel.preview_page.show(preview, &path);
                 panel.update_preview_labels();
+                // The user may have come here before there was a tree.
+                if !patient {
+                    panel.finish_tree();
+                }
             } else if let Some(waiting) = queued {
                 panel.read_preview(waiting);
             }

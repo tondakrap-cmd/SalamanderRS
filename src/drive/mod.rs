@@ -28,7 +28,6 @@ pub mod tests;
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -36,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::portable::OpenOptionsExt;
+use crate::stored::{self, StoredFile};
 use http::Http;
 use oauth::{Config, Session, SignIn, Tokens};
 #[cfg(any(target_os = "android", test))]
@@ -398,7 +397,7 @@ impl Entry {
 
 /// All accounts, kept in one file, and the servers.
 pub struct Drives {
-    file: PathBuf,
+    file: StoredFile,
     http: Arc<dyn Http>,
     seal: Arc<dyn Seal>,
     endpoints: Endpoints,
@@ -421,9 +420,19 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 const SPACE_AGE: Duration = Duration::from_secs(60);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// For [`StoredFile::open`].
+fn read_json(path: &Path) -> std::io::Result<Option<Value>> {
+    let Some(data) = stored::read(path)? else { return Ok(None) };
+    let value = serde_json::from_slice(&data);
+    if value.is_err() {
+        stored::set_aside(path);
+    }
+    Ok(value.ok())
+}
+
 /// The accounts in `file` without their tokens, so no key is needed.
 pub fn stored_accounts(file: &Path) -> Vec<Account> {
-    let stored: Value = fs::read(file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+    let stored = read_json(file).ok().flatten().unwrap_or_default();
     stored["accounts"].as_array().into_iter().flatten().filter_map(account_from).collect()
 }
 
@@ -442,7 +451,9 @@ fn account_from(item: &Value) -> Option<Account> {
 impl Drives {
     /// The servers are kept next to `file`, too.
     pub fn load(file: PathBuf, http: Arc<dyn Http>, seal: Arc<dyn Seal>, endpoints: Endpoints, #[cfg(any(target_os = "android", test))] prompts: Arc<dyn Prompts>) -> Arc<Drives> {
-        let stored: Value = fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+        #[cfg(any(target_os = "android", test))]
+        let servers = Servers::load(file.with_file_name("servers"), Arc::clone(&seal), prompts);
+        let (file, stored) = StoredFile::open(file, read_json);
         let mut entries = Vec::new();
         for item in stored["accounts"].as_array().into_iter().flatten() {
             let Some(account) = account_from(item) else { continue };
@@ -456,8 +467,6 @@ impl Drives {
             };
             entries.push(Entry::new(account, tokens));
         }
-        #[cfg(any(target_os = "android", test))]
-        let servers = Servers::load(file.with_file_name("servers"), Arc::clone(&seal), prompts);
         Arc::new(Drives {
             file,
             http,
@@ -490,18 +499,7 @@ impl Drives {
             }));
         }
         let text = format!("{:#}\n", json!({ "accounts": accounts }));
-        let temporary = self.file.with_extension("tmp");
-        let write = || {
-            if let Some(directory) = self.file.parent() {
-                fs::create_dir_all(directory)?;
-            }
-            let _ = fs::remove_file(&temporary);
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, &self.file)
-        };
-        write().map_err(|error| Error::Other(format!("Cloudové účty nelze uložit: {error}")))
+        self.file.write(&text).map_err(|error| Error::Other(format!("Cloudové účty nelze uložit: {error}")))
     }
 
     /// The accounts and whether each of them is signed in.

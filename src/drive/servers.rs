@@ -2,16 +2,14 @@
 //! `smb://<name>/path`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{hex, other, sftp, smb, unhex, Error, Result, Seal, Service};
-use crate::portable::OpenOptionsExt;
 use crate::remote::servers as list;
+use crate::stored::{self, StoredFile};
 pub use crate::remote::servers::{AuthMethod, Protocol, Server};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,9 +59,9 @@ struct State {
 
 pub struct Servers {
     /// The list in the format of the desktop application.
-    file: PathBuf,
-    passwords_file: PathBuf,
-    known_file: PathBuf,
+    file: StoredFile,
+    passwords_file: StoredFile,
+    known_file: StoredFile,
     seal: Arc<dyn Seal>,
     pub(super) prompts: Arc<dyn Prompts>,
     state: Mutex<State>,
@@ -73,34 +71,24 @@ fn host_of(server: &Server) -> String {
     format!("{}:{}", server.host.to_lowercase(), server.port)
 }
 
-fn write(file: &PathBuf, text: &str) -> Result<()> {
-    let temporary = file.with_extension("tmp");
-    let write = || {
-        if let Some(directory) = file.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let _ = fs::remove_file(&temporary);
-        let mut output = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
-        output.write_all(text.as_bytes())?;
-        output.sync_all()?;
-        fs::rename(&temporary, file)
-    };
-    write().map_err(|error: std::io::Error| Error::Other(format!("Údaje serverů nelze uložit: {error}")))
+fn write(file: &StoredFile, text: &str) -> Result<()> {
+    file.write(text).map_err(|error| Error::Other(format!("Údaje serverů nelze uložit: {error}")))
 }
 
 impl Servers {
     /// Keeps everything in files next to `file`.
     pub fn load(file: PathBuf, seal: Arc<dyn Seal>, prompts: Arc<dyn Prompts>) -> Arc<Servers> {
         let (passwords_file, known_file) = (file.with_file_name("server-passwords"), file.with_file_name("known-hosts"));
-        let stored: Value = fs::read(&passwords_file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+        let (passwords_file, stored) = StoredFile::open(passwords_file, super::read_json);
         let passwords = stored.as_object().into_iter().flatten();
-        let known = fs::read_to_string(&known_file).unwrap_or_default();
+        let (known_file, known) = StoredFile::open(known_file, stored::read_lines);
+        let (file, servers) = StoredFile::open(file, list::read);
         let known = known.lines().filter_map(|line| {
             let mut parts = line.split(' ').map(str::to_owned);
             Some((parts.next()?, parts.next()?, parts.next()?))
         });
         let state = State {
-            servers: list::load(&file),
+            servers,
             passwords: passwords.filter_map(|(id, sealed)| Some((id.clone(), sealed.as_str()?.to_owned()))).collect(),
             known: known.collect(),
             remotes: Vec::new(),

@@ -10,6 +10,7 @@ use gtk::prelude::*;
 
 use crate::remote::servers::{self, AuthMethod, Server};
 use crate::sodium::Secret;
+use crate::stored::StoredFile;
 use crate::vault;
 
 pub(crate) fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) -> (gtk::Window, gtk::Box) {
@@ -526,7 +527,8 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     ));
     close_on_escape(&window);
 
-    let servers = Rc::new(RefCell::new(servers::load(&servers::default_path())));
+    let (file, known) = StoredFile::open(servers::default_path(), servers::read);
+    let servers = Rc::new(RefCell::new(known));
     let actions = Rc::new(actions);
     let refresh: Rc<dyn Fn(Option<&str>)> = {
         let list = list.downgrade();
@@ -583,7 +585,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let servers = Rc::clone(&servers);
         let window = window.downgrade();
         Rc::new(move || {
-            if let Err(error) = servers::save(&servers::default_path(), &servers.borrow()) {
+            if let Err(error) = servers::save(&file, &servers.borrow()) {
                 if let Some(window) = window.upgrade() {
                     gtk::AlertDialog::builder().modal(true).message(error).build().show(Some(&window));
                 }

@@ -27,6 +27,7 @@ use crate::remote::servers::{self, Server};
 use crate::remote::{self, log, transfer};
 use crate::remote_ui;
 use crate::sodium::{Key, Secret};
+use crate::stored::StoredFile;
 use crate::vault::{self, Vault};
 use crate::viewer;
 use crate::wait;
@@ -424,11 +425,10 @@ fn start_connection(
                     let mut saved = connection.server.clone();
                     if !saved.save_password {
                         saved.save_password = true;
-                        let path = servers::default_path();
-                        let mut list = servers::load(&path);
+                        let (file, mut list) = StoredFile::open(servers::default_path(), servers::read);
                         if let Some(entry) = list.iter_mut().find(|item| item.id == saved.id) {
                             entry.save_password = true;
-                            let _ = servers::save(&path, &list);
+                            let _ = servers::save(&file, &list);
                         }
                     }
                     vault_store(&window, &state, &saved, password);

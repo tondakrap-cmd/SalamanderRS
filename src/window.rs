@@ -264,6 +264,10 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
 
     window.present();
     state.left.focus();
+    let unread = state.config.borrow().unread.clone();
+    if let Some(unread) = unread {
+        show_error(&window, &format!("Nastavení se teď neukládá: {unread}"));
+    }
 }
 
 fn save_config(window: &gtk::ApplicationWindow, state: &WindowState) {

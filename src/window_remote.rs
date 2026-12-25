@@ -447,7 +447,20 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
         show_error(window, "Aktivní panel není připojen k serveru");
         return;
     };
-    let Some(connection) = remote::conn::get(&id) else { return };
+    if state.background.is_empty() {
+        return disconnect(state, &id);
+    }
+    let weak = Rc::downgrade(state);
+    let message = "Na pozadí ještě běží jiná operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit?";
+    dialogs::confirm(window, "Odpojit", message, "Odpojit", move || {
+        if let Some(state) = weak.upgrade() {
+            disconnect(&state, &id);
+        }
+    });
+}
+
+fn disconnect(state: &Rc<WindowState>, id: &str) {
+    let Some(connection) = remote::conn::get(id) else { return };
     let label = connection.label();
     std::thread::spawn(move || connection.disconnect());
     for panel in [&state.left, &state.right] {

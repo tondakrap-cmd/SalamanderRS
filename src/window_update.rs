@@ -234,7 +234,7 @@ fn offer(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, release: Rele
 
 /// The window cannot be closed and no file operation started until the installation ends.
 fn download(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, release: Release, method: Method) {
-    if !try_begin_busy(state) {
+    if !state.background.is_empty() || !try_begin_busy(state) {
         return show_error(window, "Nejprve dokončete nebo zrušte probíhající operaci");
     }
     let version = release.version;
@@ -317,6 +317,10 @@ fn offer_restart(window: &gtk::ApplicationWindow, version: Version) {
         let (Some(window), Some(program)) = (weak_window.upgrade(), update::program()) else { return };
         // Closing saves the folders of the panels, which the new process then opens.
         window.close();
+        if window.is_visible() {
+            // An operation is still running.
+            return;
+        }
         if let Err(error) = std::process::Command::new(program).stdin(std::process::Stdio::null()).spawn() {
             eprintln!("salamander-rs: nelze spustit novou verzi: {error}");
         }

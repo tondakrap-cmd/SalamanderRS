@@ -272,10 +272,15 @@ pub fn info(parent: &impl IsA<gtk::Window>, title: &str, text: &str) {
     label.select_region(0, 0);
 }
 
+type Hide = Box<dyn Fn() -> bool>;
+
 /// Simple modal progress window with a pulsing bar, a text line and a Cancel button.
 pub struct Progress {
     pub window: gtk::Window,
     label: gtk::Label,
+    buttons: gtk::Box,
+    /// See [`Progress::add_background`].
+    hide: Rc<RefCell<Option<Hide>>>,
 }
 
 impl Progress {
@@ -288,13 +293,19 @@ impl Progress {
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         content.append(&label);
         let cancel = gtk::Button::with_label("Zrušit");
-        cancel.set_halign(gtk::Align::End);
-        content.append(&cancel);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.set_halign(gtk::Align::End);
+        buttons.append(&cancel);
+        content.append(&buttons);
         let on_cancel = Rc::new(on_cancel);
         let cancel_callback = Rc::clone(&on_cancel);
         cancel.connect_clicked(move |_| cancel_callback());
+        let hide = Rc::new(RefCell::new(None::<Hide>));
+        let hidden = Rc::clone(&hide);
         window.connect_close_request(move |_| {
-            on_cancel();
+            if !hidden.borrow().as_ref().is_some_and(|hide| hide()) {
+                on_cancel();
+            }
             gtk::glib::Propagation::Stop
         });
         // The bar moves on its own: the work may be waiting for a drive and report nothing.
@@ -307,7 +318,14 @@ impl Progress {
             gtk::glib::ControlFlow::Continue
         });
         window.present();
-        Progress { window, label }
+        Progress { window, label, buttons, hide }
+    }
+
+    /// Adds the button that sends the work to the background. `hide` is called when the window
+    /// is being closed; if it returns true, the work goes on.
+    pub fn add_background(&self, button: &gtk::Button, hide: impl Fn() -> bool + 'static) {
+        self.buttons.prepend(button);
+        self.hide.replace(Some(Box::new(hide)));
     }
 
     pub fn update(&self, text: &str) {

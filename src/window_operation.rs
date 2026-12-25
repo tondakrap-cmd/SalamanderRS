@@ -1,6 +1,6 @@
 //! The window of a running copy or move: progress, pause and questions.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +11,7 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
-use super::WindowState;
-use crate::dialogs;
+use super::{Job, WindowState};
 use crate::model::format_bytes;
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind};
 use crate::pace::{remaining_text, Pace};
@@ -37,6 +36,9 @@ type Answer<'a> = (&'a str, ConflictAction, Option<&'a str>, i32, i32);
 
 struct OperationUi {
     window: gtk::Window,
+    /// Set right after creating.
+    job: OnceCell<Rc<Job>>,
+    buttons: gtk::Box,
     progress: gtk::ProgressBar,
     current: gtk::Label,
     counters: gtk::Label,
@@ -98,6 +100,8 @@ impl OperationUi {
 
         let ui = Rc::new(Self {
             window,
+            job: OnceCell::new(),
+            buttons,
             progress,
             current,
             counters,
@@ -118,6 +122,7 @@ impl OperationUi {
                 ui.pace.borrow_mut().interrupt();
                 if paused {
                     ui.counters.set_text("Pozastaveno");
+                    ui.report("pozastaveno");
                 }
             }
         });
@@ -133,14 +138,26 @@ impl OperationUi {
                 if ui.finished.get() {
                     return glib::Propagation::Proceed;
                 }
-                ui.request_cancel();
+                if !ui.job.get().is_some_and(|job| job.hide_again()) {
+                    ui.request_cancel();
+                }
             }
             glib::Propagation::Stop
         });
         ui
     }
 
+    /// What the operation says about itself in the background.
+    fn report(&self, text: &str) {
+        if let Some(job) = self.job.get() {
+            // The bar pulses while the size is not known yet.
+            let known = self.pulse.borrow().is_none();
+            job.report(known.then(|| self.progress.fraction()), text);
+        }
+    }
+
     fn preparing(&self, path: &Path) {
+        self.report("připravuje se");
         self.current
             .set_text(&format!("Připravuji… {}", path.to_string_lossy()));
         if self.pulse.borrow().is_some() {
@@ -178,8 +195,13 @@ impl OperationUi {
         let mut pace = self.pace.borrow_mut();
         pace.record(self.started.elapsed(), progress.done_files, progress.done_bytes);
         let speed = pace.speed().map(|speed| format!(", {}/s", format_bytes(speed)));
+        let (paused, percent) = (self.paused.load(Ordering::Relaxed), (fraction * 100.0) as u32);
         let remaining = pace.remaining(progress.total_files, progress.total_bytes);
         let remaining = remaining.map(|time| format!(", {}", remaining_text(time)));
+        self.report(&match paused {
+            true => format!("{percent} %, pozastaveno"),
+            false => format!("{percent} %{}{}", speed.as_deref().unwrap_or(""), remaining.as_deref().unwrap_or("")),
+        });
         let bytes = format!(
             "{} / {}{}{}",
             format_bytes(progress.done_bytes),
@@ -188,7 +210,7 @@ impl OperationUi {
             remaining.unwrap_or_default()
         );
         // A transfer with the cloud knows only the current file.
-        let text = match (self.paused.load(Ordering::Relaxed), progress.total_files) {
+        let text = match (paused, progress.total_files) {
             (true, 0) => "Pozastaveno, rozdělaný soubor se ještě dokončí".to_owned(),
             (true, _) => "Pozastaveno".to_owned(),
             (false, 0) => format!("Aktuální soubor: {bytes}"),
@@ -248,7 +270,6 @@ impl OperationUi {
             return;
         }
         let dialog = gtk::Window::builder()
-            .transient_for(&self.window)
             .modal(true)
             .title(title)
             .default_width(560)
@@ -280,10 +301,14 @@ impl OperationUi {
             let weak_question = Rc::downgrade(&question);
             let replies = self.replies.clone();
             let action = *action;
+            let job = self.job.get().map(Rc::downgrade).unwrap_or_default();
             button.connect_clicked(move |_| {
                 if let Some(question) = weak_question.upgrade() {
                     if !question.answered.replace(true) {
                         let _ = replies.send(action);
+                    }
+                    if let Some(job) = job.upgrade() {
+                        job.answered();
                     }
                     question.window.close();
                 }
@@ -294,24 +319,34 @@ impl OperationUi {
 
         let weak_question = Rc::downgrade(&question);
         let replies = self.replies.clone();
+        let job = self.job.get().map(Rc::downgrade).unwrap_or_default();
         question.window.connect_close_request(move |_| {
             if let Some(question) = weak_question.upgrade() {
                 if !question.answered.replace(true) {
                     let _ = replies.send(ConflictAction::Abort);
                 }
             }
+            if let Some(job) = job.upgrade() {
+                job.answered();
+            }
             glib::Propagation::Proceed
         });
         // Presenting may run handlers that touch `question`, so no borrow is held meanwhile.
         let window = question.window.clone();
         *self.question.borrow_mut() = Some(question);
-        window.present();
+        if let Some(job) = self.job.get() {
+            job.ask(&window);
+        }
     }
 
     fn close_question(&self) {
         if let Some(question) = self.question.borrow_mut().take() {
             question.answered.set(true);
-            question.window.close();
+            // It may have never been shown, and such a window cannot be closed.
+            question.window.destroy();
+            if let Some(job) = self.job.get() {
+                job.answered();
+            }
         }
     }
 
@@ -325,7 +360,7 @@ impl OperationUi {
         self.finished.set(true);
         self.stop_pulse();
         self.close_question();
-        self.window.close();
+        self.window.destroy();
     }
 }
 
@@ -359,11 +394,18 @@ pub(super) fn show_operation(
     let (replies, reply_receiver) = mpsc::channel();
     let (cancel, paused) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
     let ui = OperationUi::new(window, title, replies, Arc::clone(&cancel), Arc::clone(&paused));
+    let weak_ui = Rc::downgrade(&ui);
+    let job = Job::new(window, state, &ui.window, title, source_panel, move || {
+        if let Some(ui) = weak_ui.upgrade() {
+            ui.request_cancel();
+        }
+    });
+    ui.buttons.prepend(&job.button());
+    let _ = ui.job.set(Rc::clone(&job));
     start(Line { events, replies: reply_receiver, cancel, paused });
     ui.window.present();
 
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
     glib::spawn_future_local(async move {
         while let Ok(event) = receiver.recv().await {
             match event {
@@ -386,19 +428,11 @@ pub(super) fn show_operation(
                     ui.finish();
                     if let Some(state) = weak_state.upgrade() {
                         finished(&state, &mut result);
-                        state.busy.set(false);
-                        state.left.reload();
-                        state.right.reload();
-                        if let Some(panel) = &source_panel {
-                            panel.clear_shown_marks();
-                        }
                         if result.outcome == ops::Outcome::Cancelled {
                             state.flash("Operace přerušena");
                         }
                     }
-                    if let Some(window) = weak_window.upgrade() {
-                        dialogs::show_errors(&window, &result.errors);
-                    }
+                    job.finish(result.errors);
                     break;
                 }
             }

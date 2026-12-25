@@ -65,6 +65,10 @@ use operation::*;
 mod update_actions;
 use update_actions::*;
 
+#[path = "window_background.rs"]
+mod background;
+use background::*;
+
 #[path = "window_drag.rs"]
 mod drag;
 use drag::*;
@@ -116,6 +120,7 @@ struct WindowState {
     filter: FilterEntry,
     /// The open menu of the right mouse button.
     menu: RefCell<Option<gtk::PopoverMenu>>,
+    background: Background,
     dragged: RefCell<Option<Dragged>>,
     /// The row the dragged items would be dropped on.
     drop_row: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
@@ -226,6 +231,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         updates: Updates::new(),
         filter: FilterEntry::new(),
         menu: RefCell::default(),
+        background: Background::new(),
         dragged: RefCell::default(),
         drop_row: RefCell::default(),
     });
@@ -238,6 +244,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     top.append(&state.filter.entry);
     content.append(&top);
     content.append(&paned);
+    content.append(&state.background.list);
     content.append(&build_button_bar(&state.message, &state.updates.button));
     window.set_child(Some(&content));
 
@@ -256,6 +263,9 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     window.connect_close_request(move |window| {
         if owned_state.busy.get() {
             show_error(window, "Nejprve dokončete nebo zrušte probíhající operaci");
+            return glib::Propagation::Stop;
+        }
+        if keep_open(window, &owned_state) {
             return glib::Propagation::Stop;
         }
         save_config(window, &owned_state);
@@ -475,6 +485,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
             ("Hledat soubory…", "win.find", None),
             ("Hledat duplicity…", "win.duplicates", None),
             ("Otevřít terminál zde", "win.terminal", None),
+            ("Operace na pozadí", "win.background", None),
         ]),
     );
     tools_menu.append_section(None, &section(&[("Nastavení…", "win.settings", None)]));
@@ -575,6 +586,9 @@ fn install_style() {
          .verdict.success { color: @success_color; }
          .verdict.error { color: @error_color; }
          .file-list row.drop-row { box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }
+         .background-row { padding: 1px 8px; border-top: 1px solid alpha(currentColor, 0.15); font-size: smaller; }
+         .background-row.waiting { background-color: alpha(@warning_color, 0.25); }
+         .background-row button { padding: 1px 6px; min-height: 0; }
          .drag-label { padding: 4px 10px; border-radius: 4px; color: @theme_selected_fg_color;
                        background-color: @theme_selected_bg_color; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
@@ -1297,6 +1311,7 @@ fn install_actions(
     });
     action("undo", &[], begin_undo);
     action("menu", &[], open_menu);
+    action("background", &["<Control>b"], show_background);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
         if panel.is_remote() {
@@ -1493,6 +1508,7 @@ Zobrazení a nástroje
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
   Alt+F7 hledat soubory, Alt+Shift+F7 hledat duplicity v označených složkách nebo v celém panelu,
+  Ctrl+B — ukázat operaci poslanou tlačítkem Na pozadí
   Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
 
 Vzdálené servery (SSH/SFTP)
@@ -1545,7 +1561,30 @@ fn run_job(
     state: &Rc<WindowState>,
     title: &str,
     clear_marks: Option<Panel>,
-    job: Box<JobFn>,
+    work: Box<JobFn>,
+) {
+    start_job(window, state, title, clear_marks, work, true);
+}
+
+/// Like [`run_job`], but the work cannot go to the background: what the user would start
+/// meanwhile could collide with it.
+fn run_exclusive_job(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    title: &str,
+    clear_marks: Option<Panel>,
+    work: Box<JobFn>,
+) {
+    start_job(window, state, title, clear_marks, work, false);
+}
+
+fn start_job(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    title: &str,
+    clear_marks: Option<Panel>,
+    work: Box<JobFn>,
+    can_hide: bool,
 ) {
     if !try_begin_busy(state) {
         return;
@@ -1555,6 +1594,14 @@ fn run_job(
     let progress = dialogs::Progress::new(window, title, move || {
         progress_cancel.store(true, Ordering::Relaxed)
     });
+    let job_cancel = Arc::clone(&cancel);
+    let job = Job::new(window, state, &progress.window, title, clear_marks, move || {
+        job_cancel.store(true, Ordering::Relaxed)
+    });
+    if can_hide {
+        let hidden = Rc::downgrade(&job);
+        progress.add_background(&job.button(), move || hidden.upgrade().is_some_and(|job| job.hide_again()));
+    }
     let (sender, receiver) = async_channel::unbounded::<Result<archive::JobResult, PathBuf>>();
     std::thread::spawn(move || {
         let mut last = std::time::Instant::now();
@@ -1565,33 +1612,28 @@ fn run_job(
                 let _ = progress_sender.send_blocking(Err(path.to_path_buf()));
             }
         };
-        let result = job(&cancel, &mut report);
+        let result = work(&cancel, &mut report);
         let _ = sender.send_blocking(Ok(result));
     });
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
     glib::spawn_future_local(async move {
         while let Ok(message) = receiver.recv().await {
             match message {
-                Err(path) => progress.update(&path.to_string_lossy()),
+                Err(path) => {
+                    let text = path.to_string_lossy();
+                    progress.update(&text);
+                    job.report(None, &text);
+                }
                 Ok(result) => {
                     progress.finish();
                     if let Some(state) = weak_state.upgrade() {
-                        state.busy.set(false);
-                        state.left.reload();
-                        state.right.reload();
-                        if let Some(panel) = &clear_marks {
-                            panel.clear_shown_marks();
-                        }
                         state.flash(&format!(
                             "Hotovo, položek: {}{}",
                             result.done,
                             if result.cancelled { " (přerušeno)" } else { "" }
                         ));
                     }
-                    if let Some(window) = weak_window.upgrade() {
-                        dialogs::show_errors(&window, &result.errors);
-                    }
+                    job.finish(result.errors);
                     break;
                 }
             }
@@ -1715,7 +1757,7 @@ fn begin_add_to_archive(
             let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                 return;
             };
-            run_job(
+            run_exclusive_job(
                 &window,
                 &state,
                 "Přidávám do archivu",
@@ -1756,7 +1798,7 @@ fn begin_archive_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>
                 let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                     return;
                 };
-                run_job(
+                run_exclusive_job(
                     &window,
                     &state,
                     "Odstraňuji z archivu",
@@ -2362,7 +2404,7 @@ fn run_batch_rename(
     undo: bool,
 ) {
     let history = state.history.clone();
-    run_job(
+    run_exclusive_job(
         window,
         state,
         title,

@@ -211,6 +211,11 @@ struct Edited {
     window: glib::WeakRef<gtk::ApplicationWindow>,
 }
 
+/// An unknown version differs from every other, so that saving asks. An empty one is not checked.
+fn known(version: String) -> String {
+    if version.is_empty() { "unknown".to_owned() } else { version }
+}
+
 impl Edited {
     fn upload(self: &Rc<Self>, overwrite: bool) {
         if self.uploading.replace(true) {
@@ -235,8 +240,7 @@ impl Edited {
             let name = drive::split(&edited.place.path).1.to_owned();
             match result {
                 Ok(version) => {
-                    // An unknown one differs from every other, so that the next saving asks.
-                    *edited.version.borrow_mut() = if version.is_empty() { "unknown".to_owned() } else { version };
+                    *edited.version.borrow_mut() = known(version);
                     state.flash(&format!("Změny nahrány do cloudu: {name}"));
                     state.left.reload();
                     state.right.reload();
@@ -289,7 +293,7 @@ pub(super) fn cloud_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowState
         let edited = Rc::new(Edited {
             place,
             copy: copy.clone(),
-            version: RefCell::new(version),
+            version: RefCell::new(known(version)),
             uploading: Cell::new(false),
             again: Cell::new(false),
             state: weak_state,

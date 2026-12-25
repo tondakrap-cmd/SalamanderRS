@@ -8,6 +8,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::archive::PackFormat;
+use crate::model::count_items;
 
 fn dialog_window(parent: &gtk::ApplicationWindow, title: &str) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
@@ -83,7 +84,7 @@ pub fn pack_dialog(
     on_confirm: impl FnOnce(PathBuf, PackFormat) + 'static,
 ) {
     let (window, content) = dialog_window(parent, "Zabalit");
-    let label = gtk::Label::new(Some(&format!("Zabalit {count} položek do archivu:")));
+    let label = gtk::Label::new(Some(&format!("Zabalit {} do archivu:", count_items(count))));
     label.set_xalign(0.0);
     content.append(&label);
 

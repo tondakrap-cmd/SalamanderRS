@@ -17,7 +17,7 @@ use crate::attrs::{self, AttrChange, ModeChange, ModeSummary, Scope};
 use crate::checksum;
 use crate::holders;
 use crate::model::{
-    self, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
+    self, count, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
     FileEntry,
 };
 use crate::ops;
@@ -351,7 +351,7 @@ fn show(
     let title = if single {
         format!("Vlastnosti — {}", entries[0].name.to_string_lossy())
     } else {
-        format!("Vlastnosti — {} položek", entries.len())
+        format!("Vlastnosti — {}", count(entries.len(), "položka", "položky", "položek"))
     };
     let window = gtk::Window::builder()
         .transient_for(parent)

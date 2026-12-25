@@ -20,6 +20,7 @@ use crate::cloud_drives;
 use crate::cloud_ui;
 use crate::dialogs;
 use crate::drive::{self, transfer, Account, Drives, Endpoints, Kind, Place};
+use crate::model::count_items;
 use crate::ops::{self, ConflictAction, OpEvent, OpKind};
 use crate::panel::Panel;
 use crate::vault::{self, Vault};
@@ -369,7 +370,7 @@ pub(super) fn cloud_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     let what = match paths.as_slice() {
         [] => return,
         [path] => format!("„{}“", wait::name(path)),
-        paths => format!("{} položek", paths.len()),
+        paths => count_items(paths.len()),
     };
     let (weak_state, weak_window) = (Rc::downgrade(state), window.downgrade());
     dialogs::confirm(window, "Smazat v cloudu", &format!("Přesunout {what} do koše cloudové služby?"), "Přesunout do koše", move || {
@@ -454,7 +455,7 @@ pub(super) fn begin_cloud_transfer(window: &gtk::ApplicationWindow, state: &Rc<W
     let what = match sources.as_slice() {
         [] => return,
         [path] => format!("„{}“", wait::name(path)),
-        paths => format!("{} položek", paths.len()),
+        paths => count_items(paths.len()),
     };
     let target = state.other_panel().location().display();
     let (title, verb) = match kind {

@@ -23,7 +23,7 @@ use crate::dialogs;
 use crate::duplicates;
 use crate::duplicates_ui;
 use crate::find;
-use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask, OpError};
+use crate::model::{compare_listings, count, count_items, format_bytes, format_bytes_exact, Mask, OpError};
 use crate::ops::{self, Op, OpKind};
 use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
@@ -64,6 +64,14 @@ use operation::*;
 #[path = "window_update.rs"]
 mod update_actions;
 use update_actions::*;
+
+#[path = "window_drag.rs"]
+mod drag;
+use drag::*;
+
+#[path = "window_menu.rs"]
+mod menu;
+use menu::*;
 
 #[path = "window_undo.rs"]
 mod undo;
@@ -106,6 +114,11 @@ struct WindowState {
     history: History,
     updates: Updates,
     filter: FilterEntry,
+    /// The open menu of the right mouse button.
+    menu: RefCell<Option<gtk::PopoverMenu>>,
+    dragged: RefCell<Option<Dragged>>,
+    /// The row the dragged items would be dropped on.
+    drop_row: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
 }
 
 /// Renamed files, old and new paths, on this computer or on a server.
@@ -212,6 +225,9 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         history: History::default(),
         updates: Updates::new(),
         filter: FilterEntry::new(),
+        menu: RefCell::default(),
+        dragged: RefCell::default(),
+        drop_row: RefCell::default(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -558,6 +574,9 @@ fn install_style() {
          .folder-tree-path { font-weight: bold; }
          .verdict.success { color: @success_color; }
          .verdict.error { color: @error_color; }
+         .file-list row.drop-row { box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }
+         .drag-label { padding: 4px 10px; border-radius: 4px; color: @theme_selected_fg_color;
+                       background-color: @theme_selected_bg_color; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -709,6 +728,8 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
     panel.view().add_controller(focus);
     connect_map(window, state, which);
     connect_preview(window, state, which);
+    connect_menu(window, state, which);
+    connect_drag(window, state, which);
 
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -821,6 +842,8 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             }
             Key::Delete if shift => Some("delete"),
             Key::Delete | Key::KP_Delete => Some("trash"),
+            Key::Menu => Some("menu"),
+            Key::F10 if shift => Some("menu"),
             _ => None,
         };
         if let Some(action) = action {
@@ -899,6 +922,8 @@ fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
             Key::v | Key::V if ctrl => "clip-paste",
             Key::Delete if shift => "delete",
             Key::Delete | Key::KP_Delete => "trash",
+            Key::Menu => "menu",
+            Key::F10 if shift => "menu",
             _ => return glib::Propagation::Proceed,
         };
         activate(&window, action);
@@ -980,6 +1005,8 @@ fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, whi
                 Key::x | Key::X if held == ctrl => Some("clip-cut"),
                 Key::Delete if held == shift => Some("delete"),
                 Key::Delete | Key::KP_Delete if held.is_empty() => Some("trash"),
+                Key::Menu if held.is_empty() => Some("menu"),
+                Key::F10 if held == shift => Some("menu"),
                 _ => None,
             };
             if let Some(action) = action {
@@ -1269,6 +1296,7 @@ fn install_actions(
         }
     });
     action("undo", &[], begin_undo);
+    action("menu", &[], open_menu);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
         if panel.is_remote() {
@@ -1442,6 +1470,11 @@ Soubory
   Alt+Shift+Enter — spočítat obsazené místo
   Shift+Enter — otevřít v přidružené aplikaci
 
+Myš
+  Pravé tlačítko, Shift+F10 nebo klávesa Menu — nabídka pro soubor pod kurzorem nebo pro označené
+  Tažení do druhého panelu nebo na složku — kopírovat, se Shiftem přesunout; vždy se nejdřív zeptá
+  Ctrl+klik — označit
+
 Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
   Enter na archivu — procházet jako adresář, Backspace — zpět ven
   F5 z archivu — rozbalit vybrané; F5 do archivu — přidat; F8 v archivu — odstranit
@@ -1594,7 +1627,7 @@ fn begin_extract(
     archive_ui::unpack_dialog(
         window,
         "Rozbalit z archivu",
-        &format!("Rozbalit {} položek z {} do:", items.len(), archive.to_string_lossy()),
+        &format!("Rozbalit {} z {} do:", count_items(items.len()), archive.to_string_lossy()),
         &dest,
         false,
         "_Rozbalit",
@@ -1665,8 +1698,8 @@ fn begin_add_to_archive(
             Err(error) => return show_error(window, &error),
         };
         let mut message = format!(
-            "Přidat {} položek do {}?",
-            sources.len(),
+            "Přidat {} do {}?",
+            count_items(sources.len()),
             crate::panel::Location::Archive {
                 archive: archive.clone(),
                 inner: inner.clone(),
@@ -1714,8 +1747,8 @@ fn begin_archive_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>
             window,
             "Odstranit z archivu",
             &format!(
-                "Odstranit {} položek z archivu {}? Tuto akci nelze vrátit.",
-                items.len(),
+                "Odstranit {} z archivu {}? Tuto akci nelze vrátit.",
+                count_items(items.len()),
                 archive.to_string_lossy()
             ),
             "Odstranit",
@@ -2160,9 +2193,9 @@ fn clipboard_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, cut:
         return;
     }
     state.flash(&format!(
-        "{} do schránky: {} položek",
+        "{} do schránky: {}",
         if cut { "Vyjmuto" } else { "Zkopírováno" },
-        paths.len()
+        count(paths.len(), "položka", "položky", "položek")
     ));
 }
 
@@ -2695,7 +2728,7 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
                 .unwrap_or_default()
         )
     } else {
-        format!("{count} položek")
+        count_items(count)
     };
     let (title, message, button) = if permanent {
         (
@@ -2874,13 +2907,24 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
         }
         (None, None) => {}
     }
-    let source_panel = state.active_panel().clone();
-    let sources = source_panel.selected_or_cursor();
-    let used_marks = source_panel.with_used_marks();
-    if sources.is_empty() {
+    let panel = state.active_panel();
+    ask_copy_move(window, state, kind, panel, panel.selected_or_cursor(), panel.with_used_marks(), &state.other_panel().dir());
+}
+
+/// Asks where to copy or move files and does it. `panel` shows what a relative path begins with.
+fn ask_copy_move(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    kind: OpKind,
+    panel: &Panel,
+    sources: Vec<PathBuf>,
+    used_marks: Option<Panel>,
+    destination: &Path,
+) {
+    if sources.is_empty() || state.busy.get() {
         return;
     }
-    let destination = state.other_panel().dir();
+    let panel = panel.clone();
     let count = sources.len();
     let what = if count == 1 {
         format!(
@@ -2891,7 +2935,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
                 .unwrap_or_default()
         )
     } else {
-        format!("{count} položek")
+        count_items(count)
     };
     let (title, label, button) = match kind {
         OpKind::Copy => ("Kopírovat", format!("Kopírovat {what} do:"), "Kopírovat"),
@@ -2909,7 +2953,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
             let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                 return;
             };
-            let dest_dir = source_panel.resolve_path(Path::new(&destination));
+            let dest_dir = panel.resolve_path(Path::new(&destination));
             if !dest_dir.is_absolute() {
                 show_error(&window, "Na server kopírujte do panelu připojeného k serveru (Ctrl+K)");
                 return;

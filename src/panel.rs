@@ -26,6 +26,7 @@ use crate::ops;
 use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
 use crate::treemap::{self, Counts, Listed, Node, Scanner};
+use crate::tree_ui::row_widget_at;
 use crate::treemap_ui::{SizeMap, Step};
 use crate::wait;
 
@@ -326,6 +327,8 @@ struct PanelState {
     monitored_dir: Option<PathBuf>,
     refresh_pending: bool,
     disk_space: Option<DiskSpace>,
+    /// Operations act on the item under the cursor even when others are marked.
+    alone: bool,
     map: MapState,
     preview: PreviewState,
 }
@@ -418,7 +421,11 @@ fn bottom_labels() -> (gtk::Label, gtk::Label) {
     (info, status)
 }
 
+/// The cells of the list and the items they show.
+type Cells = Rc<RefCell<HashMap<gtk::Widget, glib::WeakRef<gtk::ListItem>>>>;
+
 struct Columns {
+    cells: Cells,
     name: gtk::ColumnViewColumn,
     extension: gtk::ColumnViewColumn,
     size: gtk::ColumnViewColumn,
@@ -581,13 +588,14 @@ impl Panel {
         view.set_hexpand(true);
         view.add_css_class("file-list");
 
+        let cells = Cells::default();
         let marked_column =
-            gtk::ColumnViewColumn::new(None, Some(make_factory(CellKind::Marked, &store)));
+            gtk::ColumnViewColumn::new(None, Some(make_factory(CellKind::Marked, &store, &cells)));
         marked_column.set_fixed_width(24);
         view.append_column(&marked_column);
 
         let column = |title: &str, kind: CellKind, sorter: gtk::CustomSorter| {
-            let column = gtk::ColumnViewColumn::new(Some(title), Some(make_factory(kind, &store)));
+            let column = gtk::ColumnViewColumn::new(Some(title), Some(make_factory(kind, &store, &cells)));
             column.set_resizable(true);
             column.set_sorter(Some(&sorter));
             view.append_column(&column);
@@ -696,6 +704,7 @@ impl Panel {
             info_label,
             status_label,
             columns: Rc::new(Columns {
+                cells,
                 name,
                 extension,
                 size,
@@ -720,6 +729,7 @@ impl Panel {
                 monitored_dir: None,
                 refresh_pending: false,
                 disk_space: None,
+                alone: false,
                 map: MapState::default(),
                 preview: PreviewState::default(),
             })),
@@ -1074,6 +1084,9 @@ impl Panel {
         if self.tree_targeted() {
             return self.tree_entry().into_iter().collect();
         }
+        if self.state.borrow().alone {
+            return self.cursor_entry().into_iter().collect();
+        }
         // In the displayed order: a batch rename numbers the files by it. What the filter hides
         // is left out: nobody would expect an operation on it.
         let marked: Vec<EntryObject> = entries(&self.sorted).filter(EntryObject::is_marked).collect();
@@ -1191,7 +1204,29 @@ impl Panel {
     /// The panel whose marks an operation started now uses up. The size map and the tree have
     /// their own selection, which leaves the marks alone.
     pub fn with_used_marks(&self) -> Option<Panel> {
-        (!self.map_targeted() && !self.tree_targeted()).then(|| self.clone())
+        (!self.map_targeted() && !self.tree_targeted() && !self.state.borrow().alone).then(|| self.clone())
+    }
+
+    /// Whether operations act only on the item under the cursor; for the time of a menu or
+    /// dragging that began at an item that is not marked.
+    pub fn set_alone(&self, alone: bool) {
+        self.state.borrow_mut().alone = alone;
+    }
+
+    /// The row under a point of the list and its position.
+    pub fn row_at(&self, x: f64, y: f64) -> Option<(u32, EntryObject)> {
+        // A row consists of cells and each of them has one child.
+        let child = row_widget_at(&self.view, x, y)?.first_child()?.first_child()?;
+        let item = self.columns.cells.borrow().get(&child)?.upgrade()?;
+        Some((item.position(), item.item().and_downcast()?))
+    }
+
+    /// The point is in the titles of the columns.
+    pub fn is_heading_at(&self, x: f64, y: f64) -> bool {
+        let picked = self.view.pick(x, y, gtk::PickFlags::DEFAULT);
+        std::iter::successors(picked, |widget| widget.parent())
+            .take_while(|widget| *widget != self.view)
+            .any(|widget| widget.css_name() == "header")
     }
 
     pub(crate) fn mark_all(&self) {
@@ -2402,9 +2437,10 @@ fn entry_sorter(
 
 const NOTIFY_KEY: &str = "salamander-rs-notify";
 
-fn make_factory(kind: CellKind, store: &gio::ListStore) -> gtk::SignalListItemFactory {
+fn make_factory(kind: CellKind, store: &gio::ListStore, cells: &Cells) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let weak_store = store.downgrade();
+    let known = Rc::clone(cells);
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
         let child: gtk::Widget = match kind {
@@ -2462,6 +2498,13 @@ fn make_factory(kind: CellKind, store: &gio::ListStore) -> gtk::SignalListItemFa
         });
         child.add_controller(click);
         item.set_child(Some(&child));
+        known.borrow_mut().insert(child, item.downgrade());
+    });
+    let known = Rc::clone(cells);
+    factory.connect_teardown(move |_, item| {
+        if let Some(child) = item.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()) {
+            known.borrow_mut().remove(&child);
+        }
     });
 
     factory.connect_bind(move |_, item| {

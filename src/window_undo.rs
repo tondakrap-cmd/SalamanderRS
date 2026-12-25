@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::copied::Stamp;
-use crate::model::count;
+use crate::model::count_items;
 use crate::trashed;
 
 /// Older operations are forgotten.
@@ -77,7 +77,7 @@ fn items<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> (String, String) {
     if directories.len() > 1 {
         directory.push_str(&format!(" a další složky ({})", directories.len() - 1));
     }
-    let what = if number == 1 { format!("„{}“", wait::name(&first)) } else { count(number, "položku", "položky", "položek") };
+    let what = if number == 1 { format!("„{}“", wait::name(&first)) } else { count_items(number) };
     (what, directory)
 }
 

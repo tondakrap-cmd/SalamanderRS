@@ -21,7 +21,7 @@ pub enum EntryKind {
     Parent,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub name: OsString,
@@ -252,6 +252,12 @@ pub fn count(number: usize, one: &str, few: &str, many: &str) -> String {
         2..=4 => format!("{number} {few}"),
         _ => format!("{number} {many}"),
     }
+}
+
+/// "1 položku", "2 položky", "5 položek" as what an operation is about to do something with.
+#[cfg(feature = "gui")]
+pub fn count_items(number: usize) -> String {
+    count(number, "položku", "položky", "položek")
 }
 
 #[derive(Debug)]

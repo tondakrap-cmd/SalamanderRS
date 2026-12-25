@@ -20,6 +20,7 @@ use super::{
 };
 use crate::archive_ui;
 use crate::dialogs;
+use crate::model::count_items;
 use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
@@ -601,7 +602,7 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     archive_ui::unpack_dialog(
         window,
         title,
-        &format!("{verb} {} položek z {} do:", items.len(), connection.label()),
+        &format!("{verb} {} z {} do:", count_items(items.len()), connection.label()),
         &dest,
         false,
         button,
@@ -646,7 +647,7 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     archive_ui::unpack_dialog(
         window,
         title,
-        &format!("{verb} {} položek na {} do adresáře:", sources.len(), connection.label()),
+        &format!("{verb} {} na {} do adresáře:", count_items(sources.len()), connection.label()),
         &shown_dir,
         false,
         button,
@@ -680,7 +681,7 @@ pub(super) fn begin_remote_delete(window: &gtk::ApplicationWindow, state: &Rc<Wi
     let what = if items.len() == 1 {
         format!("„{}“", items[0].to_string_lossy())
     } else {
-        format!("{} položek", items.len())
+        count_items(items.len())
     };
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();

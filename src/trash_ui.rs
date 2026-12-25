@@ -9,7 +9,7 @@ use gtk::prelude::*;
 use gtk::{gio, pango};
 
 use crate::dialogs;
-use crate::model::{count, format_time};
+use crate::model::{count, count_items, format_time};
 use crate::names::Typed;
 use crate::trashed::TrashItem;
 
@@ -130,7 +130,7 @@ pub fn open(parent: &gtk::ApplicationWindow, items: Vec<TrashItem>, act: impl Fn
                 window.close();
                 return act(action, items);
             }
-            let what = count(items.len(), "položku", "položky", "položek");
+            let what = count_items(items.len());
             let message = format!("Trvale smazat z koše {what}? Tuto akci nelze vrátit.");
             let (act, weak_window) = (Rc::clone(&act), window.downgrade());
             dialogs::confirm(&window, "Trvalé smazání", &message, "Smazat", move || {

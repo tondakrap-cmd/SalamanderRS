@@ -161,13 +161,7 @@ impl SizeMap {
             self,
             move |_, presses, x, y| {
                 map.grab_focus();
-                let path = {
-                    let cells = map.imp().cells.borrow();
-                    cell_at(&cells, x as f32, y as f32).and_then(|index| cell_path(&cells, index))
-                };
-                let Some(path) = path else { return };
-                map.pick(path);
-                if presses == 2 {
+                if map.pick_at(x, y) && presses == 2 {
                     map.activate_selected();
                 }
             }
@@ -344,6 +338,26 @@ impl SizeMap {
         if let Some(callback) = self.imp().on_pick.borrow().as_ref() {
             callback();
         }
+    }
+
+    /// Selects the item under a point on behalf of the user; false when there is none.
+    pub fn pick_at(&self, x: f64, y: f64) -> bool {
+        let path = {
+            let cells = self.imp().cells.borrow();
+            cell_at(&cells, x as f32, y as f32).and_then(|index| cell_path(&cells, index))
+        };
+        let found = path.is_some();
+        if let Some(path) = path {
+            self.pick(path);
+        }
+        found
+    }
+
+    /// The middle of the selected item.
+    pub fn selected_point(&self) -> Option<(f64, f64)> {
+        let cells = self.imp().cells.borrow();
+        let rect = &cells[self.selected_index(&cells)?].rect;
+        Some((f64::from(rect.x + rect.width / 2.0), f64::from(rect.y + rect.height / 2.0)))
     }
 
     pub fn step(&self, step: Step) {

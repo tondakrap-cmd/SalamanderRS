@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
+use crate::attrs::AttrChange;
 use crate::archive::{self, JobResult};
 use crate::model::OpError;
 use crate::ops::ConflictAction;
@@ -384,7 +385,7 @@ impl Job<'_> {
     /// Reports the progress of one file.
     fn control<R>(&mut self, name: &str, total: u64, body: impl FnOnce(&mut Control) -> R) -> R {
         let listener = &mut *self.listener;
-        body(&mut Control { cancel: self.cancel, progress: &mut |done| listener.progress(name, done, total) })
+        body(&mut Control { cancel: self.cancel, expected: "", progress: &mut |done| listener.progress(name, done, total) })
     }
 
     fn file(&mut self, source: &End, item: &Item, target: &End, replace: bool) -> Result<()> {
@@ -414,7 +415,7 @@ impl Job<'_> {
                 finished
             }
             (End::Disk(path), End::Cloud(service, place)) => {
-                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control))
+                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control)).map(drop)
             }
             (End::Cloud(from, from_place), End::Cloud(to, to_place)) => {
                 let directory = archive::private_temp_dir().map_err(Error::Other)?;
@@ -426,10 +427,58 @@ impl Job<'_> {
                     self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, item.mode, control))
                 });
                 let _ = fs::remove_dir_all(&directory);
-                copied
+                copied.map(drop)
             }
             (End::Disk(_), End::Disk(_)) => super::other("tuto operaci dělá jiná část programu"),
         }
+    }
+
+    fn change_item(&mut self, service: &Arc<dyn Service>, place: &Place, item: &Item, change: &AttrChange) -> Result<()> {
+        self.check_cancel()?;
+        let end = End::Cloud(service.clone(), place.clone());
+        self.listener.progress(&place.text(), 0, 0);
+        // A link would change what it leads to.
+        if item.link.is_some() || matches!(item.kind, ItemKind::DirectoryLink | ItemKind::Special) {
+            return Ok(());
+        }
+        let is_directory = item.kind == ItemKind::Directory;
+        if change.recursive && is_directory {
+            let refused = match service.is_alias(&place.path, false, self.cancel) {
+                Ok(false) => None,
+                Ok(true) => Some(Error::Other("na serveru je to odkaz na jinou složku".to_owned())),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = refused {
+                return self.note(&end, None, error);
+            }
+        }
+        // Unknown permissions would lose the bits that are to stay.
+        let old = item.mode.unwrap_or(if is_directory { 0o755 } else { 0o644 });
+        let mode = change.mode.map(|mode| mode.apply(old, is_directory));
+        let modified = change.modified.map(|time| match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => after.as_secs() as i64,
+            Err(before) => -(before.duration().as_secs() as i64),
+        });
+        // Its content could not be reached after the owner has lost access.
+        let closes = mode.is_some_and(|mode| mode & 0o500 != 0o500);
+        for own in [!closes, closes] {
+            if own {
+                match service.set_attributes(&place.path, mode, modified, self.cancel) {
+                    Ok(()) => self.result.done += 1,
+                    Err(error) => self.note(&end, None, error)?,
+                }
+            } else if change.recursive && is_directory {
+                match service.list(&place.path, self.cancel) {
+                    Ok(items) => {
+                        for item in items {
+                            self.change_item(service, &place.join(&item.name), &item, change)?;
+                        }
+                    }
+                    Err(error) => self.note(&end, None, error)?,
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finish(mut self, result: Result<()>) -> JobResult {
@@ -515,6 +564,33 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
     };
     let result = body();
     drives.forget_space();
+    job.finish(result)
+}
+
+/// Changes the permissions and the time of `sources`, all of them on remote drives.
+pub fn set_attributes(
+    drives: &Arc<Drives>,
+    sources: &[PathBuf],
+    change: &AttrChange,
+    cancel: &AtomicBool,
+    listener: &mut dyn Listener,
+) -> JobResult {
+    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut body = || -> Result<()> {
+        for path in sources {
+            let found = End::new(drives, path).and_then(|end| {
+                let item = job.item(&end)?.ok_or_else(|| Error::Other("neexistuje".to_owned()))?;
+                Ok((end, item))
+            });
+            match found {
+                Ok((End::Cloud(service, place), item)) => job.change_item(&service, &place, &item, change)?,
+                Ok((end, _)) => job.note(&end, None, Error::Other("není ve vzdáleném úložišti".to_owned()))?,
+                Err(error) => job.note(&End::Disk(path.clone()), None, error)?,
+            }
+        }
+        Ok(())
+    };
+    let result = body();
     job.finish(result)
 }
 

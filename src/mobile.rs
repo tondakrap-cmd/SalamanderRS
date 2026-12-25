@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::archive::{self, ExtractRequest, JobResult, PackFormat};
-use crate::model::{self, EntryKind, FileEntry, Mask, OpError};
+use crate::model::{self, CompareItem, EntryKind, FileEntry, Mask, OpError};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind, Outcome};
 use crate::drive::servers::{AuthMethod, Protocol, Server};
 use crate::drive::{self, transfer, Drives, ItemKind, Place};
-use crate::{portable, search, trashcan};
+use crate::attrs::{self, AttrChange, ModeChange};
+use crate::{portable, search, textfile, trashcan};
 
 /// What a running job needs from the application.
 pub trait Ui {
@@ -124,7 +125,7 @@ fn list_cloud(place: &Place, show_hidden: bool) -> drive::Result<String> {
     Ok(fields.join("\0"))
 }
 
-fn error_text(error: &io::Error) -> String {
+pub fn error_text(error: &io::Error) -> String {
     match error.kind() {
         io::ErrorKind::PermissionDenied => "přístup odepřen".to_owned(),
         io::ErrorKind::NotFound => "neexistuje".to_owned(),
@@ -195,7 +196,9 @@ fn members(sources: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
 
 /// Runs a file operation; blocks until it is finished. `option` is `overwrite` for
 /// unpacking over existing files. `trash` moves files to the trash and `restore` back; the
-/// sources of `empty` are the storages whose trash is to be emptied.
+/// sources of `empty` are the storages whose trash is to be emptied. `attributes` changes
+/// permissions and times as [`parse_change`] reads them from `option`. `save` replaces the remote
+/// file `target` by the only source if it still has the version `option`.
 pub fn run(
     job: &str,
     sources: Vec<PathBuf>,
@@ -208,7 +211,7 @@ pub fn run(
     if sources.iter().any(in_cloud) || Place::parse(target).is_some() {
         let mut reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
         return match drive::global() {
-            Ok(drives) => run_cloud(drives, job, &sources, target, cancel, &mut reporter),
+            Ok(drives) => run_cloud(drives, job, &sources, target, option, cancel, &mut reporter),
             Err(error) => failed(target, error.to_string()),
         };
     }
@@ -281,6 +284,13 @@ pub fn run(
             }
             answer(false, errors)
         }
+        ("attributes", None) => match parse_change(option) {
+            Some(change) => {
+                let result = attrs::apply(&sources, &change, cancel, |path, _| reporter.progress(path, 0, 0));
+                answer(result.cancelled, result.errors)
+            }
+            None => failed(target, "neplatné hodnoty"),
+        },
         ("empty", None) => {
             let mut errors = Vec::new();
             for root in sources {
@@ -333,12 +343,27 @@ fn run_cloud(
     job: &str,
     sources: &[PathBuf],
     target: &Path,
+    option: &str,
     cancel: &AtomicBool,
     reporter: &mut Reporter,
 ) -> String {
     let moving = job == "move";
     match job {
         "delete" => job_answer(transfer::delete(drives, sources, cancel, reporter)),
+        "attributes" => match parse_change(option) {
+            Some(change) => job_answer(transfer::set_attributes(drives, sources, &change, cancel, reporter)),
+            None => failed(target, "neplatné hodnoty"),
+        },
+        "save" => match (sources, Place::parse(target)) {
+            ([source], Some(place)) => match save_cloud(drives, source, &place, option, cancel, reporter) {
+                Ok(version) => format!("0\0\0{version}"),
+                Err(drive::Error::Cancelled) => answer(true, Vec::new()),
+                // The application asks what to do then.
+                Err(drive::Error::Other(error)) if error == textfile::CHANGED => format!("0\0{error}"),
+                Err(error) => failed(target, error.to_string()),
+            },
+            _ => failed(target, "není ve vzdáleném úložišti"),
+        },
         "copy" | "move" if Place::parse(target).is_none() && archive::split_virtual(target).is_some() => {
             failed(target, "ze vzdáleného úložiště přímo do archivu kopírovat nelze; soubory nejdřív stáhněte")
         }
@@ -372,6 +397,112 @@ fn run_cloud(
     }
 }
 
+/// Reads `permissions;time;recursive`: the first in octal, the second in seconds since 1970, both
+/// empty to leave them, and the last one 0 or 1.
+fn parse_change(option: &str) -> Option<AttrChange> {
+    let [mode, modified, recursive] = option.split(';').collect::<Vec<_>>().try_into().ok()?;
+    let mode = match mode {
+        "" => None,
+        // What it does not name stays: setuid, setgid and sticky.
+        mode => u32::from_str_radix(mode, 8).ok().filter(|mode| *mode <= 0o777).map(Some)?,
+    };
+    let modified = match modified {
+        "" => None,
+        time => {
+            let seconds: i64 = time.parse().ok()?;
+            let distance = Duration::from_secs(seconds.unsigned_abs());
+            Some(if seconds < 0 { UNIX_EPOCH.checked_sub(distance)? } else { UNIX_EPOCH.checked_add(distance)? })
+        }
+    };
+    let recursive = recursive == "1";
+    let mode = mode.map(|set| ModeChange { set, clear: 0o777, exec_only_dirs: recursive });
+    Some(AttrChange { mode, modified, recursive, ..AttrChange::default() })
+}
+
+fn save_cloud(
+    drives: &Arc<Drives>,
+    source: &Path,
+    target: &Place,
+    expected: &str,
+    cancel: &AtomicBool,
+    reporter: &mut Reporter,
+) -> drive::Result<String> {
+    let service = drives.service_of(target)?;
+    if !expected.is_empty() && service.version(&target.path, cancel)? != expected {
+        return Err(drive::Error::Other(textfile::CHANGED.to_owned()));
+    }
+    let total = fs::metadata(source).map_or(0, |metadata| metadata.len());
+    let name = target.text();
+    let mut progress = |done| Reporter::progress(reporter, Path::new(&name), done, total);
+    service.upload(source, &target.path, true, None, &mut drive::Control { cancel, expected, progress: &mut progress })
+}
+
+/// `error, version` of a file, for `save` and [`save_text`].
+pub fn version(path: &Path) -> String {
+    let version = match Place::parse(path) {
+        Some(place) => drive::global()
+            .and_then(|drives| drives.service_of(&place))
+            .and_then(|service| service.version(&place.path, &AtomicBool::new(false)))
+            .map_err(|error| error.to_string()),
+        None => textfile::version(path),
+    };
+    match version {
+        Ok(version) => format!("\0{version}"),
+        Err(error) => format!("{error}\0"),
+    }
+}
+
+/// `error, form, size, shown bytes, content` of a local file, see [`textfile::view`].
+pub fn view(path: &Path, form: &str, end: bool) -> String {
+    match textfile::view(path, form, end) {
+        Ok(view) => ["", view.form, &view.size.to_string(), &view.shown.to_string(), &view.content].join("\0"),
+        Err(error) => format!("{error}\0\0\0\0"),
+    }
+}
+
+/// `error, version, format, text` of a local file for the editor.
+pub fn open_text(path: &Path) -> String {
+    let read = textfile::version(path).and_then(|version| Ok((version, textfile::open(path)?)));
+    match read {
+        Ok((version, document)) => ["", &version, &document.format, &document.text].join("\0"),
+        Err(error) => format!("{error}\0\0\0"),
+    }
+}
+
+/// `error, version` after replacing the content of a local file; the error `changed` means that
+/// the file no longer has the version `expected`.
+pub fn save_text(path: &Path, text: &str, format: &str, expected: &str) -> String {
+    match textfile::save(path, text, format, expected) {
+        Ok(version) => format!("\0{version}"),
+        Err(error) => format!("{error}\0"),
+    }
+}
+
+/// Which of `names` the mask matches: 0 or 1 for each.
+pub fn matching(mask: &str, names: &[String]) -> String {
+    let mask = Mask::parse(mask);
+    names.iter().map(|name| if mask.matches(name) { "1" } else { "0" }).collect()
+}
+
+/// Compares two directories. Each file is `name, size, modified`; the answer has 0 or 1 for each,
+/// first those on the left: 1 where it is only there, is newer or has another size.
+pub fn compare(left: &[String], right: &[String]) -> String {
+    let items = |fields: &[String]| -> Vec<CompareItem> {
+        let time = |text: &str| UNIX_EPOCH.checked_add(Duration::from_secs(text.parse().ok()?));
+        let item = |file: &[String]| CompareItem {
+            name: file[0].clone().into(),
+            size: file[1].parse().unwrap_or(0),
+            modified: time(&file[2]),
+        };
+        fields.chunks_exact(3).map(item).collect()
+    };
+    let (left, right) = (items(left), items(right));
+    let (on_left, on_right) = model::compare_listings(&left, &right);
+    let mark = |found| if found { "1" } else { "0" };
+    let left = left.iter().map(|item| mark(on_left.contains(&item.name)));
+    left.chain(right.iter().map(|item| mark(on_right.contains(&item.name)))).collect()
+}
+
 /// `size, modified` of a file in the cloud, for the question about a conflict.
 pub fn stat(path: &Path) -> String {
     let item = || {
@@ -396,8 +527,8 @@ fn create_cloud(place: &Place, directory: bool) -> String {
         let temporary = archive::private_temp_dir().map_err(drive::Error::Other)?;
         let empty = temporary.join("data");
         let created = fs::File::create(&empty).map_err(|error| drive::Error::Other(error.to_string())).and_then(|_| {
-            let mut control = drive::Control { cancel, progress: &mut |_| {} };
-            service.upload(&empty, &place.path, false, None, &mut control)
+            let mut control = drive::Control { cancel, expected: "", progress: &mut |_| {} };
+            service.upload(&empty, &place.path, false, None, &mut control).map(drop)
         });
         let _ = fs::remove_dir_all(&temporary);
         created
@@ -790,6 +921,27 @@ mod tests {
     }
 
     #[test]
+    fn changes_attributes_and_marks() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("dir");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("a"), "").unwrap();
+        let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(job("attributes", &[directory.clone()], Path::new(""), ";1000000000;0").0, "0");
+        let wanted = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        assert!(time(&directory) == wanted && time(&directory.join("a")) != wanted);
+        assert_eq!(job("attributes", &[directory.clone()], Path::new(""), ";1000000000;1").0, "0");
+        assert_eq!(time(&directory.join("a")), wanted);
+        assert!(job("attributes", &[directory], Path::new(""), "999;;0").0.starts_with("0\0"));
+
+        let texts = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+        assert_eq!(matching("*.jpg;*.png|tmp*", &texts(&["A.JPG", "tmp.png", "b.txt"])), "100");
+        let left = texts(&["same", "1", "100", "newer", "1", "200", "only", "1", ""]);
+        let right = texts(&["newer", "1", "100", "same", "1", "101"]);
+        assert_eq!(compare(&left, &right), "01100");
+    }
+
+    #[test]
     fn find_and_measure() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir(temp.path().join("dir")).unwrap();
@@ -844,6 +996,21 @@ mod tests {
         let found = find(&root, "*.txt", "", true, &AtomicBool::new(false), &mut ui);
         assert!(found.contains("gdrive://Práce/.private/report.txt"), "{found:?}");
         assert_eq!(job("delete", &[root.join(".private")], Path::new(""), "").0, "0");
+
+        // A downloaded copy is edited and goes back only over what was downloaded.
+        let (copy, remote) = (temp.path().join("a.txt"), root.join("a.txt"));
+        let first = version(&remote);
+        assert!(first.starts_with('\0'), "{first:?}");
+        assert!(view(&copy, "", false).ends_with("\0alpha"));
+        let opened = open_text(&copy);
+        let opened: Vec<&str> = opened.split('\0').collect();
+        assert_eq!((opened[0], opened[3]), ("", "alpha"));
+        assert_eq!(save_text(&copy, "beta", opened[2], opened[1]), version(&copy));
+        assert_eq!(save_text(&copy, "gamma", opened[2], opened[1]), "changed\0");
+        assert_eq!(job("save", &[copy.clone()], &remote, &first[1..]).0, format!("0\0{}", version(&remote)));
+        assert!(stat(&remote).starts_with("4\0"));
+        assert_eq!(job("save", &[copy.clone()], &remote, &first[1..]).0, "0\0changed");
+        assert!(job("save", &[copy], &remote, "").0.starts_with("0\0\0"));
 
         // Out of an archive; into one only through the disk.
         let archive = left.join("all.zip");

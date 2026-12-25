@@ -17,6 +17,7 @@ use super::servers::{Answer, AuthMethod, Prompts, Question, Server};
 use super::http::Curl;
 use super::tests::Reversed;
 use super::*;
+use crate::attrs::{AttrChange, ModeChange};
 use crate::archive::JobResult;
 use crate::ops::ConflictAction;
 
@@ -486,7 +487,7 @@ fn works_with_files_of_the_server() {
     assert!(service.rename(&at("a.txt"), &at("broken"), &NO).is_err());
     let source = world.local().join("source");
     fs::write(&source, "new").unwrap();
-    let mut control = Control { cancel: &NO, progress: &mut |_| {} };
+    let mut control = Control { cancel: &NO, expected: "", progress: &mut |_| {} };
     assert!(service.upload(&source, &at("a.txt"), false, None, &mut control).is_err());
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "alpha");
     // Replacing goes through a link and keeps the permissions.
@@ -496,7 +497,7 @@ fn works_with_files_of_the_server() {
     assert!(root.join("to-file").is_symlink());
     assert!(service.upload(&source, &at("dir"), true, None, &mut control).is_err());
     let stopped = AtomicBool::new(true);
-    let mut control = Control { cancel: &stopped, progress: &mut |_| {} };
+    let mut control = Control { cancel: &stopped, expected: "", progress: &mut |_| {} };
     assert_eq!(service.upload(&source, &at("a.txt"), true, None, &mut control), Err(Error::Cancelled));
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "new");
 
@@ -598,7 +599,7 @@ fn connects_again_and_browses_during_a_transfer() {
             assert_eq!(service.list(&path, &NO).unwrap().len(), 1);
         }
     };
-    let mut control = Control { cancel: &NO, progress: &mut progress };
+    let mut control = Control { cancel: &NO, expected: "", progress: &mut progress };
     service.download(&format!("{path}/big"), &world.local().join("big"), &mut control).unwrap();
     assert_eq!((listed, world.ssh.connections()), (true, 3));
 
@@ -647,9 +648,9 @@ fn a_stopped_server_does_not_block_cancelling() {
             world.ssh.stalled.store(true, Ordering::Relaxed);
             cancel.store(true, Ordering::Relaxed);
         };
-        let mut control = Control { cancel: &cancel, progress: &mut progress };
+        let mut control = Control { cancel: &cancel, expected: "", progress: &mut progress };
         let result = if upload {
-            service.upload(&source, &format!("{path}-copy"), false, None, &mut control)
+            service.upload(&source, &format!("{path}-copy"), false, None, &mut control).map(drop)
         } else {
             service.download(&path, &world.local().join("target"), &mut control)
         };
@@ -687,4 +688,68 @@ fn copies_inside_servers_keep_permissions() {
     set("copy/private/secret", 0o640);
     world.run(false, &[world.remote("private/secret")], &world.remote("copy/private"));
     assert_eq!(mode("copy/private/secret"), 0o640);
+}
+
+#[test]
+fn changes_attributes_of_whole_trees() {
+    let Some(world) = World::connected() else { return };
+    let root = world.root();
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    for (name, mode) in [("dir/run", 0o755), ("dir/sub/text", 0o644), ("outside", 0o644)] {
+        fs::write(root.join(name), "").unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    symlink("../outside", root.join("dir/link")).unwrap();
+    let change = |mode: u32, recursive| AttrChange {
+        mode: Some(ModeChange { set: mode, clear: 0o777, exec_only_dirs: recursive }),
+        modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+        recursive,
+        ..AttrChange::default()
+    };
+    let sources = [world.remote("dir")];
+    let result = transfer::set_attributes(&world.drives, &sources, &change(0o750, true), &NO, &mut Overwrite);
+    assert_eq!(errors(&result), Vec::<String>::new());
+    let mode = |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+    assert_eq!([mode("dir"), mode("dir/sub"), mode("dir/run"), mode("dir/sub/text"), mode("outside")], [0o750, 0o750, 0o750, 0o640, 0o644]);
+    let time = |name: &str| fs::metadata(root.join(name)).unwrap().modified().unwrap();
+    assert_eq!(time("dir/sub/text"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    assert_eq!(time("dir/sub"), time("dir/sub/text"));
+    // Inside first, otherwise it could not be reached any more.
+    let result = transfer::set_attributes(&world.drives, &sources, &change(0, true), &NO, &mut Overwrite);
+    assert_eq!(errors(&result), Vec::<String>::new());
+    assert_eq!(mode("dir"), 0);
+    fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mode("dir/run"), 0);
+    fs::set_permissions(root.join("dir/sub"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn upload_does_not_replace_a_newer_file() {
+    let Some(world) = World::connected() else { return };
+    let (service, share, local) = (world.service(), world.root(), world.local());
+    let source = local.join("source");
+    fs::write(&source, "mine").unwrap();
+    fs::write(share.join("a.txt"), "old").unwrap();
+    let path = share.join("a.txt");
+    let remote = path.to_str().unwrap();
+    let expected = service.version(remote, &NO).unwrap();
+    // Somebody else changes it during the transfer.
+    let mut progress = |_| fs::write(&path, "somebody else's").unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut progress };
+    assert_eq!(service.upload(&source, remote, true, None, &mut control), Err(Error::Other(crate::drive::VERSION_CHANGED.to_owned())));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "somebody else's");
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
+    let expected = service.version(remote, &NO).unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
+    let version = service.upload(&source, remote, true, None, &mut control).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    assert_eq!(version, service.version(remote, &NO).unwrap());
+    // Also through a link.
+    symlink("a.txt", share.join("link")).unwrap();
+    let link = share.join("link");
+    let expected = service.version(link.to_str().unwrap(), &NO).unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
+    let version = service.upload(&source, link.to_str().unwrap(), true, None, &mut control).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(version, service.version(link.to_str().unwrap(), &NO).unwrap());
 }

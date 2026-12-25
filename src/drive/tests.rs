@@ -189,15 +189,20 @@ impl State {
             };
         }
         let upload = self.uploads.remove(id).unwrap();
-        match upload.replaces.and_then(|id| self.at(&id)) {
+        let stored = match upload.replaces.and_then(|id| self.at(&id)) {
             Some(at) => {
                 self.files[at].data = upload.data;
                 self.files[at].modified = upload.file.modified;
                 self.files[at].version += 1;
+                at
             }
-            None => drop(self.add(File { data: upload.data, ..upload.file })),
-        }
-        answer(201, json!({}))
+            None => {
+                self.add(File { data: upload.data, ..upload.file });
+                self.files.len() - 1
+            }
+        };
+        let file = &self.files[stored];
+        answer(201, json!({ "id": file.id, "version": file.version.to_string(), "eTag": State::etag(file) }))
     }
 
     fn identity(&mut self) -> String {
@@ -259,14 +264,18 @@ impl State {
                 if found.is_some() && query["@microsoft.graph.conflictBehavior"] == "fail" {
                     return refusal(409, "nameAlreadyExists");
                 }
-                match found.and_then(|id| self.at(&id)) {
+                let at = match found.and_then(|id| self.at(&id)) {
                     Some(at) => {
                         self.files[at].data.clear();
                         self.files[at].version += 1;
+                        at
                     }
-                    None => drop(self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() })),
-                }
-                answer(201, json!({}))
+                    None => {
+                        self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() });
+                        self.files.len() - 1
+                    }
+                };
+                answer(201, State::graph_item(&self.files[at]))
             }
             ("POST", "createUploadSession") => {
                 if found.is_some() && fails(&body["item"]) {
@@ -282,14 +291,16 @@ impl State {
             ("GET", "") if item.is_empty() => answer(200, json!({ "id": "id of root", "name": "root", "folder": {} })),
             (_, "") => {
                 let Some(at) = found.and_then(|id| self.at(&id)) else { return refusal(404, "itemNotFound") };
+                if self.if_match.as_ref().is_some_and(|wanted| *wanted != State::etag(&self.files[at])) {
+                    return refusal(412, "preconditionFailed");
+                }
                 if method == "DELETE" {
-                    if self.if_match.as_ref().is_some_and(|wanted| *wanted != State::etag(&self.files[at])) {
-                        return refusal(412, "preconditionFailed");
-                    }
                     self.files[at].trashed = true;
                     return (204, Vec::new(), Vec::new());
                 }
-                self.files[at].version += 1;
+                if method != "GET" {
+                    self.files[at].version += 1;
+                }
                 if let Some(time) = body["fileSystemInfo"]["lastModifiedDateTime"].as_str() {
                     self.files[at].modified = time.to_owned();
                 }
@@ -366,6 +377,9 @@ impl State {
             _ => {
                 if let Some(name) = body["name"].as_str() {
                     file.name = name.to_owned();
+                }
+                if let Some(time) = body["modifiedTime"].as_str() {
+                    file.modified = time.to_owned();
                 }
                 file.version += 1;
                 file.trashed = body["trashed"] == true;
@@ -729,6 +743,20 @@ fn google_drive_scenario() {
 }
 
 #[test]
+fn sets_times_in_the_cloud() {
+    for kind in Kind::CLOUD {
+        let test = Test::new(kind);
+        let file = test.dir("times").join("a");
+        fs::write(&file, "a").unwrap();
+        test.ok(false, &[file], &test.cloud(""));
+        let (service, cancel) = (test.service(), AtomicBool::new(false));
+        service.set_attributes("/a", None, Some(1_000_000_000), &cancel).unwrap();
+        assert_eq!(service.stat("/a", &cancel).unwrap().unwrap().modified, Some(1_000_000_000));
+        assert!(service.set_attributes("/a", Some(0o600), None, &cancel).is_err());
+    }
+}
+
+#[test]
 fn google_documents_and_equal_names() {
     let test = Test::new(Kind::GoogleDrive);
     let add = |name: &str, mime: &str, data: &str| {
@@ -1025,7 +1053,7 @@ fn new_file_is_not_created_twice() {
     let empty = test.dir("left").join("empty");
     fs::write(&empty, "").unwrap();
     let cancel = AtomicBool::new(false);
-    let created = test.service().upload(&empty, "/a.txt", false, None, &mut Control { cancel: &cancel, progress: &mut |_| {} });
+    let created = test.service().upload(&empty, "/a.txt", false, None, &mut Control { cancel: &cancel, expected: "", progress: &mut |_| {} });
     assert_eq!(created, Err(Error::Other("cíl již existuje".to_owned())));
     assert_eq!(test.names("/"), ["a.txt"]);
 }
@@ -1053,4 +1081,38 @@ fn accounts_that_cannot_be_stored_are_not_kept() {
     drives.put(Some("Práce"), account(Kind::OneDrive, "Doma")).unwrap();
     drives.remove(Kind::OneDrive, "Doma").unwrap();
     assert!(drives.accounts().is_empty());
+}
+
+#[test]
+fn upload_does_not_replace_a_newer_file() {
+    for kind in Kind::CLOUD {
+        let test = Test::new(kind);
+        let mime = "text/plain".to_owned();
+        test.fake.state().add(File { name: "a.txt".into(), parent: "root".into(), mime, data: b"old".to_vec(), ..File::default() });
+        let source = test.dir("left").join("source");
+        let cancel = AtomicBool::new(false);
+        let expected = test.service().version("/a.txt", &cancel).unwrap();
+        // Somebody else changes it between the parts (of 5 or 8 MiB), or before the only one.
+        for size in [17 * 1024 * 1024, 3, 0] {
+            fs::write(&source, vec![b'x'; size]).unwrap();
+            let mut progress = |_| {
+                let mut state = test.fake.state();
+                let file = state.files.iter_mut().find(|file| file.name == "a.txt").unwrap();
+                (file.data, file.version) = (b"new".to_vec(), 7);
+            };
+            let mut control = Control { cancel: &cancel, expected: &expected, progress: &mut progress };
+            let sent = test.service().upload(&source, "/a.txt", true, None, &mut control);
+            assert_eq!(sent, Err(Error::Other(VERSION_CHANGED.to_owned())), "{kind:?} {size}");
+            assert_eq!(test.fake.state().files.iter().find(|file| file.name == "a.txt").unwrap().data, b"new");
+        }
+        let expected = test.service().version("/a.txt", &cancel).unwrap();
+        let mut control = Control { cancel: &cancel, expected: &expected, progress: &mut |_| {} };
+        let version = test.service().upload(&source, "/a.txt", true, None, &mut control).unwrap();
+        assert_eq!(version, test.service().version("/a.txt", &cancel).unwrap());
+        fs::write(&source, "text").unwrap();
+        let mut control = Control { cancel: &cancel, expected: &version, progress: &mut |_| {} };
+        let version = test.service().upload(&source, "/a.txt", true, None, &mut control).unwrap();
+        assert_eq!(version, test.service().version("/a.txt", &cancel).unwrap());
+        assert!(test.fake.state().files.iter().find(|file| file.name == "a.txt").unwrap().data == b"text");
+    }
 }

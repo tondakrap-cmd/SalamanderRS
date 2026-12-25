@@ -1,5 +1,6 @@
 //! A server with SFTP as a drive.
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::servers::{Server, ServerDrive, Servers};
 use super::ssh::{self, Channel, Secrets, Session};
-use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
+use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED, VERSION_CHANGED};
 use crate::remote::log::log;
 use crate::remote::sftp::{
     Attrs, Sftp, SftpError, OPEN_CREATE, OPEN_EXCLUSIVE, OPEN_WRITE, STATUS_FAILURE, STATUS_NO_SUCH_FILE, STATUS_PERMISSION_DENIED,
@@ -270,6 +271,12 @@ fn put_in_place(sftp: &mut Sftp, part: &Path, target: &Path, replace: bool) -> A
     Ok(())
 }
 
+fn version(sftp: &mut Sftp, path: &str) -> Answer<String> {
+    let own = sftp.lstat(Path::new(path))?;
+    let target = if own.is_symlink() { stamp(&sftp.stat(Path::new(path))?) } else { String::new() };
+    Ok(format!("{} {target}", stamp(&own)))
+}
+
 impl Service for Remote {
     fn list(&self, directory: &str, cancel: &AtomicBool) -> Result<Vec<Item>> {
         check(directory)?;
@@ -322,13 +329,14 @@ impl Service for Remote {
         result.map(drop)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<String> {
         check(path)?;
         let local = |error: std::io::Error| failure(&error.to_string());
         let mut random = [0; 6];
         getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
         let part_name = format!(".salamander-part-{}", super::hex(&random));
-        self.change("UPLOAD", path, control.cancel, |sftp| {
+        let stale = Cell::new(false);
+        let result = self.change("UPLOAD", path, control.cancel, |sftp| {
             let old = sftp.try_lstat(Path::new(path))?;
             if old.is_some() && !replace {
                 return Err(failure("cíl již existuje"));
@@ -354,7 +362,7 @@ impl Service for Remote {
                 (control.progress)(done);
             };
             let flags = OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE;
-            let mut send = || -> Answer<()> {
+            let mut send = || -> Answer<String> {
                 let sent = sftp.upload(&mut file, &part, flags, &attrs, control.cancel, &mut progress)?;
                 let changed = sent != metadata.len() || fs::metadata(source).map_err(local)?.len() != sent;
                 if changed || sftp.stat(&part)?.size.is_some_and(|size| size != sent) {
@@ -372,7 +380,18 @@ impl Service for Remote {
                 if let Some(modified) = modified.and_then(|time| u32::try_from(time.as_secs()).ok()) {
                     let _ = sftp.setstat(&part, &Attrs { atime: Some(modified), mtime: Some(modified), ..Attrs::default() });
                 }
-                put_in_place(sftp, &part, &target, old.is_some())
+                if !control.expected.is_empty() && version(sftp, path)? != control.expected {
+                    stale.set(true);
+                    return Err(failure(CHANGED));
+                }
+                // The name does not belong to the version, except for the link that stays.
+                let new = stamp(&sftp.stat(&part)?);
+                let link = if target == Path::new(path) { None } else { Some(stamp(&sftp.lstat(Path::new(path))?)) };
+                put_in_place(sftp, &part, &target, old.is_some())?;
+                Ok(match link {
+                    Some(link) => format!("{link} {new}"),
+                    None => format!("{new} "),
+                })
             };
             let result = send();
             // Without a connection it cannot be cleaned up.
@@ -380,7 +399,8 @@ impl Service for Remote {
                 let _ = sftp.remove(&part);
             }
             result
-        })
+        });
+        if stale.get() { other(VERSION_CHANGED) } else { result }
     }
 
     fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()> {
@@ -400,11 +420,7 @@ impl Service for Remote {
 
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
         check(path)?;
-        self.run(true, cancel, |sftp| {
-            let own = sftp.lstat(Path::new(path))?;
-            let target = if own.is_symlink() { stamp(&sftp.stat(Path::new(path))?) } else { String::new() };
-            Ok(format!("{} {target}", stamp(&own)))
-        })
+        self.run(true, cancel, |sftp| version(sftp, path))
     }
 
     /// There is no trash, everything is deleted for good.
@@ -439,6 +455,23 @@ impl Service for Remote {
             Err(Error::Other(message)) if between_disks => Err(Error::Status(RENAME_FAILED, message)),
             result => result,
         }
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        check(path)?;
+        let modified = match modified.map(u32::try_from) {
+            Some(Err(_)) => return other("server tak staré ani tak vzdálené datum neumí"),
+            modified => modified.and_then(|time| time.ok()),
+        };
+        self.change("SETSTAT", path, cancel, |sftp| {
+            // The protocol sets both times or none.
+            let accessed = match modified {
+                Some(modified) => Some(sftp.stat(Path::new(path))?.atime.unwrap_or(modified)),
+                None => None,
+            };
+            let permissions = mode.map(|mode| mode & 0o7777);
+            sftp.setstat(Path::new(path), &Attrs { permissions, atime: accessed, mtime: modified, ..Attrs::default() })
+        })
     }
 
     fn space(&self, path: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {

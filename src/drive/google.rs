@@ -11,10 +11,11 @@ use serde_json::{json, Value};
 
 use super::http::{Header, Request};
 use super::oauth::{check, Session};
-use super::{clean_name, encode, other, parse_time, send_parts, source_info, split};
+use super::{format_time, NO_MODE, clean_name, encode, other, parse_time, send_parts, source_info, split};
 use super::{Control, Error, Item, ItemKind, Result, Service, Stored, CHANGED};
 
 const DIRECTORY: &str = "application/vnd.google-apps.folder";
+const VERSION_FIELDS: &str = "id,version,trashed";
 const OWN_TYPES: &str = "application/vnd.google-apps.";
 /// Has to be a multiple of 256 KiB.
 const PART: usize = 8 * 1024 * 1024;
@@ -177,16 +178,12 @@ impl Google {
     }
 
     fn version_of(&self, node: &Node, cancel: &AtomicBool) -> Result<String> {
-        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode("id,version,trashed"));
+        let url = format!("{}/files/{}?fields={}", self.base, encode(&node.id), encode(VERSION_FIELDS));
         let file = self.session.json(Request::new("GET", url), cancel)?;
         if file["trashed"] == true {
             return Err(missing());
         }
-        // The size and the time can stay the same when the content changes.
-        match (file["id"].as_str(), file["version"].as_str()) {
-            (Some(id), Some(version)) => Ok(format!("{id} {version}")),
-            _ => other("služba poslala nečekanou odpověď"),
-        }
+        version_from(&file).map_or_else(|| other("služba poslala nečekanou odpověď"), Ok)
     }
 
     fn change(&self, method: &'static str, url: String, body: &Value, cancel: &AtomicBool) -> Result<super::http::Response> {
@@ -197,6 +194,11 @@ impl Google {
         check(&response)?;
         Ok(response)
     }
+}
+
+/// The size and the time can stay the same when the content changes.
+fn version_from(file: &Value) -> Option<String> {
+    Some(format!("{} {}", file["id"].as_str()?, file["version"].as_str()?))
 }
 
 impl Service for Google {
@@ -219,7 +221,7 @@ impl Service for Google {
         check(&self.session.send(Request::new("GET", url), true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<String> {
         let (size, modified) = source_info(source)?;
         let (parent, name) = split(path);
         let mut about = json!({});
@@ -232,11 +234,11 @@ impl Service for Google {
             Some(_) if !replace => return other("cíl již existuje"),
             Some(node) if node.item.kind != ItemKind::File => return other("cíl není soubor"),
             Some(node) if node.mime.starts_with(OWN_TYPES) => return other("dokument Google nejde přepsat souborem"),
-            Some(node) => ("PATCH", format!("{}/files/{}?uploadType=resumable", self.upload_base, encode(&node.id))),
+            Some(node) => ("PATCH", format!("{}/files/{}?uploadType=resumable&fields={}", self.upload_base, encode(&node.id), encode(VERSION_FIELDS))),
             None => {
                 about["name"] = json!(name);
                 about["parents"] = json!([self.need(parent, control.cancel)?.id]);
-                ("POST", format!("{}/files?uploadType=resumable", self.upload_base))
+                ("POST", format!("{}/files?uploadType=resumable&fields={}", self.upload_base, encode(VERSION_FIELDS)))
             }
         };
         let started = self.change(method, url, &about, control.cancel)?;
@@ -251,16 +253,18 @@ impl Service for Google {
                 let last = response.header(Header::Range).and_then(|range| range.rsplit_once('-')?.1.trim().parse::<u64>().ok());
                 return Ok(Stored::Part(last.map_or(0, |last| last.saturating_add(1))));
             }
-            check(&response).map(|()| Stored::Complete)
+            check(&response)?;
+            let file: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+            Ok(Stored::Complete(version_from(&file).unwrap_or_default()))
         };
         let sent = if size == 0 {
-            match send(b"", "bytes */0".to_owned(), control.cancel) {
+            match control.check(self, path).and_then(|()| send(b"", "bytes */0".to_owned(), control.cancel)) {
                 Ok(Stored::Part(_)) => other("služba nepotvrdila přijetí celého souboru"),
-                Ok(Stored::Complete) => Ok(()),
+                Ok(Stored::Complete(version)) => Ok(version),
                 Err(error) => Err(error),
             }
         } else {
-            send_parts(source, size, PART, control, |data, offset, cancel| {
+            send_parts(source, size, PART, control, |control| control.check(self, path), |data, offset, cancel| {
                 send(data, format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1), cancel)
             })
         };
@@ -320,6 +324,17 @@ impl Service for Google {
         self.change("PATCH", url, &json!({ "name": name.strip_suffix(extension).unwrap_or(name) }), cancel)?;
         self.changed(from);
         self.changed(to);
+        Ok(())
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        if mode.is_some() {
+            return other(NO_MODE);
+        }
+        let Some(modified) = modified.and_then(format_time) else { return Ok(()) };
+        let url = format!("{}/files/{}?fields=id", self.base, encode(&self.need(path, cancel)?.id));
+        self.change("PATCH", url, &json!({ "modifiedTime": modified }), cancel)?;
+        self.changed(path);
         Ok(())
     }
 

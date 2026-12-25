@@ -81,6 +81,11 @@ class PanelView(context: Context, private val settings: Settings, private val ho
 
     val inArchive get() = listing.inArchive
 
+    val history = History()
+
+    /** Files shown, without directories. */
+    val files get() = entries.filter { !it.isDirectory }
+
     private val pathView = TextView(context)
     private val list = ListView(context)
     private val message = TextView(context)
@@ -240,6 +245,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         if (moved) marked.clear()
         path = target
         loaded = true
+        if (result.error.isEmpty()) history.add(target)
         listing = result
         entries = sorted
         marked.retainAll(result.entries.mapTo(HashSet()) { it.path })
@@ -312,6 +318,28 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         entries.mapTo(marked) { it.path }
         show()
         host.onChanged(this)
+    }
+
+    /** Marks what is in `paths`, or takes the marks away. */
+    fun mark(paths: Collection<String>, on: Boolean) {
+        val shown = entries.mapTo(HashSet()) { it.path }
+        if (on) paths.filterTo(marked) { it in shown } else marked.removeAll(paths.toSet())
+        show()
+        host.onChanged(this)
+    }
+
+    /** Marks files by their names, see `Mask` in src/model.rs. */
+    fun markMatching(mask: String, on: Boolean) {
+        val files = files
+        val matches = Core.matching(mask, files.map { it.name }.toTypedArray())
+        mark(files.filterIndexed { index, _ -> matches[index] == '1' }.map { it.path }, on)
+    }
+
+    /** One step in the history; false when there is none. */
+    fun step(delta: Int): Boolean {
+        val target = history.step(delta) ?: return false
+        open(target)
+        return true
     }
 
     fun invertMarks() {

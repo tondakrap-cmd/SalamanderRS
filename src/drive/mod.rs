@@ -64,6 +64,8 @@ fn other<T>(message: &str) -> Result<T> {
 const RENAME_FAILED: u16 = 4;
 
 /// Why something was not deleted after it had been moved.
+/// The error when a file to replace is not what it was; the application then asks.
+pub const VERSION_CHANGED: &str = "changed";
 const CHANGED: &str = "zdroj se během přesunu změnil, proto zůstal na místě";
 
 fn now() -> i64 {
@@ -85,6 +87,8 @@ fn encode(text: &str) -> String {
 fn parse_time(text: &Value) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(text.as_str()?).ok().map(|time| time.timestamp())
 }
+
+const NO_MODE: &str = "toto úložiště přístupová práva nemá";
 
 fn format_time(seconds: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(seconds, 0).map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -263,8 +267,21 @@ pub struct Item {
 /// What a transfer reports to and is stopped by.
 pub struct Control<'a> {
     pub cancel: &'a AtomicBool,
+    /// An upload replaces only a file with this version, otherwise it fails with
+    /// [`VERSION_CHANGED`]. Empty for any.
+    pub expected: &'a str,
     /// Gets the number of transferred bytes of the current file.
     pub progress: &'a mut dyn FnMut(u64),
+}
+
+impl Control<'_> {
+    /// Compares the version just before a file is replaced.
+    fn check(&self, service: &dyn Service, path: &str) -> Result<()> {
+        if !self.expected.is_empty() && service.version(path, self.cancel)? != self.expected {
+            return other(VERSION_CHANGED);
+        }
+        Ok(())
+    }
 }
 
 /// A drive seen as a file system with absolute paths.
@@ -275,8 +292,9 @@ pub trait Service: Send + Sync {
     /// Writes the content to the new file `output`.
     fn download(&self, path: &str, output: &Path, control: &mut Control) -> Result<()>;
     /// Without `replace` an existing file is left alone and an error returned. A new file gets
-    /// the permissions `mode`, if the drive has them.
-    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()>;
+    /// the permissions `mode`, if the drive has them. Returns the version of what was uploaded, not
+    /// of a later change by somebody else; empty when it is not known.
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<String>;
     /// `mode` as in `upload`; the owner can always write to the directory.
     fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()>;
     /// Changes with every change of the item; asks the service, not a cache.
@@ -287,6 +305,8 @@ pub trait Service: Send + Sync {
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()>;
     /// Renames or moves; never replaces anything.
     fn rename(&self, from: &str, to: &str, cancel: &AtomicBool) -> Result<()>;
+    /// Sets the permissions, where the drive has them, and the time of the last change.
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()>;
     /// Free and total bytes for `path`; `None` when the service does not limit them.
     fn space(&self, path: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>>;
     /// E-mail of the signed-in user.
@@ -627,18 +647,21 @@ fn clean_name(name: &str) -> String {
 enum Stored {
     /// This many bytes from the beginning; it waits for more.
     Part(u64),
-    Complete,
+    /// All of it as the version, see [`Service::upload`].
+    Complete(String),
 }
 
 /// Reads parts of `source` of the announced `size` and passes them to `send` with their offset.
-/// Succeeds only when the service confirms that it has the complete file.
+/// Succeeds only when the service confirms that it has the complete file. The last part, which
+/// changes the file on the service, goes only after `check`.
 fn send_parts(
     source: &Path,
     size: u64,
     part: usize,
     control: &mut Control,
+    check: impl Fn(&Control) -> Result<()>,
     mut send: impl FnMut(&[u8], u64, &AtomicBool) -> Result<Stored>,
-) -> Result<()> {
+) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let failed = |error: std::io::Error| Error::Other(format!("soubor nelze číst: {error}"));
     let mut file = fs::File::open(source).map_err(failed)?;
@@ -653,10 +676,13 @@ fn send_parts(
             return other("soubor se během nahrávání změnil");
         }
         let end = offset + wanted;
+        if end == size {
+            check(control)?;
+        }
         match send(&buffer, offset, control.cancel)? {
-            Stored::Complete if end == size => {
+            Stored::Complete(version) if end == size => {
                 (control.progress)(size);
-                return Ok(());
+                return Ok(version);
             }
             // The service may take less than it was sent; the rest is sent again.
             Stored::Part(stored) if stored > offset && stored <= end => offset = stored,

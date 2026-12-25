@@ -15,7 +15,6 @@ use crate::model::{format_bytes, EntryKind};
 use crate::sys;
 use crate::text;
 use crate::tree::{Tree, LONG_LIMIT, SHORT_LIMIT};
-use crate::viewer::hex_dump;
 
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_HEX: usize = 16 * 1024;
@@ -163,7 +162,7 @@ fn load_file(path: &Path) -> Result<Preview, String> {
             status: format!("Text, {}{}", decoded.encoding.name(), if truncated { beginning(MAX_TEXT) } else { String::new() }),
         },
         None => Preview {
-            content: Content::Text(hex_dump(&data[..data.len().min(MAX_HEX)])),
+            content: Content::Text(text::hex_dump(&data[..data.len().min(MAX_HEX)])),
             status: format!("Hexadecimální výpis{}", if data.len() > MAX_HEX { beginning(MAX_HEX) } else { String::new() }),
         },
     })

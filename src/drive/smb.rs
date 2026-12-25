@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use smb2::client::Connection;
-use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileInfo, FileTimes, ListOptions, RenameOptions, SmbClient, Tree};
+use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileIdentity, FileInfo, FileTimes, ListOptions, RenameOptions, SmbClient, Tree};
 
 use super::servers::{Question, Server, ServerDrive, Servers};
 use super::ssh::runtime;
-use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
+use super::{NO_MODE, join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED, VERSION_CHANGED};
 use crate::remote::log::log;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -231,7 +231,11 @@ async fn delete_tree(tree: &Tree, connection: &mut Connection, path: String, abo
 
 async fn version(tree: &Tree, connection: &mut Connection, path: &str) -> Answer<String> {
     let (info, identity) = tree.stat_with_identity(connection, path).await?;
-    Ok(format!("{identity:?} {:?} {:?} {}", info.modified, info.changed, info.size))
+    Ok(version_from(identity, &info))
+}
+
+fn version_from(identity: Option<FileIdentity>, info: &FileInfo) -> String {
+    format!("{identity:?} {:?} {:?} {}", info.modified, info.changed, info.size)
 }
 
 impl Remote {
@@ -507,7 +511,7 @@ impl Service for Remote {
         Ok(result?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<String> {
         match self.find(path, control.cancel)? {
             Some(_) if !replace => return other("cíl již existuje"),
             Some(info) if info.is_directory || info.is_link() => return other("cíl není soubor"),
@@ -517,8 +521,8 @@ impl Service for Remote {
         getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
         let part = join(split(path).0, &format!(".salamander-part-{}", super::hex(&random)));
         let part = part.as_str();
-        let (cancel, progress) = (control.cancel, Mutex::new(&mut *control.progress));
-        let progress = &progress;
+        let (cancel, expected, progress) = (control.cancel, control.expected, Mutex::new(&mut *control.progress));
+        let (progress, stale) = (&progress, &AtomicBool::new(false));
         let result = self.change("UPLOAD", path, cancel, |mut connection, tree| async move {
             let metadata = fs::metadata(source).map_err(local)?;
             let mut file = File::open(source).map_err(local)?;
@@ -546,11 +550,24 @@ impl Service for Remote {
             if stored != sent || sent != metadata.len() || fs::metadata(source).map_err(local)?.len() != sent {
                 return Err(failure("soubor se během nahrávání změnil"));
             }
+            if !expected.is_empty() && version(&tree, &mut connection, inner(path)).await? != expected {
+                stale.store(true, Ordering::Relaxed);
+                return Err(failure(CHANGED));
+            }
             let options = RenameOptions::new().replace_if_exists(replace);
-            tree.rename_with(&mut connection, inner(part), inner(path), options).await
+            let (own, identity) = tree.stat_with_identity(&mut connection, inner(part)).await?;
+            tree.rename_with(&mut connection, inner(part), inner(path), options).await?;
+            // The rename itself changes the version. It is ours only if the rest is the same.
+            Ok(match tree.stat_with_identity(&mut connection, inner(path)).await {
+                Ok((info, found)) if (found, info.modified, info.size) == (identity, own.modified, own.size) => version_from(found, &info),
+                _ => String::new(),
+            })
         });
         if result.is_err() {
             self.remove_part(part);
+        }
+        if stale.load(Ordering::Relaxed) {
+            return other(VERSION_CHANGED);
         }
         Ok(result?)
     }
@@ -599,6 +616,19 @@ impl Service for Remote {
             }
             result => Ok(result?),
         }
+    }
+
+    fn set_attributes(&self, path: &str, mode: Option<u32>, modified: Option<i64>, cancel: &AtomicBool) -> Result<()> {
+        if mode.is_some() {
+            return other(NO_MODE);
+        }
+        let Some(time) = modified else { return Ok(()) };
+        let Some(modified) = u64::try_from(time).ok().and_then(|time| UNIX_EPOCH.checked_add(Duration::from_secs(time))) else {
+            return other("datum před rokem 1970 nastavit nejde");
+        };
+        Ok(self.change("SETTIME", path, cancel, |mut connection, tree| async move {
+            tree.set_times(&mut connection, inner(path), FileTimes::new().set_modified(modified)).await
+        })?)
     }
 
     fn space(&self, _: &str, cancel: &AtomicBool) -> Result<Option<(u64, u64)>> {

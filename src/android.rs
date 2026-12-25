@@ -388,6 +388,51 @@ extern "system" fn Java_cz_k4_salamander_Core_extractToTemp<'l>(env: JNIEnv<'l>,
 }
 
 #[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_version<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::version(Path::new(&string(env, &path)?))))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_view<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>, form: JString<'l>, end: jboolean) -> jstring {
+    respond(env, |env| Ok(mobile::view(Path::new(&string(env, &path)?), &string(env, &form)?, end != 0)))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_openText<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::open_text(Path::new(&string(env, &path)?))))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_saveText<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    path: JString<'l>,
+    text: JString<'l>,
+    format: JString<'l>,
+    expected: JString<'l>,
+) -> jstring {
+    respond(env, |env| {
+        let (path, text) = (string(env, &path)?, string(env, &text)?);
+        Ok(mobile::save_text(Path::new(&path), &text, &string(env, &format)?, &string(env, &expected)?))
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_matching<'l>(env: JNIEnv<'l>, _: JClass<'l>, mask: JString<'l>, names: JObjectArray<'l>) -> jstring {
+    respond(env, |env| Ok(mobile::matching(&string(env, &mask)?, &strings(env, &names)?)))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_compare<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    left: JObjectArray<'l>,
+    right: JObjectArray<'l>,
+) -> jstring {
+    respond(env, |env| Ok(mobile::compare(&strings(env, &left)?, &strings(env, &right)?)))
+}
+
+#[no_mangle]
 extern "system" fn Java_cz_k4_salamander_Core_stat<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) -> jstring {
     respond(env, |env| Ok(mobile::stat(Path::new(&string(env, &path)?))))
 }

@@ -55,4 +55,52 @@ class PathsTest {
         assertTrue(accounts[1].signedIn && accounts[1].isGoogle)
         assertEquals("Google Drive: x", accounts[1].label)
     }
+
+    @Test
+    fun historyGoesBackAndForward() {
+        val history = History(4)
+        listOf("/a", "/b", "/b", "/c").forEach(history::add)
+        assertEquals(listOf("/b", "/a"), history.others)
+        assertEquals("/b", history.step(-1))
+        // It could not be opened, so nothing has moved.
+        assertEquals("/b", history.step(-1))
+        history.add("/b")
+        assertEquals("/a", history.step(-1))
+        assertEquals("/c", history.step(1))
+        history.add("/c")
+        assertNull(history.step(1))
+        history.step(-1)
+        history.add("/b")
+        history.add("/d")
+        assertNull(history.step(1))
+        listOf("/e", "/f").forEach(history::add)
+        assertEquals(listOf("/e", "/d", "/b"), history.others)
+    }
+
+    @Test
+    fun permissionsAreNumbers() {
+        assertEquals("754", octalOf("-rwxr-xr--"))
+        assertEquals("755", octalOf("rwsr-xr-t"))
+        assertEquals("644", octalOf("rwSr--r--"))
+        assertNull(octalOf(""))
+    }
+
+    @Test
+    fun linesOfTextAreFound() {
+        val lines = FileText.linesOf("První\r\ndruhý\n\ntřetí první\n")
+        assertEquals(listOf("První", "druhý", "", "třetí první"), lines)
+        assertEquals(listOf(4000, 1), FileText.linesOf("x".repeat(4001)).map { it.length })
+        assertEquals(3, FileText.find(lines, "PRVNÍ", 1, true))
+        assertEquals(0, FileText.find(lines, "první", 2, false))
+        assertEquals(-1, FileText.find(lines, "první", 9, true))
+    }
+
+    @Test
+    fun unknownVersionIsNeverTakenForAnyVersion() {
+        assertEquals("5 x", Editor.versionFrom("\u00005 x"))
+        val unknown = Editor.versionFrom("server neodpovídá\u0000")
+        assertTrue(unknown.isNotEmpty())
+        assertEquals(unknown, Editor.versionFrom("\u0000"))
+        assertEquals(unknown, Editor.versionFrom(""))
+    }
 }

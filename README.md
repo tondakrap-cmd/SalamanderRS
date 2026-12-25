@@ -228,7 +228,8 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   se jako `smb://název/cesta`; kopíruje se i přímo mezi nimi, servery SFTP a cloudem
   - každý disk je jedna sdílená složka; přihlášení jménem a heslem, případně s doménou, nebo bez
     účtu, pokud to server dovolí; stará verze SMB 1 podporovaná není
-  - ani tady není koš, mazání je trvalé
+  - ani tady není koš, mazání je trvalé; složku, která je na serveru ve skutečnosti odkazem jinam
+    nebo na kterou vede odkaz vedle ní, aplikace nesmaže ani nepřesune, aby se neztratily cizí soubory
 - smazané soubory jdou do koše aplikace (skrytá složka `.SalamanderRS-Trash` na každém úložišti),
   odkud je lze vrátit na původní místo; koš najdete po klepnutí na cestu, vysypává se v *Více*
 - chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use smb2::client::Connection;
-use smb2::{ClientConfig, ErrorKind, FileInfo, FileTimes, RenameOptions, SmbClient, Tree};
+use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileInfo, FileTimes, ListOptions, RenameOptions, SmbClient, Tree};
 
 use super::servers::{Question, Server, ServerDrive, Servers};
 use super::ssh::runtime;
@@ -28,6 +28,8 @@ const PART: usize = 1024 * 1024;
 const GUEST_REFUSED: &str = "Server nedovoluje přístup bez účtu; vyplňte uživatele.";
 /// `STATUS_NOT_SAME_DEVICE`, which the library has no name for.
 const NOT_SAME_DEVICE: u32 = 0xC000_00D4;
+/// `STATUS_DIRECTORY_NOT_EMPTY`.
+const NOT_EMPTY: u32 = 0xC000_0101;
 
 #[derive(Default)]
 struct Link {
@@ -84,6 +86,7 @@ fn explain(error: &smb2::Error) -> Error {
         ErrorKind::DfsReferral | ErrorKind::DfsTargetNotAllowed | ErrorKind::DfsTargetUnreachable => {
             "složka je ve skutečnosti na jiném serveru; přidejte ho zvlášť"
         }
+        _ if error.status().is_some_and(|status| status.0 == NOT_EMPTY) => "složka není prázdná, mohou v ní být skryté soubory nebo neplatné odkazy",
         _ => return Error::Other(error.to_string()),
     };
     Error::Other(message.to_owned())
@@ -127,7 +130,43 @@ fn is_safe_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
-async fn delete_tree(tree: &Tree, connection: &mut Connection, path: String, cancel: &AtomicBool) -> Answer<()> {
+/// The number of the file behind `name` in a listing with `index_numbers`.
+fn number(entries: &[DirectoryEntry], name: &str) -> Option<u64> {
+    entries.iter().find(|entry| entry.name == name)?.index_number
+}
+
+/// Samba shows a link on its side as the directory it leads to. Such a directory does not have
+/// `parent` above it, or there is another one like it beside, which is looked for with `beside`.
+/// The latter cannot tell which of them is the link.
+async fn is_alias(tree: &Tree, connection: &mut Connection, path: &str, beside: bool) -> Answer<bool> {
+    if path.is_empty() {
+        return Ok(false);
+    }
+    let (parent, options) = (path.rsplit_once('/').map_or("", |(parent, _)| parent), ListOptions::new().index_numbers(true));
+    let above = tree.stat_with_identity(connection, parent).await?.1.map(|identity| identity.index_number);
+    let mut reader = tree.open_directory_reader_with(connection.clone(), path, options.clone()).await?;
+    // Both `.` and `..` come first.
+    let entries = reader.next_batch().await?.unwrap_or_default();
+    drop(reader);
+    if differs(above, number(&entries, "..")) {
+        return Ok(true);
+    }
+    let Some(own) = number(&entries, ".").filter(|_| beside) else { return Ok(false) };
+    let siblings = tree.list_directory_with(connection, parent, options).await?;
+    Ok(siblings.iter().filter(|entry| entry.name != "." && entry.name != ".." && entry.index_number == Some(own)).count() > 1)
+}
+
+/// Only known numbers can differ.
+fn differs(a: Option<u64>, b: Option<u64>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a != b)
+}
+
+fn alias(path: &str) -> smb2::Error {
+    failure(&format!("{path}: na serveru je to odkaz na jinou složku, nebo na ni vede odkaz vedle ní; smažte ji přímo na serveru"))
+}
+
+/// Deletes what is in the directory with number `above`, when it is known.
+async fn delete_tree(tree: &Tree, connection: &mut Connection, path: String, above: Option<u64>, cancel: &AtomicBool) -> Answer<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(smb2::Error::Cancelled);
     }
@@ -139,14 +178,23 @@ async fn delete_tree(tree: &Tree, connection: &mut Connection, path: String, can
     if !info.is_directory {
         return tree.delete_file(connection, &path).await;
     }
-    for entry in tree.list_directory(connection, &path).await? {
+    let entries = tree.list_directory_with(connection, &path, ListOptions::new().index_numbers(true)).await?;
+    if differs(above, number(&entries, "..")) {
+        return Err(alias(&path));
+    }
+    let own = number(&entries, ".");
+    for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
         }
         if !is_safe_name(&entry.name) {
             return Err(failure(&format!("{path}: složka obsahuje jméno, se kterým nejde pracovat")));
         }
-        Box::pin(delete_tree(tree, connection, format!("{path}/{}", entry.name), cancel)).await?;
+        match Box::pin(delete_tree(tree, connection, format!("{path}/{}", entry.name), own, cancel)).await {
+            // A link whose target has just been deleted.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => result?,
+        }
     }
     tree.delete_directory(connection, &path).await
 }
@@ -493,7 +541,11 @@ impl Service for Remote {
         let path = inner(path);
         let Some(wanted) = wanted else {
             return Ok(self.change("DELETE", path, cancel, |mut connection, tree| async move {
-                delete_tree(&tree, &mut connection, path.to_owned(), cancel).await
+                let info = tree.stat(&mut connection, path).await?;
+                if info.is_directory && !info.is_link() && is_alias(&tree, &mut connection, path, true).await? {
+                    return Err(alias(path));
+                }
+                delete_tree(&tree, &mut connection, path.to_owned(), None, cancel).await
             })?);
         };
         Ok(self.change("DELETE", path, cancel, |mut connection, tree| async move {
@@ -552,6 +604,10 @@ impl Service for Remote {
         let (directory, name) = split(path);
         let resolved = self.read(cancel, |mut connection, tree| async move { tree.resolve(&mut connection, inner(directory)).await })?;
         Ok(join(&format!("/{}", inner(&resolved.path)), name))
+    }
+
+    fn is_alias(&self, directory: &str, beside: bool, cancel: &AtomicBool) -> Result<bool> {
+        Ok(self.read(cancel, |mut connection, tree| async move { is_alias(&tree, &mut connection, inner(directory), beside).await })?)
     }
 
     /// Samba does not tell about links on its side, but they lead to the same file.

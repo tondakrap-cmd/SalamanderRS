@@ -300,6 +300,12 @@ impl Job<'_> {
     }
 
     fn directory(&mut self, source: &End, item: &Item, target: &End, new: bool) -> Result<bool> {
+        if let End::Cloud(service, place) = source {
+            // Moving would delete files elsewhere, and a link upwards would never end.
+            if service.is_alias(&place.path, self.moving, self.cancel)? {
+                return super::other("na serveru je to odkaz na jinou složku, nebo na ni vede odkaz vedle ní; takovou složku nejde přenést");
+            }
+        }
         if new {
             match target {
                 End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
@@ -485,21 +491,27 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
     job.finish(result)
 }
 
-/// Visits everything under `directory`, hidden entries and what is in them only with `hidden`;
+/// Visits everything under `start`, hidden entries and what is in them only with `hidden`;
 /// `visit` returns false to stop.
 pub fn walk(
     service: &dyn Service,
-    directory: &Place,
+    start: &Place,
     hidden: bool,
     cancel: &AtomicBool,
     visit: &mut dyn FnMut(&Place, &Result<Item>) -> bool,
 ) -> Result<()> {
-    let mut waiting = vec![directory.clone()];
+    let mut waiting = vec![start.clone()];
     while let Some(directory) = waiting.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let items = match service.list(&directory.path, cancel) {
+        // A link upwards would never end.
+        let items = match service.is_alias(&directory.path, false, cancel) {
+            Ok(true) if directory != *start => continue,
+            Ok(_) | Err(Error::Cancelled) => service.list(&directory.path, cancel),
+            Err(error) => Err(error),
+        };
+        let items = match items {
             Ok(items) => items,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {

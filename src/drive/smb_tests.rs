@@ -237,3 +237,58 @@ fn cancelled_upload_leaves_nothing_and_connection_recovers() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(service.list("/", &NO).unwrap().len(), 1);
 }
+
+#[test]
+fn links_on_the_server_do_not_lead_out_of_a_tree() {
+    let Some(samba) = Samba::connected() else { return };
+    let (service, share, local) = (samba.service(), samba.share(), samba.local());
+    fs::create_dir_all(share.join("keep/sub")).unwrap();
+    fs::write(share.join("keep/a.txt"), "alpha").unwrap();
+    fs::write(share.join("keep/sub/b.txt"), "beta").unwrap();
+    symlink("keep", share.join("beside")).unwrap();
+    symlink("keep/sub", share.join("deeper")).unwrap();
+    let kept = || {
+        assert_eq!(fs::read_to_string(share.join("keep/a.txt")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(share.join("keep/sub/b.txt")).unwrap(), "beta");
+    };
+    for (index, target) in ["../keep", "..", ".", "../keep/sub"].into_iter().enumerate() {
+        let name = format!("tree{index}");
+        fs::create_dir(share.join(&name)).unwrap();
+        symlink(target, share.join(&name).join("link")).unwrap();
+        let path = format!("/{name}");
+        assert!(service.delete(&path, None, &NO).unwrap_err().to_string().contains("odkaz"), "{target}");
+        kept();
+        let mut seen = 0;
+        transfer::walk(&*service, &Place::parse(Path::new(&format!("smb://NAS{path}"))).unwrap(), true, &NO, &mut |_, _| {
+            seen += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, 1);
+        for moving in [false, true] {
+            let errors = samba.run(moving, format!("smb://NAS{path}").into(), &local);
+            assert_eq!(errors.len(), 1, "{target}: {errors:?}");
+            kept();
+        }
+    }
+    for path in ["beside", "deeper"] {
+        assert!(service.delete(&format!("/{path}"), None, &NO).unwrap_err().to_string().contains("odkaz"));
+        assert_eq!(samba.run(true, format!("smb://NAS/{path}").into(), &local).len(), 1);
+        kept();
+    }
+
+    // Both ends of this link are in the deleted tree.
+    fs::create_dir_all(share.join("whole/real/sub")).unwrap();
+    fs::write(share.join("whole/real/sub/c.txt"), "gamma").unwrap();
+    symlink("real", share.join("whole/link")).unwrap();
+    // Samba keeps a directory with a link that leads nowhere any more.
+    if let Err(error) = service.delete("/whole", None, &NO) {
+        assert!(error.to_string().contains("není prázdná"), "{error}");
+    }
+    assert!(!share.join("whole/real").exists());
+    kept();
+    fs::create_dir_all(share.join("plain/sub/deep")).unwrap();
+    fs::write(share.join("plain/sub/deep/d.txt"), "delta").unwrap();
+    service.delete("/plain", None, &NO).unwrap();
+    assert!(!share.join("plain").exists());
+}

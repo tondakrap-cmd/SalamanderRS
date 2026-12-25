@@ -300,6 +300,11 @@ pub trait Service: Send + Sync {
     fn canonical(&self, path: &str, _follow: bool, _cancel: &AtomicBool) -> Result<String> {
         Ok(path.to_owned())
     }
+    /// Whether the server shows a link as the directory `directory`, although it leads elsewhere.
+    /// With `beside` also when one of the two is a link to the other one beside it.
+    fn is_alias(&self, _directory: &str, _beside: bool, _cancel: &AtomicBool) -> Result<bool> {
+        Ok(false)
+    }
     /// Whether `path`, which may not exist yet, is the directory `directory` or in it, although
     /// the paths from [`Service::canonical`] do not show it.
     fn is_inside(&self, _path: &str, _directory: &str, _cancel: &AtomicBool) -> Result<bool> {

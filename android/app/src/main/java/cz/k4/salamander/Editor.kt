@@ -88,9 +88,14 @@ class Editor(
                     version = current
                     stored = text
                     showState()
-                    Toast.makeText(activity, if (isCopy) "Uloženo a nahráno" else "Uloženo", Toast.LENGTH_SHORT).show()
                     saved()
-                    then()
+                    // The text can be edited while the saving goes on in the background.
+                    if (isModified) {
+                        Toast.makeText(activity, "Uloženo, ale novější úpravy ještě ne", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(activity, if (isCopy) "Uloženo a nahráno" else "Uloženo", Toast.LENGTH_SHORT).show()
+                        then()
+                    }
                 }
             }
         }

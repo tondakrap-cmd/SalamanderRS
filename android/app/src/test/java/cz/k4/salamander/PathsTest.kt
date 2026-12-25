@@ -94,4 +94,13 @@ class PathsTest {
         assertEquals(0, FileText.find(lines, "první", 2, false))
         assertEquals(-1, FileText.find(lines, "první", 9, true))
     }
+
+    @Test
+    fun unknownVersionIsNeverTakenForAnyVersion() {
+        assertEquals("5 x", Editor.versionFrom("\u00005 x"))
+        val unknown = Editor.versionFrom("server neodpovídá\u0000")
+        assertTrue(unknown.isNotEmpty())
+        assertEquals(unknown, Editor.versionFrom("\u0000"))
+        assertEquals(unknown, Editor.versionFrom(""))
+    }
 }

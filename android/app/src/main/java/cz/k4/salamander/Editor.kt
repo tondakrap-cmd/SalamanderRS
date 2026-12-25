@@ -113,8 +113,11 @@ class Editor(
 
     private fun askOverwrite(then: () -> Unit) {
         AlertDialog.Builder(activity)
-            .setTitle("Soubor se mezitím změnil")
-            .setMessage("Změnil ho někdo jiný nebo jiná aplikace. Když ho přepíšete, ty změny se ztratí.")
+            .setTitle(if (version == UNKNOWN) "Nejde ověřit, jestli se soubor nezměnil" else "Soubor se mezitím změnil")
+            .setMessage(
+                (if (version == UNKNOWN) "Mohl ho změnit" else "Změnil ho") +
+                    " někdo jiný nebo jiná aplikace. Když ho přepíšete, ty změny se ztratí."
+            )
             .setPositiveButton("Přepsat") { _, _ -> save(true, then) }
             .setNegativeButton("Zpět k úpravám", null)
             .show()
@@ -138,7 +141,14 @@ class Editor(
         /** An answer of the core, see src/textfile.rs. */
         private const val CHANGED = "changed"
 
-        /** Empty when it is not known; the next saving then does not check it. */
-        fun versionOf(path: String) = Core.version(path).split('\u0000').getOrElse(1) { "" }
+        /** Differs from every version, so the next saving asks. An empty one would not be checked. */
+        private const val UNKNOWN = "unknown"
+
+        fun versionOf(path: String) = versionFrom(Core.version(path))
+
+        fun versionFrom(answer: String): String {
+            val (error, version) = answer.split('\u0000', limit = 2) + ""
+            return if (error.isEmpty() && version.isNotEmpty()) version else UNKNOWN
+        }
     }
 }

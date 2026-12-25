@@ -52,7 +52,8 @@ impl Samba {
              passdb backend = tdbsam:{directory}/state/passdb.tdb\nlog file = {directory}/state/log\n\
              pid directory = {directory}/state\nlock directory = {directory}/state\nstate directory = {directory}/state\n\
              cache directory = {directory}/state\nprivate dir = {directory}/state\nncalrpc dir = {directory}/state/ncalrpc\n\
-             [data]\npath = {directory}/share\nread only = no\nguest ok = no\n"
+             [data]\npath = {directory}/share\nread only = no\nguest ok = no\n\
+             [nested]\npath = {directory}/share/src/sub\nread only = no\nguest ok = no\n"
         );
         fs::write(&config, text).unwrap();
         let mut add = Command::new("smbpasswd").arg("-c").arg(&config).args(["-s", "-a", "root"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
@@ -317,4 +318,29 @@ fn directory_does_not_get_into_itself_through_a_link() {
     symlink("other/sub", share.join("away")).unwrap();
     assert_eq!(samba.run(false, "smb://NAS/plain".into(), Path::new("smb://NAS/away")), Vec::<String>::new());
     assert!(share.join("other/sub/plain").is_dir());
+}
+
+#[test]
+fn directory_does_not_get_into_itself_through_another_share() {
+    let Some(samba) = Samba::connected() else { return };
+    let share = samba.share();
+    fs::create_dir_all(share.join("src/sub")).unwrap();
+    fs::create_dir_all(share.join("free/pod")).unwrap();
+    fs::write(share.join("src/a.txt"), "alpha").unwrap();
+    samba.drives.servers.put(Server { id: "2".into(), name: "Nested".into(), share: "nested".into(), ..samba.server() }).unwrap();
+    samba.script.expect(&[Some(("tajné", false))]);
+    for _ in 0..2 {
+        for moving in [false, true] {
+            let errors = samba.run(moving, "smb://NAS/src".into(), Path::new("smb://Nested"));
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("do ní samotné"), "{errors:?}");
+            assert_eq!(fs::read_to_string(share.join("src/a.txt")).unwrap(), "alpha");
+            assert!(fs::read_dir(share.join("src/sub")).unwrap().all(|entry| entry.unwrap().file_name() == "src"));
+        }
+        // The second time with a directory to merge with.
+        fs::create_dir_all(share.join("src/sub/src")).unwrap();
+    }
+    assert_eq!(samba.run(true, "smb://NAS/free".into(), Path::new("smb://Nested")), Vec::<String>::new());
+    assert!(share.join("src/sub/free/pod").is_dir() && !share.join("free").exists());
+    assert_eq!(fs::read_dir(share.join("src/sub")).unwrap().count(), 2);
 }

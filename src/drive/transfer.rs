@@ -222,6 +222,32 @@ impl Job<'_> {
         }
     }
 
+    /// The same for a directory, whose copy in itself would never end: puts a directory with
+    /// an unused name into the target and looks whether it has appeared in the source.
+    fn check_overlap(&self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<()> {
+        let (End::Cloud(service, from), End::Cloud(target_service, to)) = (source, directory) else { return Ok(()) };
+        if item.kind != ItemKind::Directory || from.kind.protocol().is_none() || to.kind.protocol().is_none() || from.same_account(to) {
+            return Ok(());
+        }
+        let present = existing.and_then(|existing| existing.get(&item.name));
+        let to = if present == Some(ItemKind::Directory) { to.join(&item.name) } else { to.clone() };
+        let mut random = [0; 6];
+        getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
+        let name = format!(".salamander-check-{}", super::hex(&random));
+        let mark = to.join(&name);
+        target_service.create_directory(&mark.path, None, self.cancel)?;
+        let mut found = false;
+        let walked = walk(&**service, from, true, self.cancel, &mut |_, item| {
+            found |= item.as_ref().is_ok_and(|item| item.name == name);
+            !found
+        });
+        // Also after a cancel.
+        let removed = target_service.delete(&mark.path, None, &AtomicBool::new(false));
+        walked?;
+        removed?;
+        if found { super::other("složku nelze umístit do ní samotné") } else { Ok(()) }
+    }
+
     /// Copies or moves one item into `directory`. Returns whether all of it arrived.
     fn transfer(&mut self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<bool> {
         self.check_cancel()?;
@@ -450,6 +476,7 @@ pub fn run(
             let found = End::new(drives, path).and_then(|end| {
                 job.check_accounts(&end, &target)?;
                 let item = job.item(&end)?.ok_or_else(|| Error::Other("neexistuje".to_owned()))?;
+                job.check_overlap(&end, &item, &target, existing.as_ref())?;
                 Ok((end, item))
             });
             match found {

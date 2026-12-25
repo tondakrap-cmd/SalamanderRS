@@ -17,6 +17,8 @@ mod ops;
 mod portable;
 mod rename;
 mod search;
+#[cfg(any(target_os = "android", test))]
+mod trashcan;
 mod treemap;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]

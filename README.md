@@ -224,7 +224,8 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
     proto není potřeba; záznam práce je v *Servery SFTP* a hesla neobsahuje
   - server nemá koš, mazání je trvalé; odkazy na složky lze otevřít, ale ne kopírovat;
     `~/.ssh/config`, ssh-agent ani ProxyJump tu nejsou
-- chybí koš; mazání v telefonu je trvalé
+- smazané soubory jdou do koše aplikace (skrytá složka `.SalamanderRS-Trash` na každém úložišti),
+  odkud je lze vrátit na původní místo; koš najdete po klepnutí na cestu, vysypává se v *Více*
 - chybí také hromadné přejmenování, synchronizace složek, náhled a mapa velikostí
 
 ## Registrace pro cloud

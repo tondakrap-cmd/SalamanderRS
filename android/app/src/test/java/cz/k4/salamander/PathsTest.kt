@@ -27,6 +27,14 @@ class PathsTest {
     }
 
     @Test
+    fun trashIsRecognized() {
+        val trash = Trash.of("/storage/emulated/0")
+        assertTrue(Trash.contains(trash) && Trash.contains("$trash/a/b"))
+        assertEquals("/storage/emulated/0", Trash.storageOf("$trash/a"))
+        assertFalse(Trash.contains("/storage/emulated/0") || Trash.contains("sftp://x$trash"))
+    }
+
+    @Test
     fun serversAreParsed() {
         assertTrue(RemoteServer.parse("").isEmpty())
         val fields = listOf("sftp://Domov", "1", "Domov", "nas", "22", "me", "key", "/k", "", "1", "0", "1")

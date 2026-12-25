@@ -104,6 +104,19 @@ fun isRemote(path: String) = remotePath.matches(path)
 /** A server, which has no trash and may ask for a password. */
 fun isServer(path: String) = isRemote(path) && path.startsWith("sftp://")
 
+/** The trash of this application, see src/trashcan.rs. */
+object Trash {
+    private const val DIRECTORY = ".SalamanderRS-Trash"
+
+    /** What was deleted from the storage `root`. */
+    fun of(root: String) = "$root/$DIRECTORY/files"
+
+    fun contains(path: String) = !isRemote(path) && "/$DIRECTORY/" in "$path/"
+
+    /** The storage whose trash contains `path`. */
+    fun storageOf(path: String) = path.substringBefore("/$DIRECTORY/")
+}
+
 /** `null` for the root of the storage or of a remote drive. */
 fun parentOf(path: String): String? = when {
     path == "/" || remotePath.matchEntire(path)?.groupValues?.get(2)?.isEmpty() == true -> null

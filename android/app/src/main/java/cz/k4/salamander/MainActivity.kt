@@ -310,6 +310,7 @@ class MainActivity : Activity(), PanelView.Host {
             "Obrázky" to Environment.DIRECTORY_PICTURES,
             "Hudba" to Environment.DIRECTORY_MUSIC,
         ).map { (label, directory) -> label to join(storage, directory) }
+        val storages = places.toList()
         places.addAll(folders)
         val accounts = CloudAccount.all()
         accounts.forEach { places.add(it.label to it.root) }
@@ -362,12 +363,16 @@ class MainActivity : Activity(), PanelView.Host {
                     "Karta ${nameOf(root)}" to root
                 }
             }
+            val trashes = (storages + cards).filter { !File(Trash.of(it.second)).list().isNullOrEmpty() }.map { (label, root) ->
+                (if (root == storage) "Koš" else "Koš: $label") to Trash.of(root)
+            }
             runOnUiThread {
                 row.removeCallbacks(notice)
                 if (isDestroyed || !dialog.isShowing) return@runOnUiThread
                 row.visibility = View.GONE
                 places.removeAll(missing)
                 places.addAll(1, cards)
+                places.addAll(storages.size + cards.size + folders.size - missing.size, trashes)
                 adapter.notifyDataSetChanged()
             }
         }
@@ -426,8 +431,12 @@ class MainActivity : Activity(), PanelView.Host {
 
     // Operations
 
-    private fun runJob(title: String, job: String, entries: List<Entry>, target: String, overwrite: Boolean = false) {
-        val sources = entries.map { it.path }.toTypedArray()
+    private fun runJob(title: String, job: String, entries: List<Entry>, target: String, overwrite: Boolean = false) =
+        runJob(title, job, entries.map { it.path }, target, overwrite)
+
+    @JvmName("runJobWithPaths")
+    private fun runJob(title: String, job: String, paths: List<String>, target: String, overwrite: Boolean = false) {
+        val sources = paths.toTypedArray()
         val option = if (overwrite) "overwrite" else ""
         jobs.start(title, { Core.run(job, sources, target, option, it) }) { answer ->
             val errors = answer.drop(1)
@@ -457,16 +466,34 @@ class MainActivity : Activity(), PanelView.Host {
 
     private fun delete() {
         val entries = selection() ?: return
+        val hasTrash = !isRemote(active.path) && !active.inArchive && !Trash.contains(active.path)
+        val forGood = CheckBox(this).apply { text = "Smazat natrvalo" }
         AlertDialog.Builder(this)
             .setTitle("Smazat ${title(entries)}?")
             .setMessage(
                 when {
                     isServer(active.path) -> "Server nemá koš, soubory budou smazány natrvalo."
                     isRemote(active.path) -> "Přesunou se do koše cloudové služby."
-                    else -> "Android nemá koš, soubory budou smazány natrvalo."
+                    hasTrash -> "Přesunou se do koše, odkud je lze vrátit."
+                    else -> "Soubory budou smazány natrvalo."
                 },
             )
-            .setPositiveButton("Smazat") { _, _ -> runJob("Mazání", "delete", entries, "") }
+            .apply { if (hasTrash) setView(form(forGood)) }
+            .setPositiveButton("Smazat") { _, _ ->
+                runJob("Mazání", if (hasTrash && !forGood.isChecked) "trash" else "delete", entries, "")
+            }
+            .setNegativeButton("Zrušit", null)
+            .show()
+    }
+
+    private fun emptyTrash(root: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Vysypat koš?")
+            .setMessage("Všechno v koši bude smazáno natrvalo.")
+            .setPositiveButton("Vysypat") { _, _ ->
+                for (panel in listOf(leftPanel, rightPanel)) if (Trash.contains(panel.lasting) && Trash.storageOf(panel.lasting) == root) panel.open(root)
+                runJob("Vysypávání koše", "empty", listOf(root), "")
+            }
             .setNegativeButton("Zrušit", null)
             .show()
     }
@@ -689,6 +716,7 @@ class MainActivity : Activity(), PanelView.Host {
             actions.add(action)
         }
         if (active.marked.isNotEmpty()) {
+            if (Trash.contains(active.path)) add("Vrátit z koše") { runJob("Vracení z koše", "restore", selection() ?: return@add, "") }
             add("Přejmenovat") { rename() }
             add("Zobrazit jako text") { viewSelected() }
             add("Sdílet") { share() }
@@ -697,6 +725,7 @@ class MainActivity : Activity(), PanelView.Host {
             add("Vlastnosti") { properties() }
             add("Zrušit označení") { active.clearMarks() }
         }
+        if (Trash.contains(active.path)) add("Vysypat koš") { emptyTrash(Trash.storageOf(active.path)) }
         add("Označit vše") { active.markAll() }
         add("Obrátit označení") { active.invertMarks() }
         add("Hledat") { find() }

@@ -162,6 +162,15 @@ složka, tím větší plocha
   další přenosy sdílejí ověřené spojení (ControlMaster), heslo se nezadává znovu
 - neznámý klíč serveru je nutné výslovně potvrdit (zobrazí se otisk), změněný klíč ssh odmítne
 
+**OneDrive a Google Drive** (*Vzdálené → Cloudové účty*, Ctrl+Shift+K)
+- složky v cloudu se otevřou v panelu jako `onedrive://účet/cesta` nebo `gdrive://účet/cesta`;
+  F5/F6 kopíruje a přesouvá i přímo mezi dvěma účty, F3 zobrazí, F4 upraví kopii a každé uložení
+  nahraje zpět, F2, F7, Shift+F4; smazané soubory (F8) jdou do koše služby
+- přihlášení proběhne v prohlížeči, heslo aplikace nevidí; přístup k účtu je uložený zašifrovaný
+  klíčem z trezoru hesel, takže se při prvním použití zadává hlavní heslo
+- každý účet potřebuje vlastní [registraci](#registrace-pro-cloud); kopírování mezi cloudem
+  a serverem nebo archivem jde zatím jen přes místní složku
+
 **Ukládání hesel** — volitelné, pro každý server zvlášť
 - hesla jsou v trezoru `~/.config/salamander-rs/vault` (práva 0600), každé zvlášť zašifrované
   XChaCha20-Poly1305 a svázané s id serveru; klíč se odvozuje z hlavního hesla pomocí
@@ -260,7 +269,7 @@ identifikátorem. Registrace je zdarma a dělá se jednou; ID se pak zadá u ú�
 4. Po vytvoření zkopírujte *Application (client) ID*.
 5. V *API permissions* přidejte delegovaná oprávnění Microsoft Graph `Files.ReadWrite.All`,
    `offline_access` a `User.Read`.
-6. V aplikaci zvolte *Cloudové účty → Přidat OneDrive* a vložte ID. Tenant vyplňte jen
+6. V aplikaci v *Cloudové účty* zvolte *Přidat OneDrive* a vložte ID. Tenant vyplňte jen
    u registrace omezené na jednu organizaci.
 
 Firma může vyžadovat, aby aplikaci schválil její správce.
@@ -272,7 +281,7 @@ Firma může vyžadovat, aby aplikaci schválil její správce.
 2. Nastavte obrazovku souhlasu: typ *External* a v části *Audience* aplikaci zveřejněte
    (*In production*). Ve stavu *Testing* platí přihlášení jen 7 dní.
 3. V *Clients* vytvořte klienta typu *Desktop app* a zkopírujte *Client ID* a *Client secret*.
-4. V aplikaci zvolte *Cloudové účty → Přidat Google Drive* a vložte obě hodnoty.
+4. V aplikaci v *Cloudové účty* zvolte *Přidat Google Drive* a vložte obě hodnoty.
 
 Google při přihlášení upozorní, že aplikace není ověřená; pokračuje se přes *Advanced → Go to …*.
 Zobrazuje se *Můj disk*, sdílené disky a *Sdíleno se mnou* ne.

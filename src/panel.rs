@@ -2137,8 +2137,8 @@ impl Panel {
                         text.push_str(&target.to_string_lossy());
                     }
                     text.push_str(&format!("   {size}   {}   {}", format_modified(item.modified), item.mode_text()));
-                    // Local files on Windows have attributes instead of an owner and a group.
-                    if item.attributes.is_none() {
+                    // Local files on Windows and files in the cloud have no owner and group.
+                    if item.attributes.is_none() && !(item.owner.is_empty() && item.group.is_empty()) {
                         text.push_str(&format!("   {}:{}", item.owner, item.group));
                     }
                     text
@@ -2546,6 +2546,7 @@ fn update_cell(kind: CellKind, child: &gtk::Widget, entry: &EntryObject) {
         _ if entry.with_entry(FileEntry::is_parent) => String::new(),
         CellKind::Modified => entry.with_entry(|item| format_modified(item.modified)),
         CellKind::Permissions => entry.with_entry(FileEntry::mode_text),
+        CellKind::Owner if entry.with_entry(|item| item.owner.is_empty() && item.group.is_empty()) => String::new(),
         CellKind::Owner => entry.with_entry(|item| format!("{}:{}", item.owner, item.group)),
     };
     label.set_text(&text);

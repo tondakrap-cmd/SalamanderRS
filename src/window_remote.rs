@@ -13,6 +13,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::{
+    cloud_activate, cloud_create, cloud_delete, cloud_edit, cloud_info, cloud_open_external, cloud_rename, cloud_view, CLOUD_UNSUPPORTED,
     absolute_in, edit_file, open_file, run_job, run_path_mutation, set_active_panel, show_error,
     try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
 };
@@ -494,6 +495,9 @@ fn with_download(window: &gtk::ApplicationWindow, connection: Arc<Connection>, r
 }
 
 pub(super) fn remote_activate(window: &gtk::ApplicationWindow, panel: &Panel) {
+    if panel.cloud().is_some() {
+        return cloud_activate(window, panel);
+    }
     let Some((connection, remote_path, is_dir)) = remote_cursor(panel) else { return };
     if is_dir {
         panel.navigate(&remote::virtual_path(&connection.server.id, &remote_path));
@@ -503,12 +507,18 @@ pub(super) fn remote_activate(window: &gtk::ApplicationWindow, panel: &Panel) {
 }
 
 pub(super) fn remote_view(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_view(window, state.active_panel());
+    }
     if let Some((connection, remote_path, false)) = remote_cursor(state.active_panel()) {
         with_download(window, connection, remote_path, |window, path| viewer::open(window, &path));
     }
 }
 
 pub(super) fn remote_open_external(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_open_external(window, state.active_panel());
+    }
     if let Some((connection, remote_path, false)) = remote_cursor(state.active_panel()) {
         with_download(window, connection, remote_path, open_file);
     }
@@ -516,6 +526,9 @@ pub(super) fn remote_open_external(window: &gtk::ApplicationWindow, state: &Rc<W
 
 /// F4: edits a downloaded copy and uploads it back whenever the editor saves it.
 pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_edit(window, state);
+    }
     let Some((connection, remote_path, is_dir)) = remote_cursor(state.active_panel()) else { return };
     if is_dir {
         return show_error(window, "Adresář nelze upravit; použijte Enter");
@@ -662,6 +675,9 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
 }
 
 pub(super) fn begin_remote_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_delete(window, state);
+    }
     let panel = state.active_panel();
     let Some((connection, _)) = panel_connection(window, panel) else { return };
     let items = panel.remote_selection();
@@ -696,6 +712,9 @@ pub(super) fn remote_new_file(window: &gtk::ApplicationWindow, state: &Rc<Window
 }
 
 fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: bool) {
+    if let Some(place) = state.active_panel().cloud() {
+        return cloud_create(window, state, &place, file);
+    }
     let panel = state.active_panel().clone();
     let Some((connection, dir)) = panel_connection(window, &panel) else { return };
     let weak_state = Rc::downgrade(state);
@@ -721,6 +740,9 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
 }
 
 pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_rename(window, state);
+    }
     let panel = state.active_panel().clone();
     let Some((connection, old, _)) = remote_cursor(&panel) else { return };
     let initial = old.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
@@ -744,6 +766,9 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
 }
 
 pub(super) fn remote_chmod(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return show_error(window, "Přístupová práva cloud nemá.");
+    }
     let panel = state.active_panel().clone();
     let Some((connection, _)) = panel_connection(window, &panel) else { return };
     let items = panel.remote_selection();
@@ -787,6 +812,9 @@ pub(super) fn remote_chmod(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
 }
 
 pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return cloud_info(window, state.active_panel());
+    }
     let panel = state.active_panel();
     let (Some((connection, remote_path, _)), Some(entry)) = (remote_cursor(panel), panel.cursor_entry()) else { return };
     let size = entry.display_size();
@@ -813,6 +841,9 @@ pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
 
 /// Ctrl+T on a remote panel: an ssh session in a terminal, in the current directory.
 pub(super) fn remote_terminal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.active_panel().cloud().is_some() {
+        return show_error(window, CLOUD_UNSUPPORTED);
+    }
     let Some((connection, dir)) = panel_connection(window, state.active_panel()) else { return };
     let command = connection.terminal_command(&dir);
     log::log(&connection.label(), "TERMINAL", &remote::path_text(&dir));

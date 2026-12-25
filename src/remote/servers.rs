@@ -52,7 +52,6 @@ pub enum Protocol {
 
 impl Protocol {
     /// In the list of servers and as the scheme of paths.
-    #[cfg(any(target_os = "android", test))]
     pub fn key(self) -> &'static str {
         match self {
             Protocol::Sftp => "sftp",

@@ -355,11 +355,11 @@ fn run_cloud(
             None => failed(target, "neplatné hodnoty"),
         },
         "save" => match (sources, Place::parse(target)) {
-            ([source], Some(place)) => match save_cloud(drives, source, &place, option, cancel, reporter) {
+            ([source], Some(place)) => match transfer::save(drives, source, &place, option, cancel, reporter) {
                 Ok(version) => format!("0\0\0{version}"),
                 Err(drive::Error::Cancelled) => answer(true, Vec::new()),
                 // The application asks what to do then.
-                Err(drive::Error::Other(error)) if error == textfile::CHANGED => format!("0\0{error}"),
+                Err(drive::Error::Other(error)) if error == drive::VERSION_CHANGED => format!("0\0{error}"),
                 Err(error) => failed(target, error.to_string()),
             },
             _ => failed(target, "není ve vzdáleném úložišti"),
@@ -417,24 +417,6 @@ fn parse_change(option: &str) -> Option<AttrChange> {
     let recursive = recursive == "1";
     let mode = mode.map(|set| ModeChange { set, clear: 0o777, exec_only_dirs: recursive });
     Some(AttrChange { mode, modified, recursive, ..AttrChange::default() })
-}
-
-fn save_cloud(
-    drives: &Arc<Drives>,
-    source: &Path,
-    target: &Place,
-    expected: &str,
-    cancel: &AtomicBool,
-    reporter: &mut Reporter,
-) -> drive::Result<String> {
-    let service = drives.service_of(target)?;
-    if !expected.is_empty() && service.version(&target.path, cancel)? != expected {
-        return Err(drive::Error::Other(textfile::CHANGED.to_owned()));
-    }
-    let total = fs::metadata(source).map_or(0, |metadata| metadata.len());
-    let name = target.text();
-    let mut progress = |done| Reporter::progress(reporter, Path::new(&name), done, total);
-    service.upload(source, &target.path, true, None, &mut drive::Control { cancel, expected, progress: &mut progress })
 }
 
 /// `error, version` of a file, for `save` and [`save_text`].
@@ -519,26 +501,10 @@ fn change_cloud(place: &Place, change: impl FnOnce(&dyn drive::Service, &AtomicB
     result.err().map(|error| error.to_string()).unwrap_or_default()
 }
 
-fn create_cloud(place: &Place, directory: bool) -> String {
-    change_cloud(place, |service, cancel| {
-        if directory {
-            return service.create_directory(&place.path, None, cancel);
-        }
-        let temporary = archive::private_temp_dir().map_err(drive::Error::Other)?;
-        let empty = temporary.join("data");
-        let created = fs::File::create(&empty).map_err(|error| drive::Error::Other(error.to_string())).and_then(|_| {
-            let mut control = drive::Control { cancel, expected: "", progress: &mut |_| {} };
-            service.upload(&empty, &place.path, false, None, &mut control).map(drop)
-        });
-        let _ = fs::remove_dir_all(&temporary);
-        created
-    })
-}
-
 /// Creates a directory or an empty file; an empty answer means success.
 pub fn create(path: &Path, directory: bool) -> String {
     if let Some(place) = Place::parse(path) {
-        return create_cloud(&place, directory);
+        return change_cloud(&place, |service, cancel| transfer::create(service, &place.path, directory, cancel));
     }
     if archive::split_virtual(path).is_some() {
         return "v archivu tato operace není podporována".to_owned();
@@ -962,10 +928,7 @@ mod tests {
     #[test]
     fn cloud_works_like_a_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let fake = drive::tests::Fake::start();
-        let drives = fake.drives(&temp.path().join("accounts"));
-        fake.sign_in(&drives, drive::Kind::GoogleDrive);
-        drive::set_global(Arc::clone(&drives));
+        let drives = drive::tests::shared();
         let root = PathBuf::from("gdrive://Práce");
         let left = temp.path().join("left");
         fs::create_dir(&left).unwrap();

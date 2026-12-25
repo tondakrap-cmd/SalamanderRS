@@ -78,27 +78,33 @@ pub fn start(
         let result = execute(
             op,
             |event| events.send_blocking(event).is_ok(),
-            |conflict| {
-                if events.send_blocking(OpEvent::Conflict(conflict)).is_err() {
-                    return ConflictAction::Abort;
-                }
-                loop {
-                    if events.is_closed() || cancel.load(Ordering::Relaxed) {
-                        return ConflictAction::Abort;
-                    }
-                    match replies.recv_timeout(std::time::Duration::from_millis(50)) {
-                        Ok(action) => return action,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return ConflictAction::Abort;
-                        }
-                    }
-                }
-            },
+            |conflict| ask(conflict, &events, &replies, &cancel),
             &cancel,
         );
         let _ = events.send_blocking(OpEvent::Finished(result));
     })
+}
+
+/// Asks the user about a conflict and waits for the answer.
+pub fn ask(
+    conflict: Conflict,
+    events: &async_channel::Sender<OpEvent>,
+    replies: &mpsc::Receiver<ConflictAction>,
+    cancel: &AtomicBool,
+) -> ConflictAction {
+    if events.send_blocking(OpEvent::Conflict(conflict)).is_err() {
+        return ConflictAction::Abort;
+    }
+    loop {
+        if events.is_closed() || cancel.load(Ordering::Relaxed) {
+            return ConflictAction::Abort;
+        }
+        match replies.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(action) => return action,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return ConflictAction::Abort,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

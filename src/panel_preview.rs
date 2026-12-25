@@ -488,6 +488,10 @@ impl Panel {
                         None => "Zvláštní soubor nemá náhled.".to_owned(),
                     }),
                 },
+                Location::Cloud(_) if item.is_dir_like() => Err("Složka v cloudu".to_owned()),
+                Location::Cloud(_) => {
+                    Err("Soubor je v cloudu a náhled by ho stahoval.\nStáhne a zobrazí ho F3.".to_owned())
+                }
                 Location::Remote { .. } if item.is_dir_like() => Err("Složka na serveru".to_owned()),
                 Location::Remote { .. } => {
                     Err("Soubor je na serveru a náhled by ho stahoval.\nStáhne a zobrazí ho F3.".to_owned())

@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -14,6 +15,8 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::archive;
+use crate::cloud_drives;
+use crate::drive::{self, ItemKind, Place};
 use crate::model::{
     format_bytes, format_modified, read_archive_directory, read_directory, quick_match, wildcard_match,
     CompareItem, DirectoryListing, EntryKind, EntryObject, FileEntry, Mask,
@@ -56,6 +59,8 @@ pub enum Location {
     Archive { archive: PathBuf, inner: PathBuf },
     /// Directory on an SSH server; `path` is the absolute remote path.
     Remote { id: String, path: PathBuf },
+    /// Directory of an account of OneDrive or Google Drive.
+    Cloud(Place),
 }
 
 impl Location {
@@ -67,6 +72,7 @@ impl Location {
             Location::Archive { archive, inner } if inner.as_os_str().is_empty() => archive.clone(),
             Location::Archive { archive, inner } => archive.join(inner),
             Location::Remote { id, path } => crate::remote::virtual_path(id, path),
+            Location::Cloud(place) => PathBuf::from(place.text()),
         }
     }
 
@@ -83,6 +89,11 @@ impl Location {
     pub fn parent(&self) -> Option<PathBuf> {
         match self {
             Location::Remote { path, .. } if path == Path::new("/") => None,
+            Location::Cloud(place) if place.path == "/" => None,
+            Location::Cloud(place) => {
+                let path = drive::split(&place.path).0.to_owned();
+                Some(Place { path, ..place.clone() }.text().into())
+            }
             other => other.display().parent().map(Path::to_path_buf),
         }
     }
@@ -96,7 +107,7 @@ impl Location {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(portable::root_dir),
             // Remote panels have no local directory; callers must check for them first.
-            Location::Remote { .. } => portable::home_dir().unwrap_or_else(portable::root_dir),
+            Location::Remote { .. } | Location::Cloud(_) => portable::home_dir().unwrap_or_else(portable::root_dir),
         }
     }
 }
@@ -171,6 +182,9 @@ fn read_goal(goal: Goal, show_hidden: bool) -> Result<(Location, DirectoryListin
         Location::Dir(dir) => read_directory(dir, show_hidden),
         Location::Archive { archive, inner } => read_archive_directory(archive, inner, show_hidden),
         Location::Remote { id, path } => crate::remote::read_directory(id, path, show_hidden),
+        Location::Cloud(place) => drive::global()
+            .map_err(|error| io::Error::other(error.to_string()))
+            .and_then(|drives| cloud_drives::read_directory(drives, place, show_hidden)),
     };
     match listing {
         Ok(listing) => Ok((location, listing)),
@@ -816,10 +830,10 @@ impl Panel {
         entries(&self.sorted).map(|entry| entry.with_entry(|item| item.name.to_string_lossy().into_owned())).collect()
     }
 
-    /// What a hot path leads to, also inside an archive. A directory on a server has none.
+    /// What a hot path leads to, also inside an archive. A directory on a server or in the cloud has none.
     pub fn hotpath_target(&self) -> Option<PathBuf> {
         let location = self.location();
-        (!matches!(location, Location::Remote { .. })).then(|| location.display())
+        (!matches!(location, Location::Remote { .. } | Location::Cloud(_))).then(|| location.display())
     }
 
     pub fn location(&self) -> Location {
@@ -840,6 +854,19 @@ impl Panel {
             Location::Remote { id, path } => Some((id.clone(), path.clone())),
             _ => None,
         }
+    }
+
+    /// The directory when the panel shows an account in the cloud.
+    pub fn cloud(&self) -> Option<Place> {
+        match &self.state.borrow().location {
+            Location::Cloud(place) => Some(place.clone()),
+            _ => None,
+        }
+    }
+
+    /// The panel shows a server or the cloud, so its entries have no local paths.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.state.borrow().location, Location::Remote { .. } | Location::Cloud(_))
     }
 
     /// Absolute remote paths of the selected entries in a remote panel.
@@ -878,7 +905,7 @@ impl Panel {
         }
         // A full `sftp://` path is relative for std, but must not be joined to the location.
         let is_remote = expanded.as_os_str().as_encoded_bytes().starts_with(crate::remote::SCHEME.as_bytes());
-        if expanded.is_absolute() || is_remote {
+        if expanded.is_absolute() || is_remote || Place::parse_cloud(&expanded).is_some() {
             expanded
         } else {
             self.state.borrow().location.display().join(expanded)
@@ -1104,6 +1131,13 @@ impl Panel {
                 return;
             };
             Goal::At(Location::Remote { id, path })
+        } else if let Some(place) = Place::parse_cloud(&candidate) {
+            if drive::global().is_err() {
+                self.stop_loading();
+                self.show_message("Cloudové účty jsou zamčené; otevřete účet v nabídce Vzdálené (Ctrl+Shift+K)");
+                return;
+            }
+            Goal::At(Location::Cloud(place))
         } else {
             Goal::Path(candidate)
         };
@@ -1957,7 +1991,7 @@ impl Panel {
         self.path_entry.set_text(&location.entry_text());
         match &location {
             Location::Dir(real) => self.watch_directory(real),
-            Location::Archive { .. } | Location::Remote { .. } => self.unwatch(),
+            Location::Archive { .. } | Location::Remote { .. } | Location::Cloud(_) => self.unwatch(),
         }
 
         let pending_path = {
@@ -2233,6 +2267,28 @@ fn scan_location(
                     })
                     .collect())
             }
+            // `dir` is relative to the shown directory, which stands for the root.
+            Location::Cloud(place) => {
+                let parts = dir.components().filter_map(|part| match part {
+                    std::path::Component::Normal(name) => name.to_str(),
+                    _ => None,
+                });
+                let place = parts.fold(place.clone(), |place, name| place.join(name));
+                let service = drive::global().and_then(|drives| drives.service_of(&place));
+                let items = service.and_then(|service| service.list(&place.path, cancel)).map_err(|error| error.to_string())?;
+                Ok(items
+                    .into_iter()
+                    .map(|item| Listed {
+                        kind: match item.kind {
+                            ItemKind::Directory => EntryKind::Directory,
+                            ItemKind::File => EntryKind::File,
+                            ItemKind::DirectoryLink | ItemKind::Special => EntryKind::Other,
+                        },
+                        size: item.size,
+                        name: item.name.into(),
+                    })
+                    .collect())
+            }
             Location::Remote { id, .. } => {
                 let session = match &mut session {
                     Some(session) => session,
@@ -2258,8 +2314,10 @@ fn scan_location(
             }
         }
     };
+    let cloud_root = PathBuf::from("/");
     let start = match location {
         Location::Dir(dir) => dir,
+        Location::Cloud(_) => &cloud_root,
         Location::Archive { inner, .. } => inner,
         Location::Remote { path, .. } => path,
     };

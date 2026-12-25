@@ -9,8 +9,9 @@
 mod archive;
 #[cfg(any(windows, test))]
 mod cloud;
-// So far only the Android application uses it; the desktop has servers in `remote`.
-#[cfg(any(target_os = "android", test))]
+// The desktop application uses only the cloud services, its servers are in `remote`.
+#[cfg(any(feature = "gui", target_os = "android", test))]
+#[cfg_attr(feature = "gui", allow(dead_code))]
 mod drive;
 mod model;
 mod ops;
@@ -42,6 +43,10 @@ mod archive_ui;
 mod attrs;
 #[cfg(feature = "gui")]
 mod clipboard;
+#[cfg(feature = "gui")]
+mod cloud_drives;
+#[cfg(feature = "gui")]
+mod cloud_ui;
 #[cfg(feature = "gui")]
 mod config;
 #[cfg(feature = "gui")]

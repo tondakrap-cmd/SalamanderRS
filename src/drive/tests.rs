@@ -449,7 +449,7 @@ impl Fake {
         self.0.lock().unwrap()
     }
 
-    fn endpoints(&self) -> Endpoints {
+    pub fn endpoints(&self) -> Endpoints {
         let url = self.state().url.clone();
         Endpoints {
             microsoft_login: format!("{url}/login"),
@@ -495,8 +495,21 @@ impl Fake {
     }
 }
 
+/// The accounts of the whole test program, both signed in. One test may use each of them.
+pub fn shared() -> &'static Arc<Drives> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let fake = Fake::start();
+        let drives = fake.drives(&directory.join("accounts"));
+        Kind::CLOUD.iter().for_each(|kind| fake.sign_in(&drives, *kind));
+        super::set_global(drives);
+    });
+    super::global().unwrap()
+}
+
 /// Must not be asked.
-struct Nobody;
+pub struct Nobody;
 
 impl servers::Prompts for Nobody {
     fn ask(&self, server: &str, question: &servers::Question) -> Option<servers::Answer> {

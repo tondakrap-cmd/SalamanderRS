@@ -39,6 +39,10 @@ use crate::wait::{self, Dismiss};
 mod remote_actions;
 use remote_actions::*;
 
+#[path = "window_cloud.rs"]
+mod cloud_actions;
+use cloud_actions::*;
+
 #[path = "window_filter.rs"]
 mod filter_actions;
 use filter_actions::*;
@@ -459,6 +463,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
             ("Odpojit", "win.disconnect", None),
         ]),
     );
+    remote_menu.append_section(None, &section(&[("Cloudové účty…", "win.cloud-accounts", None)]));
     remote_menu.append_section(
         None,
         &section(&[
@@ -1056,6 +1061,15 @@ fn add_parent_entry_toggle(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     window.add_action(&action);
 }
 
+/// Why an operation on real files cannot be done in the panel.
+fn unsupported(panel: &Panel) -> Option<&'static str> {
+    if panel.cloud().is_some() {
+        Some(CLOUD_UNSUPPORTED)
+    } else {
+        panel.remote().map(|_| REMOTE_UNSUPPORTED)
+    }
+}
+
 fn install_actions(
     app: &gtk::Application,
     window: &gtk::ApplicationWindow,
@@ -1064,11 +1078,11 @@ fn install_actions(
     let action = |name: &str, accels: &[&str], handler: fn(&gtk::ApplicationWindow, &Rc<WindowState>)| {
         add_window_action(app, window, state, name, accels, handler);
     };
-    // Actions that only make sense on real files are refused inside archives and on servers.
+    // Actions that only make sense on real files are refused inside archives, on servers and in the cloud.
     let fs_action = |name: &str, accels: &[&str], handler: fn(&gtk::ApplicationWindow, &Rc<WindowState>)| {
         add_window_action(app, window, state, name, accels, move |window, state| {
-            if state.active_panel().remote().is_some() {
-                show_error(window, REMOTE_UNSUPPORTED);
+            if let Some(message) = unsupported(state.active_panel()) {
+                show_error(window, message);
             } else if state.active_panel().archive().is_some() {
                 show_error(window, ARCHIVE_UNSUPPORTED);
             } else {
@@ -1082,7 +1096,7 @@ fn install_actions(
                   local: fn(&gtk::ApplicationWindow, &Rc<WindowState>),
                   remote: fn(&gtk::ApplicationWindow, &Rc<WindowState>)| {
         add_window_action(app, window, state, name, accels, move |window, state| {
-            if state.active_panel().remote().is_some() {
+            if state.active_panel().is_remote() {
                 remote(window, state);
             } else if state.active_panel().archive().is_some() {
                 show_error(window, ARCHIVE_UNSUPPORTED);
@@ -1224,11 +1238,17 @@ fn install_actions(
 
     // File operations.
     routed("rename", &["F2"], begin_rename, remote_rename);
-    routed("batch-rename", &["<Control>m"], begin_batch_rename, begin_batch_rename);
+    routed("batch-rename", &["<Control>m"], begin_batch_rename, |window, state| {
+        if state.active_panel().cloud().is_some() {
+            show_error(window, CLOUD_UNSUPPORTED);
+        } else {
+            begin_batch_rename(window, state);
+        }
+    });
     action("undo-rename", &[], begin_undo_rename);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
-        if panel.remote().is_some() {
+        if panel.is_remote() {
             remote_view(window, state);
         } else if let Some((archive, inner, is_dir)) = archive_cursor(panel) {
             if !is_dir {
@@ -1240,7 +1260,7 @@ fn install_actions(
     });
     action("open-external", &[], |window, state| {
         let panel = state.active_panel();
-        if panel.remote().is_some() {
+        if panel.is_remote() {
             remote_open_external(window, state);
         } else if let Some((archive, inner, is_dir)) = archive_cursor(panel) {
             if !is_dir {
@@ -1275,7 +1295,7 @@ fn install_actions(
     action("trash", &["F8"], |window, state| begin_removal(window, state, false));
     action("delete", &["<Shift>F8"], |window, state| begin_removal(window, state, true));
     action("properties", &["<Alt>Return"], |window, state| {
-        if state.active_panel().remote().is_some() {
+        if state.active_panel().is_remote() {
             remote_info(window, state);
         } else if state.active_panel().archive().is_some() {
             show_archive_info(window, state.active_panel());
@@ -1333,7 +1353,7 @@ fn install_actions(
         );
     });
     action("terminal", &["<Control>t"], |window, state| {
-        if state.active_panel().remote().is_some() {
+        if state.active_panel().is_remote() {
             remote_terminal(window, state);
         } else {
             open_terminal(window, &state.active_panel().dir())
@@ -1343,6 +1363,7 @@ fn install_actions(
     // Remote servers.
     action("servers", &["<Control>k"], open_server_manager);
     action("disconnect", &[], disconnect_active);
+    action("cloud-accounts", &["<Control><Shift>k"], open_cloud_manager);
     action("remote-log", &[], |window, _| show_remote_log(window));
     action("vault-lock", &[], |_, state| lock_vault(state));
     action("vault-change", &[], change_master);
@@ -1415,6 +1436,7 @@ Zobrazení a nástroje
 
 Vzdálené servery (SSH/SFTP)
   Ctrl+K — správce serverů a připojení; servery jsou i v Alt+F1/Alt+F2
+  Ctrl+Shift+K — účty OneDrive a Google Drive; jsou i v Alt+F1/Alt+F2
   F5/F6 — stáhnout nebo nahrát (přesunout); F4 — upravit, uložení se nahraje zpět
   F2, F7, Shift+F4, F8 — přejmenovat, složka, soubor, smazat; Ctrl+F2 — oprávnění
   Ctrl+T — terminál se SSH v aktuálním adresáři; Vzdálené → Odpojit, Log, Trezor
@@ -1744,8 +1766,8 @@ fn begin_unpack(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     if state.busy.get() {
         return;
     }
-    if state.active_panel().remote().is_some() {
-        show_error(window, REMOTE_UNSUPPORTED);
+    if let Some(message) = unsupported(state.active_panel()) {
+        show_error(window, message);
         return;
     }
     if state.active_panel().archive().is_some() {
@@ -1899,6 +1921,7 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
     let weak_state = Rc::downgrade(state);
     let server_state = Rc::downgrade(state);
     let server_window = window.downgrade();
+    let (cloud_state, cloud_window) = (Rc::downgrade(state), window.downgrade());
     let servers = crate::remote::servers::load(&crate::remote::servers::default_path());
     places::open(
         window,
@@ -1906,6 +1929,7 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
         &hotpaths,
         &panel.history(),
         servers,
+        crate::drive::stored_accounts(&crate::cloud_drives::accounts_path()),
         move |path| {
             panel.navigate(&path);
             if let Some(state) = weak_state.upgrade() {
@@ -1916,6 +1940,11 @@ fn open_places(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
         move |server| {
             if let (Some(state), Some(window)) = (server_state.upgrade(), server_window.upgrade()) {
                 connect_server(&window, &state, server, which);
+            }
+        },
+        move |account| {
+            if let (Some(state), Some(window)) = (cloud_state.upgrade(), cloud_window.upgrade()) {
+                open_account(&window, &state, account.kind, &account.name, which);
             }
         },
     );
@@ -2306,6 +2335,8 @@ fn begin_sync(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     let place = |panel: &Panel| {
         if panel.archive().is_some() {
             Err("Synchronizovat lze jen složky, ne archivy.".to_owned())
+        } else if panel.cloud().is_some() {
+            Err("Synchronizace s cloudem zatím není podporována.".to_owned())
         } else if let Some((id, path)) = panel.remote() {
             let connection = crate::remote::conn::get(&id).ok_or("Server už není připojen; připojte se znovu (Ctrl+K)")?;
             Ok(sync::Place::Remote { connection, path })
@@ -2602,7 +2633,7 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
     if state.busy.get() {
         return;
     }
-    if state.active_panel().remote().is_some() {
+    if state.active_panel().is_remote() {
         begin_remote_delete(window, state);
         return;
     }
@@ -2669,6 +2700,16 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
     let other_archive = state.other_panel().archive();
     let active_remote = state.active_panel().remote().is_some();
     let other_remote = state.other_panel().remote().is_some();
+    if state.active_panel().cloud().is_some() || state.other_panel().cloud().is_some() {
+        if active_remote || other_remote {
+            show_error(window, "Kopírování mezi serverem a cloudem není podporováno; použijte místní adresář");
+        } else if active_archive.is_some() || other_archive.is_some() {
+            show_error(window, "Přenos mezi archivem a cloudem není podporován; archiv nejprve rozbalte");
+        } else {
+            begin_cloud_transfer(window, state, kind);
+        }
+        return;
+    }
     if active_remote || other_remote {
         if active_remote && other_remote {
             show_error(window, "Kopírování mezi dvěma vzdálenými panely není podporováno; použijte místní adresář");
@@ -2882,6 +2923,11 @@ impl OperationUi {
         };
         self.progress.set_fraction(fraction.clamp(0.0, 1.0));
         self.current.set_text(&progress.current.to_string_lossy());
+        if progress.total_files == 0 {
+            // A transfer with the cloud knows only the current file.
+            let (done, total) = (format_bytes(progress.done_bytes), format_bytes(progress.total_bytes));
+            return self.counters.set_text(&format!("Aktuální soubor: {done} / {total}"));
+        }
         let elapsed = self.started.elapsed().as_secs_f64();
         let speed = if elapsed > 0.5 {
             format!(", {}/s", format_bytes((progress.done_bytes as f64 / elapsed) as u64))
@@ -2905,7 +2951,7 @@ impl OperationUi {
                 crate::model::format_size(&entry),
                 crate::model::format_time(entry.modified, "%Y-%m-%d %H:%M:%S")
             ),
-            Err(_) => path.to_string_lossy().into_owned(),
+            Err(_) => crate::cloud_drives::describe(path).unwrap_or_else(|| path.to_string_lossy().into_owned()),
         };
         let texts = gio::spawn_blocking(move || (describe(&conflict.source), describe(&conflict.target))).await;
         let Ok((source, target)) = texts else {
@@ -3010,11 +3056,22 @@ fn run_copy_move(
         OpKind::Copy => "Kopírování",
         OpKind::Move => "Přesouvání",
     };
+    show_operation(window, state, source_panel, title, |events, replies, cancel| drop(ops::start(op, events, replies, cancel)));
+}
+
+/// Shows the window of an operation that `start` runs in a thread.
+fn show_operation(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    source_panel: Option<Panel>,
+    title: &str,
+    start: impl FnOnce(async_channel::Sender<OpEvent>, mpsc::Receiver<ConflictAction>, Arc<AtomicBool>),
+) {
     let (events, receiver) = async_channel::bounded(64);
     let (replies, reply_receiver) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let ui = OperationUi::new(window, title, replies, Arc::clone(&cancel));
-    drop(ops::start(op, events, reply_receiver, cancel));
+    start(events, reply_receiver, cancel);
     ui.window.present();
 
     let weak_state = Rc::downgrade(state);
@@ -3053,7 +3110,7 @@ fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {
         panel.navigate_parent();
         return;
     }
-    if panel.remote().is_some() {
+    if panel.is_remote() {
         remote_activate(window, panel);
         return;
     }
@@ -3460,5 +3517,7 @@ mod tests {
         assert!(!tree.search_active());
         is_at("b/x");
         assert!(!panel.tree_info_text().contains("Hledání"));
+
+        cloud_actions::panel_shows_the_cloud(|what, done| wait_for(what, done));
     }
 }

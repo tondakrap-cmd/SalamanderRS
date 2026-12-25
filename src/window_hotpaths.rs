@@ -13,7 +13,7 @@ use crate::config::HOTPATH_COUNT;
 use crate::dialogs;
 use crate::panel::Panel;
 
-const REMOTE_REFUSED: &str = "Složku na serveru zatím nelze uložit mezi rychlé složky; server najdete v Ctrl+K a v Alt+F1/Alt+F2";
+const REMOTE_REFUSED: &str = "Složku na serveru nebo v cloudu zatím nelze uložit mezi rychlé složky; najdete ji přes Alt+F1/Alt+F2";
 
 /// Positions in the order of the keys above letters.
 fn positions() -> impl Iterator<Item = usize> {
@@ -116,7 +116,7 @@ pub(super) fn open_hotpaths(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
     list.set_selection_mode(gtk::SelectionMode::Browse);
     list.add_css_class("hotpaths");
     content.append(&list);
-    let hint = gtk::Label::new(Some(if panel.remote().is_some() {
+    let hint = gtk::Label::new(Some(if panel.is_remote() {
         "Složku na serveru sem zatím nelze uložit."
     } else {
         "Číslice nebo Enter přejde do složky, Delete ji odebere."

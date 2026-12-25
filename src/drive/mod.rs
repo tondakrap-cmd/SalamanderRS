@@ -2,15 +2,20 @@
 //!
 //! Their entries use paths `onedrive://<account>/path`, `gdrive://<account>/path`,
 //! `sftp://<server>/path` and `smb://<server>/path`. For the local file system these are relative paths, so a local
-//! operation applied by mistake fails. Everything here blocks and is meant for a thread.
+//! operation applied by mistake fails. The servers are only for Android, the desktop application
+//! has its own in `remote`. Everything here blocks and is meant for a thread.
 
 mod google;
 mod graph;
 pub mod http;
 pub mod oauth;
+#[cfg(any(target_os = "android", test))]
 pub mod servers;
+#[cfg(any(target_os = "android", test))]
 mod sftp;
+#[cfg(any(target_os = "android", test))]
 mod smb;
+#[cfg(any(target_os = "android", test))]
 mod ssh;
 pub mod transfer;
 
@@ -34,7 +39,9 @@ use serde_json::{json, Value};
 use crate::portable::OpenOptionsExt;
 use http::Http;
 use oauth::{Config, Session, SignIn, Tokens};
-use servers::{Prompts, Protocol, Servers};
+#[cfg(any(target_os = "android", test))]
+use servers::{Prompts, Servers};
+use crate::remote::servers::Protocol;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -63,9 +70,9 @@ fn other<T>(message: &str) -> Result<T> {
 /// another disk of a server.
 const RENAME_FAILED: u16 = 4;
 
-/// Why something was not deleted after it had been moved.
 /// The error when a file to replace is not what it was; the application then asks.
 pub const VERSION_CHANGED: &str = "changed";
+/// Why something was not deleted after it had been moved.
 const CHANGED: &str = "zdroj se během přesunu změnil, proto zůstal na místě";
 
 fn now() -> i64 {
@@ -190,6 +197,11 @@ pub struct Place {
 }
 
 impl Place {
+    /// Like [`Place::parse`], but only for the cloud services.
+    pub fn parse_cloud(path: &Path) -> Option<Place> {
+        Place::parse(path).filter(|place| place.kind.protocol().is_none())
+    }
+
     /// `None` for paths that do not lead to a remote drive.
     pub fn parse(path: &Path) -> Option<Place> {
         let text = path.to_str()?;
@@ -385,6 +397,7 @@ pub struct Drives {
     http: Arc<dyn Http>,
     seal: Arc<dyn Seal>,
     endpoints: Endpoints,
+    #[cfg(any(target_os = "android", test))]
     pub servers: Arc<Servers>,
     entries: Mutex<Vec<Entry>>,
     waiting: Mutex<Option<(Account, SignIn)>>,
@@ -403,24 +416,33 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 const SPACE_AGE: Duration = Duration::from_secs(60);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The accounts in `file` without their tokens, so no key is needed.
+pub fn stored_accounts(file: &Path) -> Vec<Account> {
+    let stored: Value = fs::read(file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+    stored["accounts"].as_array().into_iter().flatten().filter_map(account_from).collect()
+}
+
+fn account_from(item: &Value) -> Option<Account> {
+    let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+    Some(Account {
+        kind: Kind::parse(&text("kind"))?,
+        name: text("name"),
+        client_id: text("client_id"),
+        client_secret: text("client_secret"),
+        tenant: text("tenant"),
+        user: text("user"),
+    })
+}
+
 impl Drives {
     /// The servers are kept next to `file`, too.
-    pub fn load(file: PathBuf, http: Arc<dyn Http>, seal: Arc<dyn Seal>, endpoints: Endpoints, prompts: Arc<dyn Prompts>) -> Arc<Drives> {
+    pub fn load(file: PathBuf, http: Arc<dyn Http>, seal: Arc<dyn Seal>, endpoints: Endpoints, #[cfg(any(target_os = "android", test))] prompts: Arc<dyn Prompts>) -> Arc<Drives> {
         let stored: Value = fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
         let mut entries = Vec::new();
         for item in stored["accounts"].as_array().into_iter().flatten() {
-            let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
-            let Some(kind) = Kind::parse(&text("kind")) else { continue };
-            let account = Account {
-                kind,
-                name: text("name"),
-                client_id: text("client_id"),
-                client_secret: text("client_secret"),
-                tenant: text("tenant"),
-                user: text("user"),
-            };
+            let Some(account) = account_from(item) else { continue };
             // What cannot be opened only means signing in again.
-            let opened = unhex(&text("tokens")).and_then(|sealed| seal.open(&sealed).ok());
+            let opened = unhex(item["tokens"].as_str().unwrap_or_default()).and_then(|sealed| seal.open(&sealed).ok());
             let opened: Value = opened.and_then(|plain| serde_json::from_slice(&plain).ok()).unwrap_or_default();
             let tokens = Tokens {
                 access: opened["access"].as_str().unwrap_or_default().to_owned(),
@@ -429,8 +451,18 @@ impl Drives {
             };
             entries.push(Entry::new(account, tokens));
         }
+        #[cfg(any(target_os = "android", test))]
         let servers = Servers::load(file.with_file_name("servers"), Arc::clone(&seal), prompts);
-        Arc::new(Drives { file, http, seal, endpoints, servers, entries: entries.into(), waiting: Mutex::default() })
+        Arc::new(Drives {
+            file,
+            http,
+            seal,
+            endpoints,
+            #[cfg(any(target_os = "android", test))]
+            servers,
+            entries: entries.into(),
+            waiting: Mutex::default(),
+        })
     }
 
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
@@ -566,6 +598,7 @@ impl Drives {
     }
 
     pub fn service(self: &Arc<Self>, kind: Kind, name: &str) -> Result<Arc<dyn Service>> {
+        #[cfg(any(target_os = "android", test))]
         if let Some(protocol) = kind.protocol() {
             return Ok(self.servers.remote(protocol, name)?);
         }

@@ -543,6 +543,41 @@ pub fn run(
     job.finish(result)
 }
 
+/// Creates a directory or an empty file.
+pub fn create(service: &dyn Service, path: &str, directory: bool, cancel: &AtomicBool) -> Result<()> {
+    if directory {
+        return service.create_directory(path, None, cancel);
+    }
+    let temporary = archive::private_temp_dir().map_err(Error::Other)?;
+    let empty = temporary.join("data");
+    let created = fs::File::create(&empty).map_err(|error| Error::Other(error.to_string())).and_then(|_| {
+        service.upload(&empty, path, false, None, &mut Control { cancel, expected: "", progress: &mut |_| {} }).map(drop)
+    });
+    let _ = fs::remove_dir_all(&temporary);
+    created
+}
+
+/// Replaces the file `target` by the local file `source` if it still has the version `expected`;
+/// otherwise the error is [`super::VERSION_CHANGED`]. An empty version is not checked.
+/// Returns the version of what was saved, empty when it is not known.
+pub fn save(
+    drives: &Arc<Drives>,
+    source: &Path,
+    target: &Place,
+    expected: &str,
+    cancel: &AtomicBool,
+    listener: &mut dyn Listener,
+) -> Result<String> {
+    let service = drives.service_of(target)?;
+    if !expected.is_empty() && service.version(&target.path, cancel)? != expected {
+        return super::other(super::VERSION_CHANGED);
+    }
+    let total = fs::metadata(source).map_or(0, |metadata| metadata.len());
+    let name = target.text();
+    let mut progress = |done| listener.progress(&name, done, total);
+    service.upload(source, &target.path, true, None, &mut Control { cancel, expected, progress: &mut progress })
+}
+
 /// Deletes `sources`, all of them on remote drives.
 pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
     let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };

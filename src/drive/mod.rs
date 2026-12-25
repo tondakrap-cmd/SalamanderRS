@@ -292,8 +292,9 @@ pub trait Service: Send + Sync {
     /// Writes the content to the new file `output`.
     fn download(&self, path: &str, output: &Path, control: &mut Control) -> Result<()>;
     /// Without `replace` an existing file is left alone and an error returned. A new file gets
-    /// the permissions `mode`, if the drive has them.
-    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()>;
+    /// the permissions `mode`, if the drive has them. Returns the version of what was uploaded, not
+    /// of a later change by somebody else; empty when it is not known.
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<String>;
     /// `mode` as in `upload`; the owner can always write to the directory.
     fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()>;
     /// Changes with every change of the item; asks the service, not a cache.
@@ -646,7 +647,8 @@ fn clean_name(name: &str) -> String {
 enum Stored {
     /// This many bytes from the beginning; it waits for more.
     Part(u64),
-    Complete,
+    /// All of it as the version, see [`Service::upload`].
+    Complete(String),
 }
 
 /// Reads parts of `source` of the announced `size` and passes them to `send` with their offset.
@@ -659,7 +661,7 @@ fn send_parts(
     control: &mut Control,
     check: impl Fn(&Control) -> Result<()>,
     mut send: impl FnMut(&[u8], u64, &AtomicBool) -> Result<Stored>,
-) -> Result<()> {
+) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let failed = |error: std::io::Error| Error::Other(format!("soubor nelze číst: {error}"));
     let mut file = fs::File::open(source).map_err(failed)?;
@@ -678,9 +680,9 @@ fn send_parts(
             check(control)?;
         }
         match send(&buffer, offset, control.cancel)? {
-            Stored::Complete if end == size => {
+            Stored::Complete(version) if end == size => {
                 (control.progress)(size);
-                return Ok(());
+                return Ok(version);
             }
             // The service may take less than it was sent; the rest is sent again.
             Stored::Part(stored) if stored > offset && stored <= end => offset = stored,

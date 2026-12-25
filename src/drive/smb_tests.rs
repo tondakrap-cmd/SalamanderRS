@@ -367,6 +367,7 @@ fn upload_does_not_replace_a_newer_file() {
     assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
     let expected = service.version(remote, &NO).unwrap();
     let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
-    service.upload(&source, remote, true, None, &mut control).unwrap();
+    let version = service.upload(&source, remote, true, None, &mut control).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    assert_eq!(version, service.version(remote, &NO).unwrap());
 }

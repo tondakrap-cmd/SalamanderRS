@@ -189,15 +189,20 @@ impl State {
             };
         }
         let upload = self.uploads.remove(id).unwrap();
-        match upload.replaces.and_then(|id| self.at(&id)) {
+        let stored = match upload.replaces.and_then(|id| self.at(&id)) {
             Some(at) => {
                 self.files[at].data = upload.data;
                 self.files[at].modified = upload.file.modified;
                 self.files[at].version += 1;
+                at
             }
-            None => drop(self.add(File { data: upload.data, ..upload.file })),
-        }
-        answer(201, json!({}))
+            None => {
+                self.add(File { data: upload.data, ..upload.file });
+                self.files.len() - 1
+            }
+        };
+        let file = &self.files[stored];
+        answer(201, json!({ "id": file.id, "version": file.version.to_string(), "eTag": State::etag(file) }))
     }
 
     fn identity(&mut self) -> String {
@@ -259,14 +264,18 @@ impl State {
                 if found.is_some() && query["@microsoft.graph.conflictBehavior"] == "fail" {
                     return refusal(409, "nameAlreadyExists");
                 }
-                match found.and_then(|id| self.at(&id)) {
+                let at = match found.and_then(|id| self.at(&id)) {
                     Some(at) => {
                         self.files[at].data.clear();
                         self.files[at].version += 1;
+                        at
                     }
-                    None => drop(self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() })),
-                }
-                answer(201, json!({}))
+                    None => {
+                        self.add(File { name: name.to_owned(), parent: parent.unwrap(), ..File::default() });
+                        self.files.len() - 1
+                    }
+                };
+                answer(201, State::graph_item(&self.files[at]))
             }
             ("POST", "createUploadSession") => {
                 if found.is_some() && fails(&body["item"]) {
@@ -282,10 +291,10 @@ impl State {
             ("GET", "") if item.is_empty() => answer(200, json!({ "id": "id of root", "name": "root", "folder": {} })),
             (_, "") => {
                 let Some(at) = found.and_then(|id| self.at(&id)) else { return refusal(404, "itemNotFound") };
+                if self.if_match.as_ref().is_some_and(|wanted| *wanted != State::etag(&self.files[at])) {
+                    return refusal(412, "preconditionFailed");
+                }
                 if method == "DELETE" {
-                    if self.if_match.as_ref().is_some_and(|wanted| *wanted != State::etag(&self.files[at])) {
-                        return refusal(412, "preconditionFailed");
-                    }
                     self.files[at].trashed = true;
                     return (204, Vec::new(), Vec::new());
                 }
@@ -1098,7 +1107,12 @@ fn upload_does_not_replace_a_newer_file() {
         }
         let expected = test.service().version("/a.txt", &cancel).unwrap();
         let mut control = Control { cancel: &cancel, expected: &expected, progress: &mut |_| {} };
-        test.service().upload(&source, "/a.txt", true, None, &mut control).unwrap();
-        assert!(test.fake.state().files.iter().find(|file| file.name == "a.txt").unwrap().data.is_empty());
+        let version = test.service().upload(&source, "/a.txt", true, None, &mut control).unwrap();
+        assert_eq!(version, test.service().version("/a.txt", &cancel).unwrap());
+        fs::write(&source, "text").unwrap();
+        let mut control = Control { cancel: &cancel, expected: &version, progress: &mut |_| {} };
+        let version = test.service().upload(&source, "/a.txt", true, None, &mut control).unwrap();
+        assert_eq!(version, test.service().version("/a.txt", &cancel).unwrap());
+        assert!(test.fake.state().files.iter().find(|file| file.name == "a.txt").unwrap().data == b"text");
     }
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use smb2::client::Connection;
-use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileInfo, FileTimes, ListOptions, RenameOptions, SmbClient, Tree};
+use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileIdentity, FileInfo, FileTimes, ListOptions, RenameOptions, SmbClient, Tree};
 
 use super::servers::{Question, Server, ServerDrive, Servers};
 use super::ssh::runtime;
@@ -231,7 +231,11 @@ async fn delete_tree(tree: &Tree, connection: &mut Connection, path: String, abo
 
 async fn version(tree: &Tree, connection: &mut Connection, path: &str) -> Answer<String> {
     let (info, identity) = tree.stat_with_identity(connection, path).await?;
-    Ok(format!("{identity:?} {:?} {:?} {}", info.modified, info.changed, info.size))
+    Ok(version_from(identity, &info))
+}
+
+fn version_from(identity: Option<FileIdentity>, info: &FileInfo) -> String {
+    format!("{identity:?} {:?} {:?} {}", info.modified, info.changed, info.size)
 }
 
 impl Remote {
@@ -507,7 +511,7 @@ impl Service for Remote {
         Ok(result?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<String> {
         match self.find(path, control.cancel)? {
             Some(_) if !replace => return other("cíl již existuje"),
             Some(info) if info.is_directory || info.is_link() => return other("cíl není soubor"),
@@ -551,7 +555,13 @@ impl Service for Remote {
                 return Err(failure(CHANGED));
             }
             let options = RenameOptions::new().replace_if_exists(replace);
-            tree.rename_with(&mut connection, inner(part), inner(path), options).await
+            let (own, identity) = tree.stat_with_identity(&mut connection, inner(part)).await?;
+            tree.rename_with(&mut connection, inner(part), inner(path), options).await?;
+            // The rename itself changes the version. It is ours only if the rest is the same.
+            Ok(match tree.stat_with_identity(&mut connection, inner(path)).await {
+                Ok((info, found)) if (found, info.modified, info.size) == (identity, own.modified, own.size) => version_from(found, &info),
+                _ => String::new(),
+            })
         });
         if result.is_err() {
             self.remove_part(part);

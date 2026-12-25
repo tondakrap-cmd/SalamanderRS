@@ -66,6 +66,10 @@ impl Graph {
     }
 }
 
+fn etag(item: &Value) -> Option<String> {
+    item["eTag"].as_str().or_else(|| item["@odata.etag"].as_str()).map(str::to_owned)
+}
+
 impl Service for Graph {
     fn list(&self, directory: &str, cancel: &AtomicBool) -> Result<Vec<Item>> {
         let mut items = Vec::new();
@@ -94,7 +98,7 @@ impl Service for Graph {
         check(&self.session.send(request, true, Some(output), control.cancel, control.progress)?)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, _: Option<u32>, control: &mut Control) -> Result<String> {
         let (size, modified) = source_info(source)?;
         let behavior = if replace { "replace" } else { "fail" };
         let times = modified.map(|time| json!({ "lastModifiedDateTime": time }));
@@ -103,11 +107,20 @@ impl Service for Graph {
             control.check(self, path)?;
             let url = format!("{}?@microsoft.graph.conflictBehavior={behavior}", self.url(path, "content"));
             let request = Request { body: Some(b""), ..Request::new("PUT", url) };
-            self.session.json(request, control.cancel)?;
-            if let Some(times) = times {
-                self.change("PATCH", self.url(path, ""), &json!({ "fileSystemInfo": times }), control.cancel)?;
-            }
-            return Ok(());
+            let version = etag(&self.session.json(request, control.cancel)?).unwrap_or_default();
+            let Some(times) = times else { return Ok(version) };
+            // Not of a file that somebody else has put there meanwhile.
+            let changed = with_json("PATCH", self.url(path, ""), &json!({ "fileSystemInfo": times }), |mut request| {
+                if !version.is_empty() {
+                    request.headers.push(("If-Match", version.clone()));
+                }
+                self.session.json(request, control.cancel)
+            });
+            return match changed {
+                Ok(item) => Ok(etag(&item).unwrap_or_default()),
+                Err(Error::Status(412, _)) => Ok(version),
+                Err(error) => Err(error),
+            };
         }
         let mut item = json!({ "@microsoft.graph.conflictBehavior": behavior });
         if let Some(times) = times {
@@ -122,11 +135,11 @@ impl Service for Graph {
             request.headers.push(("Content-Range", format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1)));
             let response = self.session.send(Request { body: Some(data), ..request }, false, None, cancel, &mut |_| {})?;
             check(&response)?;
+            let answer: Value = serde_json::from_slice(&response.body).unwrap_or_default();
             if response.status != 202 {
-                return Ok(Stored::Complete);
+                return Ok(Stored::Complete(etag(&answer).unwrap_or_default()));
             }
             // The first of the missing ranges, e.g. "100-" or "100-199".
-            let answer: Value = serde_json::from_slice(&response.body).unwrap_or_default();
             let next = answer["nextExpectedRanges"][0].as_str().and_then(|range| range.split('-').next()?.parse().ok());
             Ok(Stored::Part(next.unwrap_or(0)))
         });
@@ -144,10 +157,7 @@ impl Service for Graph {
 
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
         let item = self.session.json(Request::new("GET", format!("{}?$select=eTag", self.url(path, ""))), cancel)?;
-        match item["eTag"].as_str().or_else(|| item["@odata.etag"].as_str()) {
-            Some(version) => Ok(version.to_owned()),
-            None => other("služba poslala nečekanou odpověď"),
-        }
+        etag(&item).map_or_else(|| other("služba poslala nečekanou odpověď"), Ok)
     }
 
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()> {

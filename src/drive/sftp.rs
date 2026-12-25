@@ -329,7 +329,7 @@ impl Service for Remote {
         result.map(drop)
     }
 
-    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<()> {
+    fn upload(&self, source: &Path, path: &str, replace: bool, mode: Option<u32>, control: &mut Control) -> Result<String> {
         check(path)?;
         let local = |error: std::io::Error| failure(&error.to_string());
         let mut random = [0; 6];
@@ -362,7 +362,7 @@ impl Service for Remote {
                 (control.progress)(done);
             };
             let flags = OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE;
-            let mut send = || -> Answer<()> {
+            let mut send = || -> Answer<String> {
                 let sent = sftp.upload(&mut file, &part, flags, &attrs, control.cancel, &mut progress)?;
                 let changed = sent != metadata.len() || fs::metadata(source).map_err(local)?.len() != sent;
                 if changed || sftp.stat(&part)?.size.is_some_and(|size| size != sent) {
@@ -384,7 +384,14 @@ impl Service for Remote {
                     stale.set(true);
                     return Err(failure(CHANGED));
                 }
-                put_in_place(sftp, &part, &target, old.is_some())
+                // The name does not belong to the version, except for the link that stays.
+                let new = stamp(&sftp.stat(&part)?);
+                let link = if target == Path::new(path) { None } else { Some(stamp(&sftp.lstat(Path::new(path))?)) };
+                put_in_place(sftp, &part, &target, old.is_some())?;
+                Ok(match link {
+                    Some(link) => format!("{link} {new}"),
+                    None => format!("{new} "),
+                })
             };
             let result = send();
             // Without a connection it cannot be cleaned up.

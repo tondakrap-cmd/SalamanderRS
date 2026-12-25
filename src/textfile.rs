@@ -103,8 +103,8 @@ pub fn open(path: &Path) -> Result<Document> {
 
 /// Replaces the content of an existing file at once, so that a failure leaves the old one.
 /// Returns [`CHANGED`] as the error when the file no longer has `expected` version; an empty one
-/// stands for any.
-pub fn save(path: &Path, text: &str, format: &str, expected: &str) -> Result<()> {
+/// stands for any. The answer is the version of the new content.
+pub fn save(path: &Path, text: &str, format: &str, expected: &str) -> Result<String> {
     // A link stays and the file it leads to is changed.
     let path = crate::portable::canonicalize(path).map_err(message)?;
     if !expected.is_empty() && version(&path)? != expected {
@@ -133,7 +133,9 @@ pub fn save(path: &Path, text: &str, format: &str, expected: &str) -> Result<()>
         if !expected.is_empty() && version(&path)? != expected {
             return Err(CHANGED.to_owned());
         }
-        fs::rename(&part, &path).map_err(message)
+        // The new name does not change it.
+        let new = version(&part)?;
+        fs::rename(&part, &path).map_err(message).map(|()| new)
     };
     replace().inspect_err(|_| {
         let _ = fs::remove_file(&part);
@@ -157,7 +159,8 @@ mod tests {
             fs::write(&path, data).unwrap();
             let document = open(&path).unwrap();
             assert_eq!((document.format.as_str(), document.text.as_str()), (format, text));
-            save(&path, &(document.text + "ž\n"), &document.format, &version(&path).unwrap()).unwrap();
+            let new = save(&path, &(document.text + "ž\n"), &document.format, &version(&path).unwrap()).unwrap();
+            assert_eq!(new, version(&path).unwrap());
             assert_eq!(fs::read_to_string(&path).unwrap(), result);
         }
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);

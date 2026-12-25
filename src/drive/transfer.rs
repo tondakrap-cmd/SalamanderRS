@@ -415,7 +415,7 @@ impl Job<'_> {
                 finished
             }
             (End::Disk(path), End::Cloud(service, place)) => {
-                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control))
+                self.control(&name, item.size, |control| service.upload(path, &place.path, replace, item.mode, control)).map(drop)
             }
             (End::Cloud(from, from_place), End::Cloud(to, to_place)) => {
                 let directory = archive::private_temp_dir().map_err(Error::Other)?;
@@ -427,7 +427,7 @@ impl Job<'_> {
                     self.control(&name, item.size, |control| to.upload(&file, &to_place.path, replace, item.mode, control))
                 });
                 let _ = fs::remove_dir_all(&directory);
-                copied
+                copied.map(drop)
             }
             (End::Disk(_), End::Disk(_)) => super::other("tuto operaci dělá jiná část programu"),
         }

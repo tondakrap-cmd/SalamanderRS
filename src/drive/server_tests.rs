@@ -650,7 +650,7 @@ fn a_stopped_server_does_not_block_cancelling() {
         };
         let mut control = Control { cancel: &cancel, expected: "", progress: &mut progress };
         let result = if upload {
-            service.upload(&source, &format!("{path}-copy"), false, None, &mut control)
+            service.upload(&source, &format!("{path}-copy"), false, None, &mut control).map(drop)
         } else {
             service.download(&path, &world.local().join("target"), &mut control)
         };
@@ -741,6 +741,15 @@ fn upload_does_not_replace_a_newer_file() {
     assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
     let expected = service.version(remote, &NO).unwrap();
     let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
-    service.upload(&source, remote, true, None, &mut control).unwrap();
+    let version = service.upload(&source, remote, true, None, &mut control).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    assert_eq!(version, service.version(remote, &NO).unwrap());
+    // Also through a link.
+    symlink("a.txt", share.join("link")).unwrap();
+    let link = share.join("link");
+    let expected = service.version(link.to_str().unwrap(), &NO).unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
+    let version = service.upload(&source, link.to_str().unwrap(), true, None, &mut control).unwrap();
+    assert!(link.is_symlink());
+    assert_eq!(version, service.version(link.to_str().unwrap(), &NO).unwrap());
 }

@@ -96,18 +96,18 @@ class Editor(
         }
         if (!isCopy) {
             waiting.run("Ukládám ${nameOf(target)}…", false, {
-                val error = Core.saveText(path, text, format, expected)
-                error to if (error.isEmpty()) versionOf(path) else ""
-            }) { (error, current) -> finished(error, current) }
+                Core.saveText(path, text, format, expected)
+            }) { answer -> finished(answer.substringBefore('\u0000'), versionFrom(answer)) }
             return
         }
-        var current = ""
         jobs.start("Nahrávání", { callback ->
-            val error = Core.saveText(path, text, format, "")
+            val error = Core.saveText(path, text, format, "").substringBefore('\u0000')
             if (error.isNotEmpty()) return@start "0\u0000$error"
-            Core.run("save", arrayOf(path), target, expected, callback).also { if (it == "0") current = versionOf(target) }
+            Core.run("save", arrayOf(path), target, expected, callback)
         }) { answer ->
-            if (answer[0] == "1") Toast.makeText(activity, "Zrušeno", Toast.LENGTH_SHORT).show() else finished(answer.getOrElse(1) { "" }, current)
+            // Not asked for afterwards: somebody else could have changed the file already.
+            if (answer[0] == "1") Toast.makeText(activity, "Zrušeno", Toast.LENGTH_SHORT).show()
+            else finished(answer.getOrElse(1) { "" }, versionFrom(answer.drop(1).joinToString("\u0000")))
         }
     }
 

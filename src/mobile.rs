@@ -356,7 +356,7 @@ fn run_cloud(
         },
         "save" => match (sources, Place::parse(target)) {
             ([source], Some(place)) => match save_cloud(drives, source, &place, option, cancel, reporter) {
-                Ok(()) => answer(false, Vec::new()),
+                Ok(version) => format!("0\0\0{version}"),
                 Err(drive::Error::Cancelled) => answer(true, Vec::new()),
                 // The application asks what to do then.
                 Err(drive::Error::Other(error)) if error == textfile::CHANGED => format!("0\0{error}"),
@@ -426,7 +426,7 @@ fn save_cloud(
     expected: &str,
     cancel: &AtomicBool,
     reporter: &mut Reporter,
-) -> drive::Result<()> {
+) -> drive::Result<String> {
     let service = drives.service_of(target)?;
     if !expected.is_empty() && service.version(&target.path, cancel)? != expected {
         return Err(drive::Error::Other(textfile::CHANGED.to_owned()));
@@ -469,10 +469,13 @@ pub fn open_text(path: &Path) -> String {
     }
 }
 
-/// Replaces the content of a local file; an empty answer means success, `changed` that the file
-/// no longer has the version `expected`.
+/// `error, version` after replacing the content of a local file; the error `changed` means that
+/// the file no longer has the version `expected`.
 pub fn save_text(path: &Path, text: &str, format: &str, expected: &str) -> String {
-    textfile::save(path, text, format, expected).err().unwrap_or_default()
+    match textfile::save(path, text, format, expected) {
+        Ok(version) => format!("\0{version}"),
+        Err(error) => format!("{error}\0"),
+    }
 }
 
 /// Which of `names` the mask matches: 0 or 1 for each.
@@ -525,7 +528,7 @@ fn create_cloud(place: &Place, directory: bool) -> String {
         let empty = temporary.join("data");
         let created = fs::File::create(&empty).map_err(|error| drive::Error::Other(error.to_string())).and_then(|_| {
             let mut control = drive::Control { cancel, expected: "", progress: &mut |_| {} };
-            service.upload(&empty, &place.path, false, None, &mut control)
+            service.upload(&empty, &place.path, false, None, &mut control).map(drop)
         });
         let _ = fs::remove_dir_all(&temporary);
         created
@@ -1002,12 +1005,12 @@ mod tests {
         let opened = open_text(&copy);
         let opened: Vec<&str> = opened.split('\0').collect();
         assert_eq!((opened[0], opened[3]), ("", "alpha"));
-        assert_eq!(save_text(&copy, "beta", opened[2], opened[1]), "");
-        assert_eq!(save_text(&copy, "gamma", opened[2], opened[1]), textfile::CHANGED);
-        assert_eq!(job("save", &[copy.clone()], &remote, &first[1..]).0, "0");
+        assert_eq!(save_text(&copy, "beta", opened[2], opened[1]), version(&copy));
+        assert_eq!(save_text(&copy, "gamma", opened[2], opened[1]), "changed\0");
+        assert_eq!(job("save", &[copy.clone()], &remote, &first[1..]).0, format!("0\0{}", version(&remote)));
         assert!(stat(&remote).starts_with("4\0"));
         assert_eq!(job("save", &[copy.clone()], &remote, &first[1..]).0, "0\0changed");
-        assert_eq!(job("save", &[copy], &remote, "").0, "0");
+        assert!(job("save", &[copy], &remote, "").0.starts_with("0\0\0"));
 
         // Out of an archive; into one only through the disk.
         let archive = left.join("all.zip");

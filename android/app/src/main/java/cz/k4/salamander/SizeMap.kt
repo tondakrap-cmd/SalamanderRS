@@ -95,8 +95,11 @@ fun relativeTo(root: String, path: String): String? = when {
 @SuppressLint("ViewConstructor")
 class SizeMapPane(context: Context, private val host: Host) : LinearLayout(context) {
     interface Host {
-        /** The entry `name` of the shown directory was tapped, or something inside it. */
-        fun onPicked(name: String)
+        /**
+         * The entry `name` of the shown directory was tapped, or something inside it. Returns false
+         * when it cannot be selected in the panel, whose selection the operations work with.
+         */
+        fun onPicked(name: String): Boolean
 
         /** Goes to a directory, to the entry `select` when it is given. */
         fun onEnter(path: String, select: String?)
@@ -251,12 +254,13 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
 
     private fun tapped(index: Int) {
         if (index < 0) return
-        picked = index
         val first = layout.names(index).first()
-        if (layout.cells[index].isRest && layout.cells[index].parent < 0) return mark()
-        current = first
+        val isRest = layout.cells[index].isRest && layout.cells[index].parent < 0
+        // The frame must not be around something else than what would be copied or deleted.
+        if (!isRest && !host.onPicked(first)) return
+        picked = index
+        if (!isRest) current = first
         mark()
-        host.onPicked(first)
     }
 
     private fun opened(index: Int) {

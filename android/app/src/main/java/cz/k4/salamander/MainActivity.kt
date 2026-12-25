@@ -1279,7 +1279,11 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
         map.select(active.current?.name)
     }
 
-    override fun onPicked(name: String) = active.select(name)
+    override fun onPicked(name: String): Boolean {
+        val isShown = active.select(name)
+        if (!isShown) toast(if (name.startsWith(".")) "„$name“ patří mezi skryté soubory. Nejdřív je zobrazte klávesami Ctrl+H nebo v nabídce." else "„$name“ v panelu není, obnovte ho.")
+        return isShown
+    }
 
     override fun onEnter(path: String, select: String?) = active.open(path, select)
 

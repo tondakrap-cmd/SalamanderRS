@@ -338,10 +338,11 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         if (old != cursor || !shown) host.onCursorMoved(this)
     }
 
-    /** Moves the cursor to the entry `name`, when it is shown. */
-    fun select(name: String) {
+    /** Moves the cursor to the entry `name`; false when the panel does not show it. */
+    fun select(name: String): Boolean {
         val at = entries.indexOfFirst { it.name == name }
         if (at >= 0) moveTo(at + if (hasParent) 1 else 0, true)
+        return at >= 0
     }
 
     /** The first use only shows the cursor on a row that is visible. */

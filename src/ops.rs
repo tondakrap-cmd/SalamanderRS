@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
+use crate::copied::{Copied, Stamp};
 use crate::model::OpError;
 use crate::portable;
 
@@ -34,6 +36,8 @@ pub struct Op {
 pub struct Conflict {
     pub source: PathBuf,
     pub target: PathBuf,
+    /// The target has just come from another source of the same operation.
+    pub arrived: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +146,17 @@ struct Engine<'a, E, R> {
     skip_all: bool,
     aborted: bool,
     disconnected: bool,
+    /// What a move may delete from the source in the end.
+    copied: Copied,
+    /// What this operation has put to the destination, noted only when more sources have the
+    /// same name. "Overwrite all" was meant for what had been there before.
+    arrived: Option<HashSet<String>>,
+    overwrite_arrived: bool,
+}
+
+/// Names that differ only in case are one file on some disks.
+fn arrival_key(target: &Path) -> String {
+    target.to_string_lossy().to_lowercase()
 }
 
 pub(crate) fn execute<E, R>(op: Op, events: E, resolver: R, cancel: &AtomicBool) -> OpResult
@@ -165,6 +180,9 @@ where
         skip_all: false,
         aborted: false,
         disconnected: false,
+        copied: Copied::default(),
+        arrived: None,
+        overwrite_arrived: false,
     };
 
     engine.run_inner(op.sources, op.dest_dir)
@@ -250,6 +268,11 @@ where
 
         self.total_files = prepared.iter().map(|item| item.scan.files).sum();
         self.total_bytes = prepared.iter().map(|item| item.scan.bytes).sum();
+
+        let mut names = HashSet::new();
+        if !prepared.iter().all(|item| names.insert(arrival_key(&item.target))) {
+            self.arrived = Some(HashSet::new());
+        }
 
         for item in prepared {
             if self.is_cancelled() {
@@ -371,20 +394,36 @@ where
         });
     }
 
-    fn resolve(&mut self, source: &Path, target: &Path, top: &mut TopState) -> ConflictAction {
+    fn arrive(&mut self, target: &Path) {
+        if let Some(arrived) = &mut self.arrived {
+            arrived.insert(arrival_key(target));
+        }
+    }
+
+    fn has_arrived(&self, target: &Path) -> bool {
+        // A directory that was moved in one piece is noted without its content.
+        let noted = |arrived: &HashSet<String>| target.ancestors().any(|path| arrived.contains(&arrival_key(path)));
+        self.arrived.as_ref().is_some_and(noted)
+    }
+
+    /// `merge` when both are directories, which loses nothing.
+    fn resolve(&mut self, source: &Path, target: &Path, merge: bool, top: &mut TopState) -> ConflictAction {
+        let arrived = !merge && self.has_arrived(target);
         let action = if self.skip_all {
             ConflictAction::Skip
-        } else if self.overwrite_all {
+        } else if self.overwrite_all && (!arrived || self.overwrite_arrived) {
             ConflictAction::Overwrite
         } else {
             (self.resolver)(Conflict {
                 source: source.to_path_buf(),
                 target: target.to_path_buf(),
+                arrived,
             })
         };
         match action {
             ConflictAction::OverwriteAll => {
                 self.overwrite_all = true;
+                self.overwrite_arrived |= arrived;
                 self.skip_all = false;
                 ConflictAction::Overwrite
             }
@@ -440,7 +479,7 @@ where
                 .is_some_and(|metadata| metadata.is_dir());
         let mut overwrite = false;
         if target_metadata.is_some() {
-            match self.resolve(source, target, top) {
+            match self.resolve(source, target, merge, top) {
                 ConflictAction::Overwrite => overwrite = true,
                 ConflictAction::Skip | ConflictAction::Abort => return,
                 ConflictAction::OverwriteAll | ConflictAction::SkipAll => unreachable!(),
@@ -467,6 +506,7 @@ where
             }
             match fs::rename(source, target) {
                 Ok(()) => {
+                    self.arrive(target);
                     self.done_files = self.done_files.saturating_add(item.scan.files);
                     self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
                     self.progress(source);
@@ -499,9 +539,7 @@ where
         }
 
         if !top.had_skip && !top.had_error && !top.cancelled && !self.is_cancelled() {
-            if let Err(error) = remove_source(source) {
-                self.fail(top, source, Some(target), error);
-            }
+            self.errors.extend(self.copied.remove(source));
         }
     }
 
@@ -547,7 +585,7 @@ where
                 Some(ConflictAction::Overwrite) => true,
                 // Move uses Skip as an internal marker for an originally absent target.
                 // If a target appeared meanwhile, ask rather than silently replacing it.
-                _ => match self.resolve(source, target, top) {
+                _ => match self.resolve(source, target, merge, top) {
                     ConflictAction::Overwrite => true,
                     ConflictAction::Skip | ConflictAction::Abort => return false,
                     ConflictAction::OverwriteAll | ConflictAction::SkipAll => unreachable!(),
@@ -557,13 +595,20 @@ where
             false
         };
 
-        if merge && overwrite {
+        let done = if merge && overwrite {
             self.merge_directory(source, target, top)
         } else if overwrite {
             self.copy_overwrite(source, target, &metadata, top)
         } else {
             self.copy_new(source, target, &metadata, top)
+        };
+        if done && !merge {
+            self.arrive(target);
         }
+        if done && self.kind == OpKind::Move {
+            self.copied.add(source, Stamp::of(&metadata));
+        }
+        done
     }
 
     fn copy_new(
@@ -1061,15 +1106,6 @@ pub fn measure(path: &Path, cancel: &AtomicBool) -> Measure {
     total
 }
 
-fn remove_source(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path).map_err(|error| error.to_string())
-    } else {
-        portable::remove_file(path).map_err(|error| error.to_string())
-    }
-}
-
 fn remove_if_exists(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -1320,6 +1356,83 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(fs::read_to_string(dest.join("tree/one")).unwrap(), "old");
         assert_eq!(fs::read_to_string(dest.join("tree/two")).unwrap(), "old");
+    }
+
+    fn moving(sources: Vec<PathBuf>, dest: &Path) -> Op {
+        Op { kind: OpKind::Move, ..copy(sources, dest) }
+    }
+
+    /// Something is added to the source while it is being moved.
+    #[test]
+    fn move_keeps_what_was_added_meanwhile() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("tree");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::create_dir_all(dest.join("tree")).unwrap();
+        fs::write(source.join("sub/a.txt"), "a").unwrap();
+        let mut added = false;
+        let events = |event| {
+            // The second report about the file comes when it has been copied.
+            if matches!(event, OpEvent::Progress(state) if state.done_files == 1) && !added {
+                added = true;
+                fs::write(source.join("late.txt"), "late").unwrap();
+                fs::write(source.join("sub/late.txt"), "late").unwrap();
+            }
+            true
+        };
+        let result = execute(moving(vec![source.clone()], &dest), events, |_| ConflictAction::Overwrite, &no_cancel());
+        assert!(added);
+        for name in ["late.txt", "sub/late.txt"] {
+            // Whether the copying has still noticed it depends on the system.
+            assert!(source.join(name).exists() || dest.join("tree").join(name).exists(), "{name} is lost");
+        }
+        assert!(!source.join("sub/a.txt").exists());
+        assert_eq!(fs::read_to_string(dest.join("tree/sub/a.txt")).unwrap(), "a");
+        assert_eq!(result.errors.is_empty(), !source.exists(), "{:?}", result.errors);
+    }
+
+    #[test]
+    fn overwrite_all_asks_before_losing_another_source() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let temp = TempDir::new().unwrap();
+            let path = |name: &str| temp.path().join(name);
+            for (name, text) in [("1/a.txt", "first"), ("2/A.txt", "second"), ("dest/a.txt", "old"), ("dest/A.txt", "old")] {
+                fs::create_dir_all(path(name).parent().unwrap()).unwrap();
+                fs::write(path(name), text).unwrap();
+            }
+            for (name, text) in [("1/b.txt", "first"), ("2/b.txt", "second"), ("dest/b.txt", "old")] {
+                fs::write(path(name), text).unwrap();
+            }
+            // Whole directories: the first is moved in one piece, the second is merged into it.
+            for (name, text) in [("1/dir/x/c.txt", "first"), ("2/dir/x/c.txt", "second"), ("2/dir/d.txt", "second")] {
+                fs::create_dir_all(path(name).parent().unwrap()).unwrap();
+                fs::write(path(name), text).unwrap();
+            }
+            let sources = ["1/b.txt", "2/b.txt", "1/dir", "2/dir"].map(path).to_vec();
+            let mut asked = Vec::new();
+            let result = run(Op { kind, ..copy(sources, &path("dest")) }, |conflict| {
+                asked.push((conflict.target.file_name().unwrap().to_owned(), conflict.arrived));
+                if conflict.arrived { ConflictAction::Skip } else { ConflictAction::OverwriteAll }
+            });
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(asked, [("b.txt".into(), false), ("b.txt".into(), true), ("c.txt".into(), true)]);
+            assert_eq!(fs::read_to_string(path("dest/b.txt")).unwrap(), "first");
+            assert_eq!(fs::read_to_string(path("2/b.txt")).unwrap(), "second");
+            assert_eq!(fs::read_to_string(path("dest/dir/x/c.txt")).unwrap(), "first");
+            assert_eq!(fs::read_to_string(path("2/dir/x/c.txt")).unwrap(), "second");
+            assert_eq!(fs::read_to_string(path("dest/dir/d.txt")).unwrap(), "second");
+
+            // Confirmed for them as well.
+            let sources = ["1/a.txt", "2/A.txt"].map(path).to_vec();
+            let mut asked = 0;
+            run(Op { kind, ..copy(sources, &path("dest")) }, |_| {
+                asked += 1;
+                ConflictAction::OverwriteAll
+            });
+            assert_eq!(asked, 2);
+            assert_eq!(fs::read_to_string(path("dest/A.txt")).unwrap(), "second");
+        }
     }
 
     #[test]

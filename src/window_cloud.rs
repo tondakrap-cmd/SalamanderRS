@@ -439,7 +439,7 @@ impl transfer::Listener for Reporter {
 
     fn conflict(&mut self, source: &str, target: &str) -> ConflictAction {
         self.last = None;
-        let conflict = ops::Conflict { source: source.into(), target: target.into() };
+        let conflict = ops::Conflict { source: source.into(), target: target.into(), arrived: false };
         ops::ask(conflict, &self.events, &self.replies, &self.cancel)
     }
 }

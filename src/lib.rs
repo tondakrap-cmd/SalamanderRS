@@ -9,6 +9,7 @@
 mod archive;
 #[cfg(any(windows, test))]
 mod cloud;
+mod copied;
 // The desktop application uses only the cloud services, its servers are in `remote`.
 #[cfg(any(feature = "gui", target_os = "android", test))]
 #[cfg_attr(feature = "gui", allow(dead_code))]

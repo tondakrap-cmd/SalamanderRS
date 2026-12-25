@@ -1,6 +1,6 @@
 //! Copying, moving and deleting whole trees between the disk and remote drives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,9 @@ struct Job<'a> {
     listener: &'a mut dyn Listener,
     /// The answer for all further conflicts.
     all: Option<ConflictAction>,
+    /// Files put on the disk by this job. Another source with the same name does not replace
+    /// them without asking.
+    arrived: HashSet<String>,
     result: JobResult,
 }
 
@@ -179,9 +182,10 @@ impl Job<'_> {
 
     /// Asks whether to replace a file.
     fn replace(&mut self, source: &End, target: &End) -> Result<bool> {
+        let arrived = self.arrived.contains(&target.text().to_lowercase());
         let action = match self.all {
-            Some(action) => action,
-            None => self.listener.conflict(&source.text(), &target.text()),
+            Some(action) if !(arrived && action == ConflictAction::OverwriteAll) => action,
+            _ => self.listener.conflict(&source.text(), &target.text()),
         };
         match action {
             ConflictAction::Overwrite => Ok(true),
@@ -317,6 +321,9 @@ impl Job<'_> {
                 }
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
+                if matches!(target, End::Disk(_)) {
+                    self.arrived.insert(target.text().to_lowercase());
+                }
                 if let Some(version) = version {
                     self.delete_source(source, &version)?;
                 }
@@ -510,7 +517,7 @@ pub fn run(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job { moving, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
     let mut body = || -> Result<()> {
         let start = End::new(drives, directory).and_then(|end| match job.item(&end)?.map(|item| item.kind) {
             Some(ItemKind::Directory | ItemKind::DirectoryLink) => Ok((job.existing(&end, false)?, end)),
@@ -580,7 +587,7 @@ pub fn save(
 
 /// Deletes `sources`, all of them on remote drives.
 pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job { moving: false, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
     let mut body = || -> Result<()> {
         for path in sources {
             job.check_cancel()?;
@@ -610,7 +617,7 @@ pub fn set_attributes(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job { moving: false, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
     let mut body = || -> Result<()> {
         for path in sources {
             let found = End::new(drives, path).and_then(|end| {

@@ -19,7 +19,7 @@ use super::{
 };
 use crate::archive_ui;
 use crate::dialogs;
-use crate::ops::{self, OpKind};
+use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
 use crate::remote::conn::Connection;
@@ -618,13 +618,8 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
                         result.errors.push(crate::model::OpError { source: dest, target: None, error: error.to_string() });
                         return result;
                     }
-                    let mut result = transfer::download(&connection, &items, &dest, options.overwrite, cancel, progress);
-                    // A move deletes the remote originals only when everything arrived.
-                    if kind == OpKind::Move && result.errors.is_empty() && !result.cancelled {
-                        let deleted = transfer::delete(&connection, &items, cancel, progress);
-                        result.errors.extend(deleted.errors);
-                    }
-                    result
+                    let transfer = if kind == OpKind::Move { transfer::move_down } else { transfer::download };
+                    transfer(&connection, &items, &dest, options.overwrite, cancel, progress)
                 }),
             );
         },
@@ -663,11 +658,8 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
                 title,
                 used_marks,
                 Box::new(move |cancel, progress| {
-                    let mut result = transfer::upload(&connection, &sources, &target, options.overwrite, cancel, progress);
-                    if kind == OpKind::Move && result.errors.is_empty() && !result.cancelled {
-                        result.errors.extend(ops::delete_permanently(sources));
-                    }
-                    result
+                    let transfer = if kind == OpKind::Move { transfer::move_up } else { transfer::upload };
+                    transfer(&connection, &sources, &target, options.overwrite, cancel, progress)
                 }),
             );
         },

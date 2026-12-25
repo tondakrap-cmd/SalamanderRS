@@ -405,7 +405,35 @@ pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| is_directory_link(&metadata)) {
         return std::fs::remove_dir(path);
     }
-    std::fs::remove_file(path)
+    even_read_only(path, std::fs::remove_file(path), |path| std::fs::remove_file(path))
+}
+
+/// Removes an empty directory.
+pub fn remove_dir(path: &std::path::Path) -> std::io::Result<()> {
+    even_read_only(path, std::fs::remove_dir(path), |path| std::fs::remove_dir(path))
+}
+
+/// Windows refuses to delete what is marked as read-only, which `remove_dir_all` ignores as well.
+fn even_read_only(
+    path: &std::path::Path,
+    result: std::io::Result<()>,
+    again: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if cfg!(not(windows)) || !matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied) {
+        return result;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return result };
+    let old = metadata.permissions();
+    if !old.readonly() {
+        return result;
+    }
+    let mut writable = old.clone();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(path, writable)?;
+    again(path).inspect_err(|_| {
+        let _ = std::fs::set_permissions(path, old);
+    })
 }
 
 #[cfg(all(test, windows))]

@@ -18,6 +18,7 @@ mod model;
 mod names;
 mod needle;
 mod ops;
+mod pace;
 mod portable;
 mod rename;
 mod search;

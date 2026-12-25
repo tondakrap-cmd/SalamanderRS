@@ -5,7 +5,11 @@ import java.io.File
 /** The Rust core (src/android.rs, src/mobile.rs). Answers are fields separated by NUL. */
 object Core {
     interface Callback {
-        fun progress(path: String, done: Long, total: Long): Int
+        /** `remaining` is a text to show, or empty. */
+        fun progress(path: String, remaining: String, done: Long, total: Long): Int
+
+        /** The data does not seem to fit; returns 1 to go on. */
+        fun lowSpace(needed: Long, available: Long): Int
 
         /** Returns one of the constants below. */
         fun conflict(source: String, target: String): Int

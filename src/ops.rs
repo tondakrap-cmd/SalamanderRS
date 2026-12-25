@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::copied::{Copied, Stamp};
 use crate::model::OpError;
@@ -72,6 +73,9 @@ pub enum OpEvent {
     Preparing { current: PathBuf },
     Progress(OpProgress),
     Conflict(Conflict),
+    /// The data does not seem to fit. Unlike with the others, it matters what the receiver
+    /// returns: the operation goes on only when it is true.
+    LowSpace { needed: u64, available: u64 },
     Finished(OpResult),
 }
 
@@ -80,33 +84,48 @@ pub fn start(
     events: async_channel::Sender<OpEvent>,
     replies: mpsc::Receiver<ConflictAction>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let result = execute(
-            op,
-            |event| events.send_blocking(event).is_ok(),
-            |conflict| ask(conflict, &events, &replies, &cancel),
-            &cancel,
-        );
+        let mut last: Option<Instant> = None;
+        let send = |event| {
+            wait_while_paused(&paused, &cancel);
+            match event {
+                OpEvent::LowSpace { .. } => ask(event, &events, &replies, &cancel) != ConflictAction::Abort,
+                // The window would only slow down copying of many small files.
+                _ if last.is_some_and(|last| last.elapsed() < Duration::from_millis(50)) => !events.is_closed(),
+                _ => {
+                    last = Some(Instant::now());
+                    events.send_blocking(event).is_ok()
+                }
+            }
+        };
+        let result = execute(op, send, |conflict| ask(OpEvent::Conflict(conflict), &events, &replies, &cancel), &cancel);
         let _ = events.send_blocking(OpEvent::Finished(result));
     })
 }
 
-/// Asks the user about a conflict and waits for the answer.
+pub fn wait_while_paused(paused: &AtomicBool, cancel: &AtomicBool) {
+    while paused.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Sends a question for the user and waits for the answer.
 pub fn ask(
-    conflict: Conflict,
+    question: OpEvent,
     events: &async_channel::Sender<OpEvent>,
     replies: &mpsc::Receiver<ConflictAction>,
     cancel: &AtomicBool,
 ) -> ConflictAction {
-    if events.send_blocking(OpEvent::Conflict(conflict)).is_err() {
+    if events.send_blocking(question).is_err() {
         return ConflictAction::Abort;
     }
     loop {
         if events.is_closed() || cancel.load(Ordering::Relaxed) {
             return ConflictAction::Abort;
         }
-        match replies.recv_timeout(std::time::Duration::from_millis(50)) {
+        match replies.recv_timeout(Duration::from_millis(50)) {
             Ok(action) => return action,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return ConflictAction::Abort,
@@ -291,6 +310,11 @@ where
         self.total_files = prepared.iter().map(|item| item.scan.files).sum();
         self.total_bytes = prepared.iter().map(|item| item.scan.bytes).sum();
 
+        if !self.enough_space(&prepared, &dest_dir) {
+            self.aborted = true;
+            return self.result();
+        }
+
         let mut names = HashSet::new();
         if !prepared.iter().all(|item| names.insert(arrival_key(&item.target))) {
             self.arrived = Some(HashSet::new());
@@ -313,6 +337,21 @@ where
             }
         }
         self.result()
+    }
+
+    /// Asks when the data does not seem to fit. It still may, for example in place of what is
+    /// replaced or on a file system with compression.
+    fn enough_space(&mut self, prepared: &[Prepared], dest_dir: &Path) -> bool {
+        let disk = |path: &Path| portable::file_identity(path).map(|(disk, _)| disk).ok();
+        let dest_disk = disk(dest_dir);
+        // Moving within one disk is only renaming.
+        let copied = |item: &&Prepared| self.kind == OpKind::Copy || dest_disk.is_none() || disk(&item.source) != dest_disk;
+        let needed = prepared.iter().filter(copied).map(|item| item.scan.bytes).sum();
+        // Some remote drives do not tell and report zeros.
+        match crate::sys::disk_space(dest_dir).filter(|space| space.total > 0) {
+            Some(space) if needed > space.available => self.emit(OpEvent::LowSpace { needed, available: space.available }),
+            _ => true,
+        }
     }
 
     fn result(&mut self) -> OpResult {
@@ -1772,6 +1811,7 @@ mod tests {
             events_tx,
             replies_rx,
             no_cancel(),
+            Arc::default(),
         );
         let mut finished = 0;
         while let Ok(event) = events_rx.recv_blocking() {
@@ -1785,6 +1825,53 @@ mod tests {
             fs::read_to_string(dest.join("source.txt")).unwrap(),
             "contents"
         );
+    }
+
+    #[test]
+    fn paused_operation_waits_and_can_be_cancelled() {
+        for cancelled in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let dest = temp.path().join("dest");
+            fs::create_dir(&dest).unwrap();
+            fs::write(temp.path().join("a.txt"), "contents").unwrap();
+            let (events_tx, events_rx) = async_channel::unbounded();
+            let (_replies_tx, replies_rx) = mpsc::channel();
+            let (cancel, paused) = (no_cancel(), Arc::new(AtomicBool::new(true)));
+            let op = copy(vec![temp.path().join("a.txt")], &dest);
+            let handle = start(op, events_tx, replies_rx, Arc::clone(&cancel), Arc::clone(&paused));
+            thread::sleep(Duration::from_millis(150));
+            assert!(events_rx.is_empty() && !handle.is_finished());
+            if cancelled { &cancel } else { &paused }.store(cancelled, Ordering::Relaxed);
+            handle.join().unwrap();
+            assert_eq!(dest.join("a.txt").exists(), !cancelled);
+        }
+    }
+
+    /// A file with a hole may have more bytes than the disk.
+    #[cfg(unix)]
+    #[test]
+    fn asks_when_the_data_does_not_fit() {
+        let temp = TempDir::new().unwrap();
+        let (source, dest) = (temp.path().join("big"), temp.path().join("dest"));
+        fs::create_dir(&dest).unwrap();
+        let space = crate::sys::disk_space(temp.path()).unwrap();
+        File::create(&source).unwrap().set_len(space.available + (1 << 36)).unwrap();
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let mut asked = 0;
+            let events = |event| {
+                if let OpEvent::LowSpace { needed, available } = event {
+                    assert!(needed > available);
+                    asked += 1;
+                    return false;
+                }
+                true
+            };
+            let op = Op { kind, ..copy(vec![source.clone()], &dest) };
+            let result = execute(op, events, |_| ConflictAction::Abort, &no_cancel());
+            // Within one disk it is only renamed.
+            assert_eq!((asked, result.outcome == Outcome::Cancelled), if kind == OpKind::Copy { (1, true) } else { (0, false) });
+            assert_eq!(dest.join("big").exists(), kind == OpKind::Move);
+        }
     }
 
     #[test]
@@ -1804,6 +1891,7 @@ mod tests {
             events_tx,
             replies_rx,
             no_cancel(),
+            Arc::default(),
         );
         handle.join().unwrap();
         assert_eq!(fs::read_to_string(dest.join("source.txt")).unwrap(), "old");
@@ -1825,6 +1913,7 @@ mod tests {
             events_tx,
             replies_rx,
             no_cancel(),
+            Arc::default(),
         );
         loop {
             match events_rx.recv_blocking() {

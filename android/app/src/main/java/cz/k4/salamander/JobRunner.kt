@@ -95,17 +95,23 @@ class JobRunner(private val activity: Activity) {
         OperationService.start(activity)
 
         val callback = object : Core.Callback {
-            override fun progress(path: String, done: Long, total: Long): Int {
+            override fun progress(path: String, remaining: String, done: Long, total: Long): Int {
                 activity.runOnUiThread {
                     if (closed) return@runOnUiThread
                     current.text = nameOf(path)
                     bar.isIndeterminate = total <= 0
                     if (total > 0) {
                         bar.progress = (done * 1000.0 / total).toInt()
-                        amount.text = "${Formatter.formatFileSize(activity, done)} z ${Formatter.formatFileSize(activity, total)}"
+                        val size = "${Formatter.formatFileSize(activity, done)} z ${Formatter.formatFileSize(activity, total)}"
+                        amount.text = if (remaining.isEmpty()) size else "$size, $remaining"
                     }
                 }
                 return 0
+            }
+
+            override fun lowSpace(needed: Long, available: Long): Int {
+                activity.runOnUiThread { askSpace(needed, available) }
+                return replies.take()
             }
 
             override fun conflict(source: String, target: String): Int {
@@ -139,6 +145,21 @@ class JobRunner(private val activity: Activity) {
             }
         }
         return true
+    }
+
+    private fun askSpace(needed: Long, available: Long) {
+        if (closed) {
+            reply(0)
+            return
+        }
+        val sizes = listOf(needed, available).map { Formatter.formatFileSize(activity, it) }
+        AlertDialog.Builder(activity)
+            .setTitle("Málo místa")
+            .setMessage("Data mají ${sizes[0]}, ale v cíli je volných jen ${sizes[1]}. Operace nejspíš skončí v polovině.")
+            .setCancelable(false)
+            .setPositiveButton("Přesto pokračovat") { _, _ -> reply(1) }
+            .setNegativeButton("Ukončit") { _, _ -> reply(0) }
+            .show()
     }
 
     private fun askConflict(target: String, merge: Boolean, details: String) {

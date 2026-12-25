@@ -208,6 +208,15 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
 
 - na výšku je vidět jeden panel (přepíná se kartou nebo přejetím prstem), na šířku a na
   tabletu oba; klepnutí na ikonu nebo podržení řádku soubor označí
+- **vzhled pro tablet** se na displeji od 600 dp zapne sám: hustý seznam se sloupci (klepnutí na
+  záhlaví řadí, každý panel zvlášť), nahoře nabídky, dole tlačítka F2–F8 a barvy podle systému
+  - klepnutí soubor vybere, druhé ho otevře, podržení označí; panel sám ukáže změny na disku
+  - v nabídce *Zobrazit* se volí velikost písma, sloupce Přípona a Práva, lišta tlačítek i návrat
+    ke vzhledu pro telefon; zpátky vede *Více → Zobrazení → Vzhled pro tablet*
+  - v okně užším než 600 dp je vzhled pro telefon vždy
+- **mapa velikostí** (*Zobrazit → Mapa velikostí*, Ctrl+G) aktivního panelu v místě druhého, v zařízení,
+  v archivech i na vzdálených úložištích: klepnutí vybere v panelu položku, ve které soubor leží,
+  dvojí klepnutí k němu přejde; operace pracují s položkou vybranou v panelu
 - kopírování, přesun, mazání, přejmenování, nové složky a soubory, řešení konfliktů, hledání
   podle masky a obsahu, vlastnosti, sdílení a otevírání v jiných aplikacích
 - archivy se procházejí jako složky; lze je vytvářet, rozbalovat, doplňovat i z nich mazat
@@ -253,7 +262,7 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   soubory jdou přetáhnout do druhého panelu, do jiného okna aplikace i do jiných aplikací a zpět
 - soubory sdílené z jiné aplikace uloží volba *Uložit do Salamandera*
 - *Více → Aplikace → Nové okno* otevře další okno; soubory přenáší vždy jen jedno z nich
-- chybí hromadné přejmenování, synchronizace složek a mapa velikostí
+- chybí hromadné přejmenování, synchronizace složek a strom složek v náhledu
 
 ## Registrace pro cloud
 

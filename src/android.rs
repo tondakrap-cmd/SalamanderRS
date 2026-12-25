@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jstring};
+use jni::sys::{jboolean, jfloat, jstring};
 use jni::{JNIEnv, JavaVM};
 
 use crate::drive::servers::{Answer, Prompts, Question};
@@ -18,6 +18,7 @@ use crate::drive::http::{Header, Http, Request, Response};
 use crate::drive::{self, Drives, Endpoints, Seal};
 use crate::mobile::{self, Ui};
 use crate::ops::ConflictAction;
+use crate::size_map;
 
 /// The application runs one job at a time.
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -489,4 +490,45 @@ extern "system" fn Java_cz_k4_salamander_Core_changeServer<'l>(
 #[no_mangle]
 extern "system" fn Java_cz_k4_salamander_Core_enterServer<'l>(env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) -> jstring {
     respond(env, |env| Ok(mobile::enter_server(&string(env, &id)?)))
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_openMap<'l>(env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) -> jstring {
+    respond(env, |env| {
+        size_map::open(&string(env, &id)?);
+        Ok(String::new())
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_scanMap<'l>(env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>, path: JString<'l>) -> jstring {
+    respond(env, |env| {
+        size_map::scan(&string(env, &id)?, Path::new(&string(env, &path)?));
+        Ok(String::new())
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_closeMap<'l>(env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) -> jstring {
+    respond(env, |env| {
+        size_map::close(&string(env, &id)?);
+        Ok(String::new())
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_cz_k4_salamander_Core_layoutMap<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: JString<'l>,
+    shown: JString<'l>,
+    width: jfloat,
+    height: jfloat,
+    line: jfloat,
+    unit: jfloat,
+) -> jstring {
+    respond(env, |env| {
+        let (id, shown) = (string(env, &id)?, string(env, &shown)?);
+        Ok(size_map::layout(&id, Path::new(&shown), width, height, line, unit))
+    })
 }

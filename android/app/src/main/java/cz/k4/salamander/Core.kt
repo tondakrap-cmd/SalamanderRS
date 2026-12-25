@@ -16,6 +16,8 @@ object Core {
     const val SKIP_ALL = 2
     const val OVERWRITE_ALL = 3
     const val ABORT = 4
+    const val KEEP_BOTH = 5
+    const val KEEP_BOTH_ALL = 6
 
     init {
         System.loadLibrary("salamander_rs")

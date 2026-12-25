@@ -60,6 +60,8 @@ impl Ui for JavaUi<'_, '_> {
             Some(1) => ConflictAction::Overwrite,
             Some(2) => ConflictAction::SkipAll,
             Some(3) => ConflictAction::OverwriteAll,
+            Some(5) => ConflictAction::KeepBoth,
+            Some(6) => ConflictAction::KeepBothAll,
             _ => ConflictAction::Abort,
         }
     }

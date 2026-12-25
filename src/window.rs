@@ -2957,8 +2957,14 @@ impl OperationUi {
             ),
             Err(_) => crate::cloud_drives::describe(path).unwrap_or_else(|| path.to_string_lossy().into_owned()),
         };
-        let texts = gio::spawn_blocking(move || (describe(&conflict.source), describe(&conflict.target))).await;
-        let Ok((source, target)) = texts else {
+        let arrived = conflict.arrived;
+        let name = conflict.source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let texts = gio::spawn_blocking(move || {
+            let example = ops::numbered_names(&name, conflict.source.is_dir()).next().unwrap_or_default();
+            (describe(&conflict.source), describe(&conflict.target), example)
+        });
+        let texts = texts.await;
+        let Ok((source, target, example)) = texts else {
             let _ = self.replies.send(ConflictAction::Abort);
             return;
         };
@@ -2979,7 +2985,12 @@ impl OperationUi {
         content.set_margin_start(18);
         content.set_margin_end(18);
         dialog.set_child(Some(&content));
-        let message = gtk::Label::new(Some(&format!("Cíl už existuje.\nZdroj: {source}\nCíl: {target}")));
+        let reason = if arrived {
+            "Cíl právě vznikl touto operací z jiného adresáře."
+        } else {
+            "Cíl už existuje."
+        };
+        let message = gtk::Label::new(Some(&format!("{reason}\nZdroj: {source}\nCíl: {target}")));
         message.set_wrap(true);
         message.set_selectable(true);
         message.set_xalign(0.0);
@@ -2989,16 +3000,24 @@ impl OperationUi {
             window: dialog,
             answered: Cell::new(false),
         });
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let buttons = gtk::Grid::new();
+        buttons.set_column_spacing(6);
+        buttons.set_row_spacing(6);
         buttons.set_halign(gtk::Align::End);
-        for (label, action) in [
-            ("_Přepsat", ConflictAction::Overwrite),
-            ("Př_eskočit", ConflictAction::Skip),
-            ("Přepsat _vše", ConflictAction::OverwriteAll),
-            ("Přeskočit vš_e", ConflictAction::SkipAll),
-            ("P_řerušit", ConflictAction::Abort),
+        // The second row is for all further conflicts.
+        for (label, action, column, row) in [
+            ("_Přepsat", ConflictAction::Overwrite, 0, 0),
+            ("Př_eskočit", ConflictAction::Skip, 1, 0),
+            ("Ponechat _oba", ConflictAction::KeepBoth, 2, 0),
+            ("P_řerušit", ConflictAction::Abort, 3, 0),
+            ("Přepsat _vše", ConflictAction::OverwriteAll, 0, 1),
+            ("Přeskočit vš_e", ConflictAction::SkipAll, 1, 1),
+            ("Vždy po_nechat oba", ConflictAction::KeepBothAll, 2, 1),
         ] {
             let button = gtk::Button::with_mnemonic(label);
+            if matches!(action, ConflictAction::KeepBoth | ConflictAction::KeepBothAll) {
+                button.set_tooltip_text(Some(&format!("Zdroj dostane jméno s číslem, například „{example}“")));
+            }
             let weak_prompt = Rc::downgrade(&prompt);
             let replies = self.replies.clone();
             button.connect_clicked(move |_| {
@@ -3009,7 +3028,7 @@ impl OperationUi {
                     prompt.window.close();
                 }
             });
-            buttons.append(&button);
+            buttons.attach(&button, column, row, 1, 1);
         }
         content.append(&buttons);
 

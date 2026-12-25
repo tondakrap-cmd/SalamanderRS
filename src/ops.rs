@@ -46,6 +46,9 @@ pub enum ConflictAction {
     Skip,
     OverwriteAll,
     SkipAll,
+    /// Puts the source next to the target under an unused name.
+    KeepBoth,
+    KeepBothAll,
     Abort,
 }
 
@@ -120,6 +123,8 @@ struct Scan {
 struct Prepared {
     source: PathBuf,
     target: PathBuf,
+    /// A copy next to the original, which needs another name.
+    duplicate: bool,
     scan: Scan,
 }
 
@@ -144,6 +149,9 @@ struct Engine<'a, E, R> {
     counter: u64,
     overwrite_all: bool,
     skip_all: bool,
+    keep_all: bool,
+    /// Directories are merged unless the user has said it about one of them.
+    keep_all_directories: bool,
     aborted: bool,
     disconnected: bool,
     /// What a move may delete from the source in the end.
@@ -178,6 +186,8 @@ where
         counter: 0,
         overwrite_all: false,
         skip_all: false,
+        keep_all: false,
+        keep_all_directories: false,
         aborted: false,
         disconnected: false,
         copied: Copied::default(),
@@ -239,18 +249,30 @@ where
                     continue;
                 }
             };
-            if let Err(error) = validate_source(&source, &target, &dest_dir, &metadata) {
-                self.errors.push(OpError {
-                    source,
-                    target: Some(target),
-                    error,
-                });
-                continue;
-            }
+            let duplicate = match validate_source(&source, &target, &dest_dir, &metadata) {
+                Ok(same) if same && self.kind == OpKind::Move => {
+                    self.errors.push(OpError {
+                        source,
+                        target: Some(target),
+                        error: SAME_PATH.to_owned(),
+                    });
+                    continue;
+                }
+                Ok(same) => same,
+                Err(error) => {
+                    self.errors.push(OpError {
+                        source,
+                        target: Some(target),
+                        error,
+                    });
+                    continue;
+                }
+            };
             match self.scan(&source) {
                 Ok(scan) => prepared.push(Prepared {
                     source,
                     target,
+                    duplicate,
                     scan,
                 }),
                 Err(error) => {
@@ -280,6 +302,10 @@ where
             }
             let mut top = TopState::default();
             match self.kind {
+                OpKind::Copy if item.duplicate => {
+                    let is_dir = fs::symlink_metadata(&item.source).is_ok_and(|metadata| metadata.is_dir());
+                    self.copy_item(&item.source, &unused_name(&item.target, is_dir), None, &mut top);
+                }
                 OpKind::Copy => {
                     self.copy_item(&item.source, &item.target, None, &mut top);
                 }
@@ -411,8 +437,10 @@ where
         let arrived = !merge && self.has_arrived(target);
         let action = if self.skip_all {
             ConflictAction::Skip
-        } else if self.overwrite_all && (!arrived || self.overwrite_arrived) {
+        } else if self.overwrite_all && (!arrived || self.overwrite_arrived) || self.keep_all && merge && !self.keep_all_directories {
             ConflictAction::Overwrite
+        } else if self.keep_all {
+            ConflictAction::KeepBoth
         } else {
             (self.resolver)(Conflict {
                 source: source.to_path_buf(),
@@ -425,11 +453,13 @@ where
                 self.overwrite_all = true;
                 self.overwrite_arrived |= arrived;
                 self.skip_all = false;
+                self.keep_all = false;
                 ConflictAction::Overwrite
             }
             ConflictAction::SkipAll => {
                 self.skip_all = true;
                 self.overwrite_all = false;
+                self.keep_all = false;
                 top.had_skip = true;
                 ConflictAction::Skip
             }
@@ -442,13 +472,20 @@ where
                 top.cancelled = true;
                 action
             }
-            ConflictAction::Overwrite => action,
+            ConflictAction::KeepBothAll => {
+                self.keep_all = true;
+                self.keep_all_directories |= merge;
+                self.skip_all = false;
+                self.overwrite_all = false;
+                ConflictAction::KeepBoth
+            }
+            ConflictAction::Overwrite | ConflictAction::KeepBoth => action,
         }
     }
 
     fn move_top(&mut self, item: &Prepared, top: &mut TopState) {
         let source = &item.source;
-        let target = &item.target;
+        let mut target = &item.target;
         let metadata = match fs::symlink_metadata(source) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -466,23 +503,30 @@ where
             return;
         }
 
-        let target_metadata = match target_metadata(target) {
+        let mut target_metadata = match target_metadata(target) {
             Ok(metadata) => metadata,
             Err(error) => {
                 self.fail(top, source, Some(target), error);
                 return;
             }
         };
-        let merge = metadata.is_dir()
+        let mut merge = metadata.is_dir()
             && target_metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.is_dir());
         let mut overwrite = false;
+        let another;
         if target_metadata.is_some() {
             match self.resolve(source, target, merge, top) {
                 ConflictAction::Overwrite => overwrite = true,
+                ConflictAction::KeepBoth => {
+                    another = unused_name(target, metadata.is_dir());
+                    target = &another;
+                    target_metadata = None;
+                    merge = false;
+                }
                 ConflictAction::Skip | ConflictAction::Abort => return,
-                ConflictAction::OverwriteAll | ConflictAction::SkipAll => unreachable!(),
+                _ => unreachable!(),
             }
         }
 
@@ -579,7 +623,9 @@ where
                 return false;
             }
         };
-        let merge = metadata.is_dir() && existing.as_ref().is_some_and(|item| item.is_dir());
+        let mut merge = metadata.is_dir() && existing.as_ref().is_some_and(|item| item.is_dir());
+        let another;
+        let mut target = target;
         let overwrite = if existing.is_some() {
             match resolved {
                 Some(ConflictAction::Overwrite) => true,
@@ -587,8 +633,14 @@ where
                 // If a target appeared meanwhile, ask rather than silently replacing it.
                 _ => match self.resolve(source, target, merge, top) {
                     ConflictAction::Overwrite => true,
+                    ConflictAction::KeepBoth => {
+                        another = unused_name(target, metadata.is_dir());
+                        target = &another;
+                        merge = false;
+                        false
+                    }
                     ConflictAction::Skip | ConflictAction::Abort => return false,
-                    ConflictAction::OverwriteAll | ConflictAction::SkipAll => unreachable!(),
+                    _ => unreachable!(),
                 },
             }
         } else {
@@ -990,12 +1042,43 @@ where
     }
 }
 
+const SAME_PATH: &str = "Zdroj a cíl jsou stejná cesta";
+
+/// The first unused name like `name (2).txt`. A directory has no extension.
+pub fn unused_name(path: &Path, is_dir: bool) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    numbered_names(&name, is_dir)
+        .map(|name| path.with_file_name(name))
+        .find(|path| matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound))
+        .expect("numbers do not end")
+}
+
+/// `name (2).txt`, `name (3).txt` and so on, after `name (2).txt` from 3.
+pub fn numbered_names(name: &str, is_dir: bool) -> impl Iterator<Item = String> {
+    let extension = match name.rfind('.') {
+        Some(at) if at > 0 && !is_dir => match name[..at].strip_suffix(".tar") {
+            Some(stem) if !stem.is_empty() => stem.len(),
+            _ => at,
+        },
+        _ => name.len(),
+    };
+    let (stem, extension) = name.split_at(extension);
+    let numbered = stem.strip_suffix(')').and_then(|stem| stem.rsplit_once(" (")).and_then(|(stem, number)| {
+        let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+        Some((stem, number.parse::<u32>().ok().filter(|number| digits && !stem.is_empty() && *number < u32::MAX)?))
+    });
+    let (stem, last) = numbered.unwrap_or((stem, 1));
+    let (stem, extension) = (stem.to_owned(), extension.to_owned());
+    (last + 1..).map(move |number| format!("{stem} ({number}){extension}"))
+}
+
+/// Returns whether the source is already in the target directory.
 fn validate_source(
     source: &Path,
     target: &Path,
     canonical_dest: &Path,
     metadata: &fs::Metadata,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let name = source
         .file_name()
         .ok_or_else(|| "Zdroj nemá název souboru".to_string())?;
@@ -1007,13 +1090,13 @@ fn validate_source(
         .map_err(|error| error.to_string())?
         .join(name);
     if lexical_source == target {
-        return Err("Zdroj a cíl jsou stejná cesta".to_string());
+        return Ok(true);
     }
     let canonical_target = portable::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     if !metadata.file_type().is_symlink() {
         let canonical_source = portable::canonicalize(source).map_err(|error| error.to_string())?;
         if canonical_source == canonical_target {
-            return Err("Zdroj a cíl jsou stejná cesta".to_string());
+            return Err(SAME_PATH.to_string());
         }
         if metadata.is_dir() && canonical_dest.starts_with(&canonical_source) {
             return Err(
@@ -1022,7 +1105,7 @@ fn validate_source(
             );
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn target_metadata(target: &Path) -> Result<Option<fs::Metadata>, String> {
@@ -1436,6 +1519,86 @@ mod tests {
     }
 
     #[test]
+    fn names_with_numbers() {
+        let first = |name: &str, is_dir| numbered_names(name, is_dir).next().unwrap();
+        assert_eq!(first("a.txt", false), "a (2).txt");
+        assert_eq!(first("a (2).txt", false), "a (3).txt");
+        assert_eq!(first("záloha.tar.gz", false), "záloha (2).tar.gz");
+        assert_eq!(first("Makefile", false), "Makefile (2)");
+        assert_eq!(first(".bashrc", false), ".bashrc (2)");
+        assert_eq!(first(".tar.gz", false), ".tar (2).gz");
+        assert_eq!(first("v1.2", true), "v1.2 (2)");
+        assert_eq!(first("(1).txt", false), "(1) (2).txt");
+        assert_eq!(first("a (+1).txt", false), "a (+1) (2).txt");
+        assert_eq!(first("a (99999999999).txt", false), "a (99999999999) (2).txt");
+        assert_eq!(numbered_names("a", false).nth(9).unwrap(), "a (11)");
+    }
+
+    #[test]
+    fn keep_both() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let temp = TempDir::new().unwrap();
+            let path = |name: &str| temp.path().join(name);
+            let read = |name: &str| fs::read_to_string(path(name)).unwrap();
+            for name in ["src/a.txt", "src/dir/b.txt", "src/dir/c.txt", "dest/a.txt", "dest/a (2).txt", "dest/dir/b.txt"] {
+                fs::create_dir_all(path(name).parent().unwrap()).unwrap();
+                fs::write(path(name), name).unwrap();
+            }
+            // A file with a file next to it, the directory is merged at first.
+            let sources = ["src/a.txt", "src/dir"].map(path).to_vec();
+            let result = run(Op { kind, ..copy(sources, &path("dest")) }, |_| ConflictAction::KeepBothAll);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!((read("dest/a.txt"), read("dest/a (2).txt")), ("dest/a.txt".into(), "dest/a (2).txt".into()));
+            assert_eq!(read("dest/a (3).txt"), "src/a.txt");
+            assert_eq!((read("dest/dir/b.txt"), read("dest/dir/b (2).txt")), ("dest/dir/b.txt".into(), "src/dir/b.txt".into()));
+            assert_eq!(read("dest/dir/c.txt"), "src/dir/c.txt");
+            assert_eq!(path("src/a.txt").exists() || path("src/dir").exists(), kind == OpKind::Copy);
+
+            // The whole directory next to the other one.
+            fs::create_dir_all(path("src/dir")).unwrap();
+            fs::write(path("src/dir/d.txt"), "new").unwrap();
+            let mut asked = 0;
+            let result = run(Op { kind, ..copy(vec![path("src/dir")], &path("dest")) }, |_| {
+                asked += 1;
+                ConflictAction::KeepBoth
+            });
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!((asked, read("dest/dir (2)/d.txt")), (1, "new".into()));
+            assert!(!path("dest/dir/d.txt").exists());
+            assert_eq!(path("src/dir").exists(), kind == OpKind::Copy);
+        }
+    }
+
+    #[test]
+    fn copy_next_to_the_original() {
+        let temp = TempDir::new().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir(path("dir")).unwrap();
+        fs::write(path("dir/a.txt"), "a").unwrap();
+        fs::write(path("b.txt"), "b").unwrap();
+        for _ in 0..2 {
+            let result = run(copy(vec![path("dir"), path("b.txt")], temp.path()), |_| panic!("nothing to ask about"));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        }
+        for name in ["dir", "dir (2)", "dir (3)"] {
+            assert_eq!(fs::read_to_string(path(name).join("a.txt")).unwrap(), "a");
+        }
+        assert!(path("b (2).txt").exists() && path("b (3).txt").exists());
+        // Through a link the target is the source itself.
+        #[cfg(unix)]
+        {
+            fs::create_dir(path("links")).unwrap();
+            std::os::unix::fs::symlink(path("b.txt"), path("links/b.txt")).unwrap();
+            let result = run(copy(vec![path("b.txt")], &path("links")), |_| panic!("nothing to ask about"));
+            assert_eq!((result.errors.len(), fs::read_dir(path("links")).unwrap().count()), (1, 1));
+        }
+        // Moving there has no meaning.
+        let result = run(Op { kind: OpKind::Move, ..copy(vec![path("b.txt")], temp.path()) }, |_| panic!("nothing to ask about"));
+        assert_eq!(result.errors.len(), 1);
+        assert!(path("b.txt").exists() && !path("b (4).txt").exists());
+    }
+
+    #[test]
     fn move_merge_nested_skip_preserves_entire_top_level_source() {
         let temp = TempDir::new().unwrap();
         let source = temp.path().join("tree");
@@ -1494,7 +1657,9 @@ mod tests {
                 },
                 |_| ConflictAction::Overwrite,
             );
-            assert!(!same.errors.is_empty());
+            // A copy gets another name.
+            assert_eq!(same.errors.is_empty(), kind == OpKind::Copy);
+            assert_eq!(source.join("file (2).txt").exists(), kind == OpKind::Copy);
             assert_eq!(fs::read_to_string(source.join("file.txt")).unwrap(), "keep");
 
             let nested = run(

@@ -12,7 +12,7 @@ use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
 use crate::attrs::AttrChange;
 use crate::archive::{self, JobResult};
 use crate::model::OpError;
-use crate::ops::ConflictAction;
+use crate::ops::{self, ConflictAction};
 use crate::portable;
 
 /// What a transfer needs from the application.
@@ -39,6 +39,17 @@ impl End {
         match self {
             End::Disk(path) => End::Disk(path.join(name)),
             End::Cloud(service, place) => End::Cloud(Arc::clone(service), place.join(name)),
+        }
+    }
+
+    /// Another name in the same directory.
+    fn renamed(&self, name: &str) -> End {
+        match self {
+            End::Disk(path) => End::Disk(path.with_file_name(name)),
+            End::Cloud(service, place) => {
+                let path = super::join(super::split(&place.path).0, name);
+                End::Cloud(Arc::clone(service), Place { path, ..place.clone() })
+            }
         }
     }
 
@@ -180,22 +191,33 @@ impl Job<'_> {
         Ok(Some(existing))
     }
 
-    /// Asks whether to replace a file.
-    fn replace(&mut self, source: &End, target: &End) -> Result<bool> {
+    /// Asks what to do with a file that exists; the answer is about this one only.
+    fn replace(&mut self, source: &End, target: &End) -> Result<ConflictAction> {
         let arrived = self.arrived.contains(&target.text().to_lowercase());
         let action = match self.all {
             Some(action) if !(arrived && action == ConflictAction::OverwriteAll) => action,
             _ => self.listener.conflict(&source.text(), &target.text()),
         };
-        match action {
-            ConflictAction::Overwrite => Ok(true),
-            ConflictAction::Skip => Ok(false),
-            ConflictAction::OverwriteAll | ConflictAction::SkipAll => {
-                self.all = Some(action);
-                Ok(action == ConflictAction::OverwriteAll)
+        let one = match action {
+            ConflictAction::Overwrite | ConflictAction::Skip | ConflictAction::KeepBoth => return Ok(action),
+            ConflictAction::OverwriteAll => ConflictAction::Overwrite,
+            ConflictAction::SkipAll => ConflictAction::Skip,
+            ConflictAction::KeepBothAll => ConflictAction::KeepBoth,
+            ConflictAction::Abort => return Err(Error::Cancelled),
+        };
+        self.all = Some(action);
+        Ok(one)
+    }
+
+    /// The first unused name like `name (2).txt` next to `target`.
+    fn unused(&self, target: &End, item: &Item) -> Result<End> {
+        for name in ops::numbered_names(&item.name, item.kind == ItemKind::Directory) {
+            let other = target.renamed(&name);
+            if self.item(&other)?.is_none() {
+                return Ok(other);
             }
-            ConflictAction::Abort => Err(Error::Cancelled),
         }
+        super::other("nenašlo se volné jméno")
     }
 
     /// Two accounts may lead to the same drive. A file moved onto itself would then be lost,
@@ -271,10 +293,12 @@ impl Job<'_> {
                 return super::other("jméno není v tomto systému povolené");
             }
         }
-        let present = match (existing, target) {
+        let mut present = match (existing, target) {
             (Some(existing), _) => existing.get(&item.name),
             (None, target) => self.item(target)?.map(|item| item.kind),
         };
+        let mut target = target;
+        let another;
         let same_account = match (source, target) {
             (End::Cloud(service, from), End::Cloud(_, to)) if from.same_account(to) => Some((service, from, to)),
             _ => None,
@@ -284,7 +308,12 @@ impl Job<'_> {
             let canonical = |path: &str, follow| service.canonical(path, follow, self.cancel).map(|path| key(&path));
             let (from_key, to_key) = (canonical(&from.path, false)?, canonical(&to.path, false)?);
             if from_key == to_key {
-                return super::other("zdroj a cíl jsou stejné");
+                if self.moving {
+                    return super::other("zdroj a cíl jsou stejné");
+                }
+                // A copy next to the original.
+                another = self.unused(target, item)?;
+                return self.put(source, item, &another, None);
             }
             // An upload goes through a link, which may lead to the source.
             if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
@@ -306,6 +335,22 @@ impl Job<'_> {
                 }
             }
         }
+        if item.kind == ItemKind::File && present == Some(ItemKind::File) {
+            match self.replace(source, target)? {
+                ConflictAction::Overwrite => {}
+                ConflictAction::KeepBoth => {
+                    another = self.unused(target, item)?;
+                    target = &another;
+                    present = None;
+                }
+                _ => return Ok(false),
+            }
+        }
+        self.put(source, item, target, present)
+    }
+
+    /// The user has already agreed to replace what is `present`.
+    fn put(&mut self, source: &End, item: &Item, target: &End, present: Option<ItemKind>) -> Result<bool> {
         match (item.kind, present) {
             (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, item, target, present.is_none()),
             (ItemKind::Directory, Some(_)) => super::other("cíl existuje a není složka"),
@@ -313,9 +358,6 @@ impl Job<'_> {
             (_, Some(ItemKind::Directory | ItemKind::DirectoryLink)) => super::other("cíl je složka"),
             (ItemKind::Special, _) => super::other("tuto položku nejde kopírovat"),
             (ItemKind::File, present) => {
-                if present.is_some() && !self.replace(source, target)? {
-                    return Ok(false);
-                }
                 if self.moving && present.is_some() {
                     self.check_servers(source, item, target)?;
                 }

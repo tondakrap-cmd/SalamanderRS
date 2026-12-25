@@ -720,8 +720,25 @@ impl Test {
         assert!(result.errors.is_empty());
         assert!(down.join("moved/c.txt").exists() && !down.join("moved/sub").exists());
 
+        // Both files stay, there and here, and a copy may be next to its original.
+        fs::write(left.join("both.txt"), "one").unwrap();
+        self.ok(false, &[left.join("both.txt")], &self.cloud("/tree"));
+        fs::write(left.join("both.txt"), "two").unwrap();
+        let (result, conflicts) = self.run(false, &[left.join("both.txt")], &self.cloud("/tree"), ConflictAction::KeepBothAll);
+        assert!(result.errors.is_empty() && conflicts.len() == 1, "{:?}", result.errors);
+        assert_eq!((self.read("/tree/both.txt"), self.read("/tree/both (2).txt")), ("one".into(), "two".into()));
+        let (result, _) = self.run(false, &[self.cloud("/tree/both.txt")], &left, ConflictAction::KeepBoth);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(fs::read_to_string(left.join("both.txt")).unwrap(), "two");
+        assert_eq!(fs::read_to_string(left.join("both (2).txt")).unwrap(), "one");
+        self.ok(false, &[self.cloud("/tree/both.txt")], &self.cloud("/tree"));
+        assert_eq!(self.read("/tree/both (3).txt"), "one");
+        let before = self.names("/tree");
+        self.ok(false, &[self.cloud("/tree")], &self.cloud(""));
+        assert_eq!((self.names("/tree"), self.names("/tree (2)")), (before.clone(), before));
+
         let mut script = Script { action: ConflictAction::Abort, conflicts: Vec::new(), cancel_at: None, cancel: Arc::default() };
-        let result = transfer::delete(&self.drives, &[self.cloud("/tree"), self.cloud("/moved"), self.cloud("/small")], &cancel, &mut script);
+        let result = transfer::delete(&self.drives, &[self.cloud("/tree (2)"), self.cloud("/tree"), self.cloud("/moved"), self.cloud("/small")], &cancel, &mut script);
         assert!(result.errors.is_empty());
         assert!(self.names("/").is_empty());
         assert!(service.list("/tree", &cancel).is_err());

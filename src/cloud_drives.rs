@@ -80,6 +80,7 @@ fn entry(place: &Place, item: Item) -> FileEntry {
         link_target: item.link.map(PathBuf::from),
         name: item.name.clone().into(),
         folded_name: item.name.to_lowercase(),
+        sort_key: crate::names::sort_key(&item.name),
         ..FileEntry::simple(PathBuf::from(place.join(&item.name).text()), kind, item.size)
     }
 }

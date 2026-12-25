@@ -598,7 +598,7 @@ pub fn find(root: &Path, mask: &str, content: &str, show_hidden: bool, cancel: &
     let query = search::Query {
         root: root.to_path_buf(),
         mask: Mask::parse(mask),
-        content: content.as_bytes().to_vec(),
+        content: content.to_owned(),
         case_sensitive: false,
         include_hidden: show_hidden,
         include_dirs: content.is_empty(),
@@ -640,7 +640,7 @@ fn find_cloud(place: &Place, mask: &str, content: &str, show_hidden: bool, cance
         transfer::walk(&*service, place, show_hidden, cancel, &mut |place, item| {
             reporter.progress(Path::new(&place.text()), count as u64, 0);
             match item {
-                Ok(item) if mask.matches(&item.name) => {
+                Ok(item) if mask.finds(&item.name) => {
                     count += 1;
                     fields.extend([place.text(), cloud_kind(item).to_owned(), item.size.to_string(), optional(item.modified)]);
                 }

@@ -21,6 +21,7 @@ use crate::model::{
     format_bytes, format_modified, read_archive_directory, read_directory, quick_match, wildcard_match,
     CompareItem, DirectoryListing, EntryKind, EntryObject, FileEntry, Mask,
 };
+use crate::names::Typed;
 use crate::ops;
 use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
@@ -268,6 +269,7 @@ fn normalize_inner(path: &Path) -> PathBuf {
 
 /// What the text typed in the filter lets through. `*` and `?` stand for any characters.
 struct NameFilter {
+    typed: Typed,
     pattern: String,
     wildcard: bool,
     anywhere: bool,
@@ -281,23 +283,25 @@ impl NameFilter {
             return None;
         }
         // The same as in the masks of groups: every name, also one without a dot.
-        let text = if text == "*.*" { "*".to_owned() } else { text.to_lowercase() };
+        let typed = Typed::new(if text == "*.*" { "*" } else { text });
+        let text = typed.text.clone();
         let wildcard = text.contains(['*', '?']);
         let pattern = match (wildcard, anywhere) {
             (false, _) => text,
             (true, false) => format!("{text}*"),
             (true, true) => format!("*{text}*"),
         };
-        Some(NameFilter { pattern, wildcard, anywhere })
+        Some(NameFilter { typed, pattern, wildcard, anywhere })
     }
 
     fn matches(&self, folded_name: &str) -> bool {
+        let name = self.typed.seen(folded_name);
         if self.wildcard {
-            wildcard_match(&self.pattern, folded_name)
+            wildcard_match(&self.pattern, &name)
         } else if self.anywhere {
-            folded_name.contains(&self.pattern)
+            name.contains(&self.pattern)
         } else {
-            folded_name.starts_with(&self.pattern)
+            name.starts_with(&self.pattern)
         }
     }
 }
@@ -2377,7 +2381,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 fn compare_name_entries(left: &FileEntry, right: &FileEntry) -> Ordering {
-    left.folded_name.cmp(&right.folded_name).then_with(|| {
+    left.sort_key.cmp(&right.sort_key).then_with(|| {
         left.name
             .as_os_str()
             .as_bytes()
@@ -2576,6 +2580,10 @@ mod tests {
         // At the beginning.
         assert!(matches("zpr", false, "Zpráva.pdf"));
         assert!(!matches("rok", false, "zpráva-rok-2025.pdf"));
+        // Without diacritics also names that have them, but not the other way.
+        assert!(matches("prilis", true, "Moje Příliš.txt"));
+        assert!(matches("z*kun", false, "Žluťoučký kůň.txt"));
+        assert!(!matches("příliš", true, "prilis.txt"));
         // Wildcards in both.
         assert!(matches("rok*.pdf", true, "zpráva-rok-2025.pdf"));
         assert!(!matches("rok*.pdf", false, "zpráva-rok-2025.pdf"));

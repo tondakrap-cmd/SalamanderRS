@@ -196,7 +196,7 @@ impl Tree {
     }
 
     fn add_up(&mut self) {
-        let key = |name: &OsStr| name.to_string_lossy().to_lowercase();
+        let key = |name: &OsStr| crate::names::sort_key(&name.to_string_lossy());
         for index in (0..self.folders.len()).rev() {
             let folder = &mut self.folders[index];
             folder.partial |= folder.unread;

@@ -36,6 +36,23 @@ impl Encoding {
             Encoding::Iso8859_2 => "ISO 8859-2",
         }
     }
+
+    /// `None` when the encoding does not have the character.
+    pub fn encode(self, ch: char) -> Option<Vec<u8>> {
+        let one_byte = |table: &str, first: u8| match ch {
+            '\0'..='\x7f' => Some(vec![ch as u8]),
+            '\u{fffd}' => None,
+            _ => table.chars().position(|known| known == ch).map(|at| vec![first + at as u8]),
+        };
+        let units = |bytes: fn(u16) -> [u8; 2]| ch.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| bytes(*unit)).collect();
+        match self {
+            Encoding::Utf8 => Some(ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec()),
+            Encoding::Utf16Le => Some(units(u16::to_le_bytes)),
+            Encoding::Utf16Be => Some(units(u16::to_be_bytes)),
+            Encoding::Windows1250 => one_byte(WINDOWS_1250, 0x80),
+            Encoding::Iso8859_2 => one_byte(ISO_8859_2, 0xa0),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]

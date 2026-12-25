@@ -15,6 +15,8 @@ mod copied;
 #[cfg_attr(feature = "gui", allow(dead_code))]
 mod drive;
 mod model;
+mod names;
+mod needle;
 mod ops;
 mod portable;
 mod rename;
@@ -24,6 +26,7 @@ mod textfile;
 #[cfg(any(target_os = "android", test))]
 mod trashcan;
 mod stored;
+mod text;
 mod treemap;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]
@@ -81,8 +84,6 @@ mod sync;
 mod sync_ui;
 #[cfg(feature = "gui")]
 mod terminal;
-#[cfg(any(feature = "gui", target_os = "android", test))]
-mod text;
 #[cfg(feature = "gui")]
 mod tree;
 #[cfg(feature = "gui")]

@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.icu.text.Collator
+import android.icu.text.RuleBasedCollator
 import android.os.FileObserver
 import android.text.TextUtils
 import android.text.format.DateFormat
@@ -25,7 +27,6 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import java.io.File
-import java.text.Collator
 import java.util.Date
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
@@ -42,6 +43,8 @@ data class Settings(
 
 private fun arranged(entries: List<Entry>, settings: Settings): List<Entry> {
     val collator = Collator.getInstance()
+    // "file10" goes after "file2".
+    (collator as? RuleBasedCollator)?.numericCollation = true
     val byName = Comparator<Entry> { a, b -> collator.compare(a.name, b.name) }.thenBy { it.name }
     var order = when (settings.sort) {
         SortBy.NAME -> byName

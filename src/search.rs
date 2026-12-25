@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::Mask;
+use crate::needle::Needle;
 use crate::sys;
 
 #[derive(Clone, Debug)]
@@ -13,7 +14,8 @@ pub struct Query {
     pub root: PathBuf,
     pub mask: Mask,
     /// Content to search for; empty means name-only search.
-    pub content: Vec<u8>,
+    pub content: String,
+    /// Otherwise text without diacritics is found also with them.
     pub case_sensitive: bool,
     pub include_hidden: bool,
     pub include_dirs: bool,
@@ -27,11 +29,7 @@ pub enum FindEvent {
 
 /// Walks the tree without following symlinks. `on_event` returning false stops the search.
 pub fn search(query: &Query, cancel: &AtomicBool, mut on_event: impl FnMut(FindEvent) -> bool) {
-    let needle = if query.case_sensitive {
-        query.content.clone()
-    } else {
-        query.content.to_ascii_lowercase()
-    };
+    let needle = (!query.content.is_empty()).then(|| Needle::new(&query.content, query.case_sensitive));
     let mut buffer = vec![0u8; 256 * 1024];
     let mut stack = vec![query.root.clone()];
     let (mut found, mut errors) = (0u64, 0u64);
@@ -77,15 +75,15 @@ pub fn search(query: &Query, cancel: &AtomicBool, mut on_event: impl FnMut(FindE
             if file_type.is_dir() {
                 subdirs.push(path.clone());
             }
-            if !query.mask.matches(&name) {
+            if !query.mask.finds(&name) {
                 continue;
             }
             let matched = if file_type.is_dir() {
-                query.include_dirs && needle.is_empty()
-            } else if needle.is_empty() {
+                query.include_dirs && needle.is_none()
+            } else if needle.is_none() {
                 true
-            } else if file_type.is_file() {
-                match contains(&path, &needle, query.case_sensitive, &mut buffer, cancel) {
+            } else if let Some(needle) = needle.as_ref().filter(|_| file_type.is_file()) {
+                match contains(&path, needle, &mut buffer, cancel) {
                     Ok(found) => found,
                     Err(_) => {
                         errors += 1;
@@ -115,17 +113,12 @@ pub fn search(query: &Query, cancel: &AtomicBool, mut on_event: impl FnMut(FindE
     });
 }
 
-/// Streams the file looking for `needle` (already lower-cased when case-insensitive).
-fn contains(
-    path: &Path,
-    needle: &[u8],
-    case_sensitive: bool,
-    buffer: &mut [u8],
-    cancel: &AtomicBool,
-) -> io::Result<bool> {
+/// Streams the file looking for `needle`.
+fn contains(path: &Path, needle: &Needle, buffer: &mut [u8], cancel: &AtomicBool) -> io::Result<bool> {
     let mut file = File::open(path)?;
-    let overlap = needle.len().saturating_sub(1);
+    let overlap = needle.longest.saturating_sub(1);
     let mut window: Vec<u8> = Vec::with_capacity(buffer.len() + overlap);
+    let mut search = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
@@ -134,12 +127,8 @@ fn contains(
         if read == 0 {
             return Ok(false);
         }
-        let chunk = &mut buffer[..read];
-        if !case_sensitive {
-            chunk.make_ascii_lowercase();
-        }
-        window.extend_from_slice(chunk);
-        if window.windows(needle.len()).any(|candidate| candidate == needle) {
+        window.extend_from_slice(&buffer[..read]);
+        if search.get_or_insert_with(|| needle.for_file(&buffer[..read])).is_in(&window) {
             return Ok(true);
         }
         let keep = window.len().min(overlap);
@@ -167,7 +156,7 @@ mod tests {
         Query {
             root: root.to_path_buf(),
             mask: Mask::parse(mask),
-            content: content.as_bytes().to_vec(),
+            content: content.to_owned(),
             case_sensitive: false,
             include_hidden: false,
             include_dirs: true,
@@ -211,6 +200,24 @@ mod tests {
         let mut sensitive = query(root, "*", "needle");
         sensitive.case_sensitive = true;
         assert_eq!(run(&sensitive), vec![root.join("small.txt")]);
+    }
+
+    #[test]
+    fn czech_text_in_old_encodings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // The beginning is in the previous part of the file, the end in the next one.
+        let mut long = vec![b' '; 256 * 1024 - 5];
+        long.extend("Příliš".as_bytes());
+        fs::write(root.join("a dlouhý.txt"), &long).unwrap();
+        fs::write(root.join("b windows.txt"), b"P\xd8\xcdLI\x8a \x9elut\xfd").unwrap();
+        fs::write(root.join("c unicode.txt"), "\u{feff}příliš".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        fs::write(root.join("d jiný.txt"), "prilis").unwrap();
+        assert_eq!(run(&query(root, "*", "příliš")), ["a dlouhý.txt", "b windows.txt", "c unicode.txt"].map(|name| root.join(name)));
+        assert_eq!(run(&query(root, "*", "prilis")).len(), 4);
+        assert_eq!(run(&query(root, "*jiny*", "")), [root.join("d jiný.txt")]);
+        let sensitive = Query { case_sensitive: true, ..query(root, "*", "příliš") };
+        assert_eq!(run(&sensitive), [root.join("c unicode.txt")]);
     }
 
     #[test]

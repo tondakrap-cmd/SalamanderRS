@@ -164,37 +164,44 @@ fn cursor(panel: &Panel) -> Option<(Place, bool)> {
     entry.with_entry(|item| Some((Place::parse_cloud(&item.path)?, item.is_dir_like())))
 }
 
-/// Downloads a copy; `then` gets it with the version it had.
-fn with_copy(window: &gtk::ApplicationWindow, place: Place, then: impl FnOnce(&gtk::ApplicationWindow, PathBuf, String) + 'static) {
+/// Downloads a copy; `then` gets it with the version it had. Only what can be uploaded back is
+/// downloaded `to_edit`.
+fn with_copy(window: &gtk::ApplicationWindow, place: Place, to_edit: bool, then: impl FnOnce(&gtk::ApplicationWindow, PathBuf, String) + 'static) {
     let name = drive::split(&place.path).1;
     let text = format!("Stahuji {name}…");
     let work = move || {
         let drives = drive::global().map_err(|error| error.to_string())?;
+        if to_edit {
+            let converted = drives.service_of(&place).and_then(|service| service.is_converted(&place.path, &AtomicBool::new(false)));
+            if converted.map_err(|error| error.to_string())? {
+                return Err("tento dokument lze jen zobrazit, upravte ho na webu služby".to_owned());
+            }
+        }
         cloud_drives::download_to_temp(drives, &place)
     };
     wait::then(window, text, work, |window, result| match result {
         Ok((path, version)) => then(window, path, version),
-        Err(error) => show_error(window, &format!("Nelze stáhnout: {error}")),
+        Err(error) => show_error(window, &format!("Soubor nejde otevřít: {error}")),
     });
 }
 
 pub(super) fn cloud_activate(window: &gtk::ApplicationWindow, panel: &Panel) {
     match cursor(panel) {
         Some((place, true)) => panel.navigate(Path::new(&place.text())),
-        Some((place, false)) => with_copy(window, place, |window, path, _| open_file(window, path)),
+        Some((place, false)) => with_copy(window, place, false, |window, path, _| open_file(window, path)),
         None => {}
     }
 }
 
 pub(super) fn cloud_view(window: &gtk::ApplicationWindow, panel: &Panel) {
     if let Some((place, false)) = cursor(panel) {
-        with_copy(window, place, |window, path, _| viewer::open(window, &path));
+        with_copy(window, place, false, |window, path, _| viewer::open(window, &path));
     }
 }
 
 pub(super) fn cloud_open_external(window: &gtk::ApplicationWindow, panel: &Panel) {
     if let Some((place, false)) = cursor(panel) {
-        with_copy(window, place, |window, path, _| open_file(window, path));
+        with_copy(window, place, false, |window, path, _| open_file(window, path));
     }
 }
 
@@ -281,12 +288,8 @@ pub(super) fn cloud_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowState
         return show_error(window, "Adresář nelze upravit; použijte Enter");
     }
     let weak_state = Rc::downgrade(state);
-    with_copy(window, place.clone(), move |window, copy, version| {
+    with_copy(window, place.clone(), true, move |window, copy, version| {
         let Some(state) = weak_state.upgrade() else { return };
-        // A document of Google is only converted, the result would not replace it.
-        if copy.file_name().and_then(|name| name.to_str()) != Some(drive::split(&place.path).1) {
-            return show_error(window, "Tento soubor lze jen zobrazit, upravte ho na webu služby.");
-        }
         let Ok(monitor) = gio::File::for_path(&copy).monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) else {
             return show_error(window, "Nelze sledovat změny upravovaného souboru");
         };
@@ -517,6 +520,11 @@ pub(super) fn panel_shows_the_cloud(wait_for: fn(&str, &dyn Fn() -> bool)) {
     panel.navigate_parent();
     wait_for("parent", &|| panel.shown_names() == ["složka"]);
     assert_eq!(cursor(&panel).map(|(place, is_dir)| (place.path, is_dir)), Some(("/složka".to_owned(), true)));
+    // Also from a server, whose panel takes relative paths as its own.
+    panel.pretend_remote("test");
+    assert!(panel.remote().is_some());
+    panel.navigate(Path::new("onedrive://Práce/složka"));
+    wait_for("cloud from a server", &|| panel.cloud().is_some_and(|place| place.path == "/složka") && panel.shown_names() == ["a.txt"]);
     panel.navigate(temp.path());
     wait_for("back", &|| panel.cloud().is_none() && panel.shown_names() == ["a.txt"]);
 }

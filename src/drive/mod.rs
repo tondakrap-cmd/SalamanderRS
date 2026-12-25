@@ -325,6 +325,11 @@ pub trait Service: Send + Sync {
     fn user(&self, cancel: &AtomicBool) -> Result<String>;
     /// The same for all accounts that lead to the same drive, whatever they are called here.
     fn identity(&self, cancel: &AtomicBool) -> Result<String>;
+    /// Whether the content is only converted from a document of the service, so a file cannot
+    /// replace it.
+    fn is_converted(&self, _path: &str, _cancel: &AtomicBool) -> Result<bool> {
+        Ok(false)
+    }
     /// Whether two names that differ only in case are the same.
     fn ignores_case(&self) -> bool;
     /// The same for all paths that lead to the same item through links to directories; with

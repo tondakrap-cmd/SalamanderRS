@@ -856,6 +856,12 @@ impl Panel {
         }
     }
 
+    /// As if the panel showed a directory of a connected server.
+    #[cfg(test)]
+    pub fn pretend_remote(&self, id: &str) {
+        self.state.borrow_mut().location = Location::Remote { id: id.to_owned(), path: "/".into() };
+    }
+
     /// The directory when the panel shows an account in the cloud.
     pub fn cloud(&self) -> Option<Place> {
         match &self.state.borrow().location {
@@ -1121,7 +1127,15 @@ impl Panel {
 
         // Remote locations: internal virtual paths or typed `sftp://user@host/path`.
         let typed = requested.to_string_lossy();
-        let goal = if typed.starts_with(crate::remote::SCHEME) || self.remote().is_some() && !requested.is_absolute() {
+        // Paths to the cloud are relative for std, too, so they go first.
+        let goal = if let Some(place) = Place::parse_cloud(&candidate) {
+            if drive::global().is_err() {
+                self.stop_loading();
+                self.show_message("Cloudové účty jsou zamčené; otevřete účet v nabídce Vzdálené (Ctrl+Shift+K)");
+                return;
+            }
+            Goal::At(Location::Cloud(place))
+        } else if typed.starts_with(crate::remote::SCHEME) || self.remote().is_some() && !requested.is_absolute() {
             let remote = crate::remote::split_virtual(&candidate)
                 .filter(|(id, _)| crate::remote::conn::get(id).is_some())
                 .or_else(|| crate::remote::resolve_typed(&typed));
@@ -1131,13 +1145,6 @@ impl Panel {
                 return;
             };
             Goal::At(Location::Remote { id, path })
-        } else if let Some(place) = Place::parse_cloud(&candidate) {
-            if drive::global().is_err() {
-                self.stop_loading();
-                self.show_message("Cloudové účty jsou zamčené; otevřete účet v nabídce Vzdálené (Ctrl+Shift+K)");
-                return;
-            }
-            Goal::At(Location::Cloud(place))
         } else {
             Goal::Path(candidate)
         };

@@ -786,6 +786,8 @@ fn google_documents_and_equal_names() {
     assert_eq!(test.read("/same (2).txt"), "two");
     assert_eq!(test.read("/a_b"), "slash");
     let cancel = AtomicBool::new(false);
+    let converted = |path: &str| test.service().is_converted(path, &cancel).unwrap();
+    assert_eq!((converted("/Zpráva.docx"), converted("/same.txt")), (true, false));
     test.service().rename("/Zpráva.docx", "/Jiná.docx", &cancel).unwrap();
     assert!(test.fake.state().files.iter().any(|file| file.name == "Jiná"));
 

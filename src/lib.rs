@@ -58,9 +58,13 @@ mod cloud_drives;
 #[cfg(feature = "gui")]
 mod cloud_ui;
 #[cfg(feature = "gui")]
+mod compare_ui;
+#[cfg(feature = "gui")]
 mod config;
 #[cfg(feature = "gui")]
 mod dialogs;
+#[cfg(any(feature = "gui", test))]
+mod filediff;
 #[cfg(feature = "gui")]
 mod find;
 #[cfg(feature = "gui")]

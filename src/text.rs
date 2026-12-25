@@ -227,31 +227,27 @@ fn is_iso_8859_2(data: &[u8]) -> bool {
 
 /// Lines with the offset, 16 bytes and what they are in ASCII.
 pub fn hex_dump(data: &[u8]) -> String {
-    let mut output = String::new();
-    for (line, bytes) in data.chunks(16).enumerate() {
-        use std::fmt::Write;
+    data.chunks(16).enumerate().map(|(line, bytes)| hex_line(line as u64 * 16, bytes) + "\n").collect()
+}
 
-        let _ = write!(output, "{:08x}  ", line * 16);
-        for index in 0..16 {
-            if let Some(byte) = bytes.get(index) {
-                let _ = write!(output, "{byte:02x} ");
-            } else {
-                output.push_str("   ");
-            }
-            if index == 7 {
-                output.push(' ');
-            }
+/// One line of [`hex_dump`], without its end.
+pub fn hex_line(offset: u64, bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut output = format!("{offset:08x}  ");
+    for index in 0..16 {
+        if let Some(byte) = bytes.get(index) {
+            let _ = write!(output, "{byte:02x} ");
+        } else {
+            output.push_str("   ");
         }
-        output.push_str(" |");
-        for byte in bytes {
-            output.push(if (0x20..=0x7e).contains(byte) {
-                char::from(*byte)
-            } else {
-                '.'
-            });
+        if index == 7 {
+            output.push(' ');
         }
-        output.push_str("|\n");
     }
+    output.push_str(" |");
+    output.extend(bytes.iter().map(|byte| if (0x20..=0x7e).contains(byte) { char::from(*byte) } else { '.' }));
+    output.push('|');
     output
 }
 

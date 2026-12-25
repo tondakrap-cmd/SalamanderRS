@@ -16,6 +16,7 @@ use crate::archive;
 use crate::archive_ui;
 use crate::attrs::{self, AttrChange};
 use crate::clipboard;
+use crate::compare_ui;
 use crate::config::{Config, HOTPATH_COUNT};
 use crate::dialogs;
 use crate::find;
@@ -371,6 +372,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
             ("Odznačit skupinu…", "win.unselect-group", Some("KP_Subtract")),
             ("Invertovat výběr", "win.invert-marks", Some("KP_Multiply")),
             ("Porovnat adresáře", "win.compare", None),
+            ("Porovnat soubory", "win.compare-files", None),
             ("Synchronizovat složky…", "win.sync", None),
         ]),
     );
@@ -1202,6 +1204,7 @@ fn install_actions(
     action("select-group", &[], |window, state| begin_mark_group(window, state, true));
     action("unselect-group", &[], |window, state| begin_mark_group(window, state, false));
     action("compare", &["<Shift>F2"], compare_directories);
+    action("compare-files", &["<Shift>F3"], compare_files);
     action("sync", &["<Control>s"], begin_sync);
 
     // View.
@@ -1414,6 +1417,7 @@ Výběr
   Num + / Num − — vybrat / odznačit skupinu podle masky
   Num * — invertovat výběr   Ctrl+A / Ctrl+D — vše / nic
   Shift+F2 — porovnat adresáře (označí odlišné soubory)
+  Shift+F3 — porovnat dva soubory: dva označené, nebo soubor pod kurzorem se stejnojmenným vedle
   Ctrl+S — synchronizovat složky v panelech (i se serverem), před spuštěním ukáže rozdíly
 
 Soubory
@@ -1453,7 +1457,10 @@ Vzdálené servery (SSH/SFTP)
 
 Prohlížeč (F3)
   Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,
-  E / Shift+E další / předchozí kódování, Esc zavřít";
+  E / Shift+E další / předchozí kódování, Esc zavřít
+
+Porovnání souborů (Shift+F3)
+  Alt+↓ / Alt+↑ nebo F3 / Shift+F3 — další / předchozí rozdíl, Esc zavřít";
 
 const ARCHIVE_UNSUPPORTED: &str =
     "V archivu tato operace není podporována. Archiv lze procházet, rozbalovat (F5), \
@@ -1999,6 +2006,34 @@ fn compare_directories(window: &gtk::ApplicationWindow, state: &Rc<WindowState>)
             left.len(),
             right.len()
         ));
+    }
+}
+
+/// Two marked files, or the one under the cursor with the file of the same name in the other
+/// panel, or with the one under the cursor there.
+fn compare_files(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    let on_disk = |panel: &Panel| !panel.is_remote() && panel.archive().is_none();
+    let (active, other) = (state.active_panel(), state.other_panel());
+    let selected = active.selected_or_cursor();
+    let pair = match &selected[..] {
+        [first, second] => Some((first.clone(), second.clone())),
+        [one] if on_disk(other) => {
+            let same_name = one.file_name().map(|name| other.dir().join(name)).filter(|path| path.is_file() && path != one);
+            let found = same_name.or_else(|| match &other.selected_or_cursor()[..] {
+                [found] if found != one => Some(found.clone()),
+                _ => None,
+            });
+            // The left file belongs to the left side.
+            found.map(|found| if state.active.get() == WhichPanel::Left { (one.clone(), found) } else { (found, one.clone()) })
+        }
+        _ => None,
+    };
+    if !on_disk(active) || selected.len() == 1 && !on_disk(other) {
+        return show_error(window, "Porovnat lze jen soubory v počítači. Ze serveru, cloudu nebo archivu je nejprve zkopírujte.");
+    }
+    match pair {
+        Some((left, right)) => compare_ui::open(window, left, right),
+        None => show_error(window, "Označte dva soubory, nebo dejte kurzor na soubor, který je i v druhém panelu."),
     }
 }
 

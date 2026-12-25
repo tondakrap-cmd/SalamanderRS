@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,16 @@ pub struct OpProgress {
 pub struct OpResult {
     pub outcome: Outcome,
     pub errors: Vec<OpError>,
+    pub placed: Vec<Placed>,
+}
+
+/// An item that is whole at the destination, where nothing had been under its name. Only these
+/// can be undone.
+#[derive(Debug)]
+pub struct Placed {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub stamp: Stamp,
 }
 
 #[derive(Debug)]
@@ -79,13 +90,26 @@ pub enum OpEvent {
     Finished(OpResult),
 }
 
+pub enum Work {
+    Op(Op),
+    /// Moves items to the given paths, such as back to where they had been.
+    MoveTo(Vec<(PathBuf, PathBuf)>),
+}
+
+impl From<Op> for Work {
+    fn from(op: Op) -> Work {
+        Work::Op(op)
+    }
+}
+
 pub fn start(
-    op: Op,
+    work: impl Into<Work>,
     events: async_channel::Sender<OpEvent>,
     replies: mpsc::Receiver<ConflictAction>,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
+    let work = work.into();
     thread::spawn(move || {
         let mut last: Option<Instant> = None;
         let send = |event| {
@@ -100,7 +124,11 @@ pub fn start(
                 }
             }
         };
-        let result = execute(op, send, |conflict| ask(OpEvent::Conflict(conflict), &events, &replies, &cancel), &cancel);
+        let resolver = |conflict| ask(OpEvent::Conflict(conflict), &events, &replies, &cancel);
+        let result = match work {
+            Work::Op(op) => execute(op, send, resolver, &cancel),
+            Work::MoveTo(items) => move_to(items, send, resolver, &cancel),
+        };
         let _ = events.send_blocking(OpEvent::Finished(result));
     })
 }
@@ -152,6 +180,8 @@ struct TopState {
     had_skip: bool,
     had_error: bool,
     cancelled: bool,
+    /// Where the item is, if nothing had been there.
+    placed: Option<PathBuf>,
 }
 
 struct Engine<'a, E, R> {
@@ -179,6 +209,7 @@ struct Engine<'a, E, R> {
     /// same name. "Overwrite all" was meant for what had been there before.
     arrived: Option<HashSet<String>>,
     overwrite_arrived: bool,
+    placed: Vec<Placed>,
 }
 
 /// Names that differ only in case are one file on some disks.
@@ -191,38 +222,72 @@ where
     E: FnMut(OpEvent) -> bool,
     R: FnMut(Conflict) -> ConflictAction,
 {
-    let mut engine = Engine {
-        kind: op.kind,
-        events,
-        resolver,
-        cancel,
-        errors: Vec::new(),
-        done_files: 0,
-        done_bytes: 0,
-        total_files: 0,
-        total_bytes: 0,
-        buffer: vec![0; BUFFER_SIZE],
-        counter: 0,
-        overwrite_all: false,
-        skip_all: false,
-        keep_all: false,
-        keep_all_directories: false,
-        aborted: false,
-        disconnected: false,
-        copied: Copied::default(),
-        arrived: None,
-        overwrite_arrived: false,
-    };
-
-    engine.run_inner(op.sources, op.dest_dir)
+    let sources = op.sources.into_iter().map(|source| (source, None)).collect();
+    Engine::new(op.kind, events, resolver, cancel).run_inner(sources, op.dest_dir)
 }
 
-impl<E, R> Engine<'_, E, R>
+/// See [`Work::MoveTo`].
+pub(crate) fn move_to<E, R>(items: Vec<(PathBuf, PathBuf)>, events: E, resolver: R, cancel: &AtomicBool) -> OpResult
 where
     E: FnMut(OpEvent) -> bool,
     R: FnMut(Conflict) -> ConflictAction,
 {
-    fn run_inner(&mut self, sources: Vec<PathBuf>, dest_dir: PathBuf) -> OpResult {
+    let mut directories: Vec<(PathBuf, Vec<_>)> = Vec::new();
+    for (from, to) in items {
+        let Some(directory) = to.parent() else { continue };
+        let item = (from, to.file_name().map(OsStr::to_os_string));
+        match directories.iter_mut().find(|(other, _)| other == directory) {
+            Some((_, items)) => items.push(item),
+            None => directories.push((directory.to_path_buf(), vec![item])),
+        }
+    }
+    let mut engine = Engine::new(OpKind::Move, events, resolver, cancel);
+    let mut all = engine.result();
+    for (directory, items) in directories {
+        let result = engine.run_inner(items, directory);
+        all.outcome = result.outcome;
+        all.errors.extend(result.errors);
+        all.placed.extend(result.placed);
+        if all.outcome == Outcome::Cancelled {
+            break;
+        }
+    }
+    all
+}
+
+impl<'a, E, R> Engine<'a, E, R>
+where
+    E: FnMut(OpEvent) -> bool,
+    R: FnMut(Conflict) -> ConflictAction,
+{
+    fn new(kind: OpKind, events: E, resolver: R, cancel: &'a AtomicBool) -> Self {
+        Engine {
+            kind,
+            events,
+            resolver,
+            cancel,
+            errors: Vec::new(),
+            done_files: 0,
+            done_bytes: 0,
+            total_files: 0,
+            total_bytes: 0,
+            buffer: vec![0; BUFFER_SIZE],
+            counter: 0,
+            overwrite_all: false,
+            skip_all: false,
+            keep_all: false,
+            keep_all_directories: false,
+            aborted: false,
+            disconnected: false,
+            copied: Copied::default(),
+            arrived: None,
+            overwrite_arrived: false,
+            placed: Vec::new(),
+        }
+    }
+
+    /// Sources and possibly their new names.
+    fn run_inner(&mut self, sources: Vec<(PathBuf, Option<OsString>)>, dest_dir: PathBuf) -> OpResult {
         let dest_dir = match portable::canonicalize(&dest_dir) {
             Ok(path) if path.is_dir() => path,
             Ok(path) => {
@@ -244,11 +309,11 @@ where
         };
 
         let mut prepared = Vec::new();
-        for source in sources {
+        for (source, new_name) in sources {
             if self.is_cancelled() {
                 break;
             }
-            let Some(name) = source.file_name() else {
+            let Some(name) = new_name.as_deref().or(source.file_name()) else {
                 self.errors.push(OpError {
                     source,
                     target: None,
@@ -307,8 +372,8 @@ where
             return self.result();
         }
 
-        self.total_files = prepared.iter().map(|item| item.scan.files).sum();
-        self.total_bytes = prepared.iter().map(|item| item.scan.bytes).sum();
+        self.total_files += prepared.iter().map(|item| item.scan.files).sum::<u64>();
+        self.total_bytes += prepared.iter().map(|item| item.scan.bytes).sum::<u64>();
 
         if !self.enough_space(&prepared, &dest_dir) {
             self.aborted = true;
@@ -334,6 +399,12 @@ where
                     self.copy_item(&item.source, &item.target, None, &mut top);
                 }
                 OpKind::Move => self.move_top(&item, &mut top),
+            }
+            let whole = !top.had_skip && !top.had_error && !top.cancelled;
+            if let Some(to) = top.placed.filter(|_| whole) {
+                if let Ok(metadata) = fs::symlink_metadata(&to) {
+                    self.placed.push(Placed { from: item.source, to, stamp: Stamp::of(&metadata) });
+                }
             }
         }
         self.result()
@@ -362,6 +433,7 @@ where
                 Outcome::Completed
             },
             errors: std::mem::take(&mut self.errors),
+            placed: std::mem::take(&mut self.placed),
         }
     }
 
@@ -590,6 +662,7 @@ where
             match fs::rename(source, target) {
                 Ok(()) => {
                     self.arrive(target);
+                    top.placed = (!rename_overwrite).then(|| target.clone());
                     self.done_files = self.done_files.saturating_add(item.scan.files);
                     self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
                     self.progress(source);
@@ -622,7 +695,9 @@ where
         }
 
         if !top.had_skip && !top.had_error && !top.cancelled && !self.is_cancelled() {
-            self.errors.extend(self.copied.remove(source));
+            let left = self.copied.remove(source);
+            top.had_error |= !left.is_empty();
+            self.errors.extend(left);
         }
     }
 
@@ -696,6 +771,8 @@ where
         if done && !merge {
             self.arrive(target);
         }
+        // The last one to write it is the item at the top.
+        top.placed = (done && !merge && !overwrite).then(|| target.to_path_buf());
         if done && self.kind == OpKind::Move {
             self.copied.add(source, Stamp::of(&metadata));
         }
@@ -1697,6 +1774,52 @@ mod tests {
             fs::read_to_string(dest.join("tree/unrelated.txt")).unwrap(),
             "unrelated"
         );
+    }
+
+    #[test]
+    fn only_new_whole_items_can_be_undone() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let temp = TempDir::new().unwrap();
+            let [source, dest] = ["source", "dest"].map(|name| temp.path().join(name));
+            for path in ["source/new", "source/merged", "dest/merged"] {
+                fs::create_dir_all(temp.path().join(path)).unwrap();
+            }
+            for path in ["source/new/x", "source/merged/x", "source/over", "source/both", "source/skip", "dest/over", "dest/both", "dest/skip"] {
+                fs::write(temp.path().join(path), path).unwrap();
+            }
+            let sources = ["new", "merged", "over", "both", "skip"].map(|name| source.join(name)).to_vec();
+            let result = run(Op { kind, sources, dest_dir: dest.clone() }, |conflict| {
+                match conflict.source.file_name().unwrap().to_str().unwrap() {
+                    "both" => ConflictAction::KeepBoth,
+                    "skip" => ConflictAction::Skip,
+                    _ => ConflictAction::Overwrite,
+                }
+            });
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let dest = portable::canonicalize(&dest).unwrap();
+            let placed: Vec<_> = result.placed.iter().map(|item| (item.from.clone(), item.to.clone())).collect();
+            assert_eq!(placed, [(source.join("new"), dest.join("new")), (source.join("both"), dest.join("both (2)"))]);
+            if kind == OpKind::Copy {
+                continue;
+            }
+            // Back to two directories, one of the names is used again.
+            let other = temp.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(source.join("both"), "newer").unwrap();
+            let back = vec![(dest.join("new"), other.join("renamed")), (dest.join("both (2)"), source.join("both"))];
+            let mut asked = Vec::new();
+            let resolver = |conflict: Conflict| {
+                asked.push(conflict.target);
+                ConflictAction::KeepBoth
+            };
+            let result = move_to(back, |_| true, resolver, &no_cancel());
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(result.placed.len(), 2);
+            assert_eq!(fs::read_to_string(other.join("renamed/x")).unwrap(), "source/new/x");
+            assert_eq!(fs::read_to_string(source.join("both")).unwrap(), "newer");
+            assert_eq!(fs::read_to_string(source.join("both (2)")).unwrap(), "source/both");
+        }
     }
 
     #[test]

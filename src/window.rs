@@ -31,6 +31,8 @@ use crate::settings;
 use crate::sync;
 use crate::sync_ui;
 use crate::terminal;
+use crate::trash_ui;
+use crate::trashed;
 use crate::tree_ui::step_for_key;
 use crate::treemap_ui::Step;
 use crate::viewer;
@@ -59,6 +61,10 @@ use operation::*;
 #[path = "window_update.rs"]
 mod update_actions;
 use update_actions::*;
+
+#[path = "window_undo.rs"]
+mod undo;
+use undo::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WhichPanel {
@@ -94,8 +100,7 @@ struct WindowState {
     vault_used: Cell<std::time::Instant>,
     /// Watches on remote files being edited (F4), uploading them on save.
     remote_edits: RefCell<Vec<gio::FileMonitor>>,
-    /// The last batch rename, for undoing it; written by the worker thread.
-    last_rename: Arc<Mutex<Option<BatchRename>>>,
+    history: History,
     updates: Updates,
     filter: FilterEntry,
 }
@@ -201,7 +206,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         vault_key: RefCell::new(None),
         vault_used: Cell::new(std::time::Instant::now()),
         remote_edits: RefCell::new(Vec::new()),
-        last_rename: Arc::default(),
+        history: History::default(),
         updates: Updates::new(),
         filter: FilterEntry::new(),
     });
@@ -318,7 +323,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Přejmenovat…", "win.rename", None),
             ("Hromadně přejmenovat…", "win.batch-rename", None),
-            ("Vrátit hromadné přejmenování…", "win.undo-rename", Some("<Control>z")),
+            ("Vrátit poslední operaci…", "win.undo", Some("<Control>z")),
             ("Zobrazit", "win.view", None),
             ("Upravit", "win.edit", None),
             ("Nový soubor…", "win.new-file", None),
@@ -333,6 +338,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Přesunout do koše", "win.trash", None),
             ("Trvale smazat", "win.delete", None),
+            ("Koš…", "win.trash-bin", None),
         ]),
     );
     file_menu.append_section(
@@ -798,7 +804,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             Key::c | Key::C if ctrl => Some("clip-copy"),
             Key::x | Key::X if ctrl => Some("clip-cut"),
             Key::v | Key::V if ctrl => Some("clip-paste"),
-            Key::z | Key::Z if ctrl && !shift => Some("undo-rename"),
+            Key::z | Key::Z if ctrl && !shift => Some("undo"),
             Key::Page_Up if ctrl => Some("go-parent"),
             Key::Page_Down if ctrl => Some("activate-entry"),
             Key::Left if ctrl && !alt => {
@@ -1258,7 +1264,7 @@ fn install_actions(
             begin_batch_rename(window, state);
         }
     });
-    action("undo-rename", &[], begin_undo_rename);
+    action("undo", &[], begin_undo);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
         if panel.is_remote() {
@@ -1306,6 +1312,7 @@ fn install_actions(
     fs_action("pack", &["<Alt>F5"], begin_pack);
     action("unpack", &["<Alt>F9"], begin_unpack);
     action("trash", &["F8"], |window, state| begin_removal(window, state, false));
+    action("trash-bin", &[], open_trash);
     action("delete", &["<Shift>F8"], |window, state| begin_removal(window, state, true));
     action("properties", &["<Alt>Return"], |window, state| {
         if state.active_panel().is_remote() {
@@ -1421,10 +1428,11 @@ Výběr
   Ctrl+S — synchronizovat složky v panelech (i se serverem), před spuštěním ukáže rozdíly
 
 Soubory
-  Ctrl+M — hromadně přejmenovat označené, Ctrl+Z — vrátit hromadné přejmenování
+  Ctrl+M — hromadně přejmenovat označené
+  Ctrl+Z — vrátit poslední kopírování, přesun, přejmenování, smazání do koše, novou složku nebo soubor
   F2 přejmenovat, F3 zobrazit, F4 upravit, Shift+F4 nový soubor
   F5 kopírovat, F6 přesunout, F7 nová složka, Ctrl+Shift+F5 symlink
-  F8, Delete — do koše; Shift+F8, Shift+Delete — trvale smazat
+  F8, Delete — do koše; Shift+F8, Shift+Delete — trvale smazat; Soubor → Koš… — obnovit smazané
   Alt+Enter — vlastnosti; Ctrl+F2 — oprávnění, vlastník, časy
   Alt+Shift+Enter — spočítat obsazené místo
   Shift+Enter — otevřít v přidružené aplikaci
@@ -2231,6 +2239,7 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             // "target" already existing as the very same inode; that is allowed. Any other
             // existing target is refused so rename never silently replaces a file.
             let worker_new = new_path.clone();
+            let history = state.history.clone();
             run_path_mutation(
                 &window,
                 &state,
@@ -2242,7 +2251,9 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                         ensure_free(&worker_new)?;
                     }
                     fs::rename(&old_path, &worker_new)
-                        .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))
+                        .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))?;
+                    history.add(Done::Renamed(BatchRename { server: None, pairs: vec![(old_path, worker_new)] }));
+                    Ok(())
                 },
                 |_| {},
             );
@@ -2311,7 +2322,7 @@ fn run_batch_rename(
     batch: BatchRename,
     undo: bool,
 ) {
-    let last = Arc::clone(&state.last_rename);
+    let history = state.history.clone();
     run_job(
         window,
         state,
@@ -2340,36 +2351,10 @@ fn run_batch_rename(
             } else {
                 renamed.done
             };
-            if undo || !pairs.is_empty() {
-                *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    (!pairs.is_empty()).then_some(BatchRename { server: batch.server, pairs });
-            }
+            history.add(Done::Renamed(BatchRename { server: batch.server, pairs }));
             result
         }),
     );
-}
-
-fn begin_undo_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
-    if state.busy.get() {
-        return;
-    }
-    let (server, pairs) = {
-        let last = state.last_rename.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(last) = last.as_ref() else {
-            return state.flash("Není co vrátit");
-        };
-        let back: Vec<_> = last.pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
-        (last.server.clone(), back)
-    };
-    let dir = pairs[0].0.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-    let message = format!("Vrátit původní jména poslednímu hromadnému přejmenování?\n\nPoložek: {}\n{dir}", pairs.len());
-    let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    dialogs::confirm(window, "Vrátit hromadné přejmenování", &message, "Vrátit jména", move || {
-        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
-            run_batch_rename(&window, &state, None, "Vracím původní jména", BatchRename { server, pairs }, true);
-        }
-    });
 }
 
 /// Synchronizes the directories shown in the two panels.
@@ -2460,6 +2445,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         }
         let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         let worker_path = new_path.clone();
+        let history = state.history.clone();
         if file {
             // The editor opens only after the file really exists.
             let edited = new_path.clone();
@@ -2472,9 +2458,9 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
                 move || {
                     ensure_free(&worker_path)?;
                     let created = fs::OpenOptions::new().write(true).create_new(true).open(&worker_path);
-                    created
-                        .map(drop)
-                        .map_err(|error| format!("Vytvoření souboru selhalo {}: {error}", worker_path.to_string_lossy()))
+                    created.map_err(|error| format!("Vytvoření souboru selhalo {}: {error}", worker_path.to_string_lossy()))?;
+                    history.add(Done::Created(vec![worker_path]));
+                    Ok(())
                 },
                 move |window| edit_file(window, &edited),
             );
@@ -2495,8 +2481,11 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             PathChange::NewDir,
             move || {
                 ensure_free(&worker_path)?;
+                let created = worker_path.ancestors().take_while(|path| !path.exists()).map(Path::to_path_buf).collect();
                 fs::create_dir_all(&worker_path)
-                    .map_err(|error| format!("Vytvoření složky selhalo {}: {error}", worker_path.to_string_lossy()))
+                    .map_err(|error| format!("Vytvoření složky selhalo {}: {error}", worker_path.to_string_lossy()))?;
+                history.add(Done::Created(created));
+                Ok(())
             },
             |_| {},
         );
@@ -2721,18 +2710,52 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
             return;
         };
+        let history = state.history.clone();
         let work = move || {
             if permanent {
-                ops::delete_permanently(paths)
-            } else {
-                ops::trash_paths(paths)
+                return ops::delete_permanently(paths);
             }
+            // Their directory may be deleted as well.
+            let remembered: Vec<_> = paths.iter().map(|path| (path.clone(), trashed::remembered(path))).collect();
+            let since = trashed::now();
+            let errors = ops::trash_paths(paths);
+            let deleted = |path: &PathBuf| errors.iter().all(|error| error.source != *path);
+            let done = remembered.into_iter().filter(|(path, _)| deleted(path)).map(|(_, remembered)| remembered);
+            history.add(Done::Trashed(done.collect(), since));
+            errors
         };
         let text = if permanent { "Mažu" } else { "Přesouvám do koše" };
         run_quietly(&window, &state, &format!("{text} {what}…"), work, |window, state, errors| {
             state.left.reload();
             state.right.reload();
             dialogs::show_errors(window, &errors);
+        });
+    });
+}
+
+fn open_trash(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.busy.get() {
+        return;
+    }
+    let weak_state = Rc::downgrade(state);
+    wait::then(window, "Čtu koš…".to_owned(), trashed::list, move |window, items| {
+        let items = match items {
+            Ok(items) if items.is_empty() => return dialogs::info(window, "Koš", "Koš je prázdný."),
+            Ok(items) => items,
+            Err(error) => return show_error(window, &error),
+        };
+        let weak_window = window.downgrade();
+        trash_ui::open(window, items, move |action, items| {
+            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+            let (text, work): (_, fn(Vec<trashed::TrashItem>) -> _) = match action {
+                trash_ui::Action::Restore => ("Obnovuji z koše…", trashed::restore),
+                trash_ui::Action::Purge => ("Mažu z koše…", trashed::purge),
+            };
+            run_quietly(&window, &state, text, move || work(items), |window, state, errors| {
+                state.left.reload();
+                state.right.reload();
+                dialogs::show_errors(window, &errors);
+            });
         });
     });
 }

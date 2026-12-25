@@ -244,6 +244,16 @@ pub fn stat_entry(path: &Path) -> io::Result<FileEntry> {
     ))
 }
 
+/// A number with the right form of the word: 1 soubor, 2 soubory, 5 souborů.
+#[cfg(feature = "gui")]
+pub fn count(number: usize, one: &str, few: &str, many: &str) -> String {
+    match number {
+        1 => format!("{number} {one}"),
+        2..=4 => format!("{number} {few}"),
+        _ => format!("{number} {many}"),
+    }
+}
+
 #[derive(Debug)]
 pub struct OpError {
     pub source: PathBuf,

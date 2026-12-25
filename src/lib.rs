@@ -98,6 +98,10 @@ mod tree;
 #[cfg(feature = "gui")]
 mod tree_ui;
 #[cfg(feature = "gui")]
+mod trash_ui;
+#[cfg(feature = "gui")]
+mod trashed;
+#[cfg(feature = "gui")]
 mod treemap_ui;
 #[cfg(feature = "gui")]
 mod update;

@@ -13,6 +13,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::{
+    BatchRename, Done,
     cloud_activate, cloud_create, cloud_delete, cloud_edit, cloud_info, cloud_open_external, cloud_rename, cloud_view, CLOUD_UNSUPPORTED,
     absolute_in, edit_file, open_file, run_job, run_path_mutation, set_active_panel, show_error,
     try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
@@ -749,10 +750,14 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
         if new == old {
             return;
         }
-        let focus = remote::virtual_path(&connection.server.id, &new);
+        let id = connection.server.id.clone();
+        let focus = remote::virtual_path(&id, &new);
+        let (pair, history) = ((remote::virtual_path(&id, &old), focus.clone()), state.history.clone());
         run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
-                .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))
+                .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))?;
+            history.add(Done::Renamed(BatchRename { server: Some(id), pairs: vec![pair] }));
+            Ok(())
         }, |_| {});
     });
 }

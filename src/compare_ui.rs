@@ -14,7 +14,7 @@ use gtk::prelude::*;
 
 use crate::dialogs;
 use crate::filediff::{self, Row, RowKind};
-use crate::model::format_bytes;
+use crate::model::{count, format_bytes};
 use crate::text::{self, Decoded};
 use crate::wait;
 
@@ -49,14 +49,6 @@ enum Comparison {
     /// What to say when there is nothing to show.
     Same(String),
     Different(Difference),
-}
-
-fn count(number: usize, one: &str, few: &str, many: &str) -> String {
-    match number {
-        1 => format!("{number} {one}"),
-        2..=4 => format!("{number} {few}"),
-        _ => format!("{number} {many}"),
-    }
 }
 
 fn describe_text(decoded: &Decoded) -> String {

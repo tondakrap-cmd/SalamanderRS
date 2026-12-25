@@ -339,18 +339,21 @@ pub(super) fn run_copy_move(
         OpKind::Copy => "Kopírování",
         OpKind::Move => "Přesouvání",
     };
-    show_operation(window, state, source_panel, title, |line| {
-        drop(ops::start(op, line.events, line.replies, line.cancel, line.paused));
+    let kind = op.kind;
+    let start = |line: Line| drop(ops::start(op, line.events, line.replies, line.cancel, line.paused));
+    show_operation(window, state, source_panel, title, start, move |state, result| {
+        state.history.add_placed(kind, std::mem::take(&mut result.placed));
     });
 }
 
-/// Shows the window of an operation that `start` runs in a thread.
+/// Shows the window of an operation that `start` runs in a thread; `finished` gets the result.
 pub(super) fn show_operation(
     window: &gtk::ApplicationWindow,
     state: &Rc<WindowState>,
     source_panel: Option<Panel>,
     title: &str,
     start: impl FnOnce(Line),
+    finished: impl FnOnce(&Rc<WindowState>, &mut ops::OpResult) + 'static,
 ) {
     let (events, receiver) = async_channel::bounded(64);
     let (replies, reply_receiver) = mpsc::channel();
@@ -379,9 +382,10 @@ pub(super) fn show_operation(
                         ("Přesto _pokračovat", ConflictAction::Overwrite, None, 1, 0),
                     ],
                 ),
-                OpEvent::Finished(result) => {
+                OpEvent::Finished(mut result) => {
                     ui.finish();
                     if let Some(state) = weak_state.upgrade() {
+                        finished(&state, &mut result);
                         state.busy.set(false);
                         state.left.reload();
                         state.right.reload();

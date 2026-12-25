@@ -449,7 +449,7 @@ impl Fake {
         self.0.lock().unwrap()
     }
 
-    fn endpoints(&self) -> Endpoints {
+    pub fn endpoints(&self) -> Endpoints {
         let url = self.state().url.clone();
         Endpoints {
             microsoft_login: format!("{url}/login"),
@@ -495,8 +495,21 @@ impl Fake {
     }
 }
 
+/// The accounts of the whole test program, both signed in. One test may use each of them.
+pub fn shared() -> &'static Arc<Drives> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let fake = Fake::start();
+        let drives = fake.drives(&directory.join("accounts"));
+        Kind::CLOUD.iter().for_each(|kind| fake.sign_in(&drives, *kind));
+        super::set_global(drives);
+    });
+    super::global().unwrap()
+}
+
 /// Must not be asked.
-struct Nobody;
+pub struct Nobody;
 
 impl servers::Prompts for Nobody {
     fn ask(&self, server: &str, question: &servers::Question) -> Option<servers::Answer> {
@@ -773,6 +786,8 @@ fn google_documents_and_equal_names() {
     assert_eq!(test.read("/same (2).txt"), "two");
     assert_eq!(test.read("/a_b"), "slash");
     let cancel = AtomicBool::new(false);
+    let converted = |path: &str| test.service().is_converted(path, &cancel).unwrap();
+    assert_eq!((converted("/Zpráva.docx"), converted("/same.txt")), (true, false));
     test.service().rename("/Zpráva.docx", "/Jiná.docx", &cancel).unwrap();
     assert!(test.fake.state().files.iter().any(|file| file.name == "Jiná"));
 

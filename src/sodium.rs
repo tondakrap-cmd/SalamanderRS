@@ -155,6 +155,16 @@ impl Key {
         key
     }
 
+    /// `None` when the length is wrong.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Key> {
+        let mut key = Key::zeroed();
+        if bytes.len() != KEY_BYTES {
+            return None;
+        }
+        key.0.copy_from_slice(bytes);
+        Some(key)
+    }
+
     #[cfg(test)]
     pub fn random() -> Key {
         let mut key = Key::zeroed();
@@ -222,6 +232,11 @@ pub fn derive_key(password: &Secret, salt: &[u8], params: KdfParams) -> Result<K
     } else {
         Err("odvození klíče selhalo (nedostatek paměti?)".to_owned())
     }
+}
+
+/// Length of the nonce of [`encrypt`].
+pub fn nonce_bytes() -> usize {
+    unsafe { crypto_aead_xchacha20poly1305_ietf_npubbytes() }
 }
 
 /// Encrypts with a fresh random nonce; returns `(nonce, ciphertext)`.

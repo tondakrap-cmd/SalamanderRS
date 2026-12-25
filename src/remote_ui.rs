@@ -12,7 +12,7 @@ use crate::remote::servers::{self, AuthMethod, Server};
 use crate::sodium::Secret;
 use crate::vault;
 
-fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) -> (gtk::Window, gtk::Box) {
+pub(crate) fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -37,13 +37,13 @@ fn label(text: &str) -> gtk::Label {
     label
 }
 
-fn note(text: &str) -> gtk::Label {
+pub(crate) fn note(text: &str) -> gtk::Label {
     let label = label(text);
     label.add_css_class("dim-label");
     label
 }
 
-fn buttons(window: &gtk::Window, confirm_label: &str) -> (gtk::Box, gtk::Button, gtk::Button) {
+pub(crate) fn buttons(window: &gtk::Window, confirm_label: &str) -> (gtk::Box, gtk::Button, gtk::Button) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::End);
     let cancel = gtk::Button::with_mnemonic("_Zrušit");
@@ -82,7 +82,7 @@ fn finish<T>(callback: &Rc<RefCell<Option<Box<dyn FnOnce(Option<T>)>>>>, value: 
     }
 }
 
-fn close_on_escape(window: &gtk::Window) {
+pub(crate) fn close_on_escape(window: &gtk::Window) {
     let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
     keys.connect_key_pressed(move |_, key, _, _| {

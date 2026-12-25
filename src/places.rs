@@ -11,6 +11,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::ListBoxRow;
 
+use crate::drive::Account;
 use crate::model::format_bytes;
 use crate::portable;
 use crate::remote::servers::Server;
@@ -21,6 +22,7 @@ enum Target {
     Path(PathBuf),
     Volume(gio::Volume),
     Server(Server),
+    Cloud(Account),
 }
 
 /// What is found out about a place in the background, because the drive may be asleep, on the
@@ -137,7 +139,7 @@ fn mounted_volumes() -> (Vec<Place>, Vec<PathBuf>) {
 }
 
 /// Everything that is known at once; the drives themselves are asked later, see [`Check`].
-fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Vec<Server>) -> Vec<(String, Vec<Place>)> {
+fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Vec<Server>, accounts: Vec<Account>) -> Vec<(String, Vec<Place>)> {
     let mut sections = Vec::new();
 
     let mut basic = Vec::new();
@@ -208,6 +210,20 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
         sections.push(("Servery SSH (Ctrl+K spravuje)".to_owned(), servers));
     }
 
+    let accounts: Vec<Place> = accounts
+        .into_iter()
+        .map(|account| Place {
+            icon: "weather-overcast-symbolic",
+            label: format!("{}: {}", account.kind.label(), account.name),
+            detail: if account.user.is_empty() { account.root() } else { account.user.clone() },
+            target: Target::Cloud(account),
+            check: Check::Nothing,
+        })
+        .collect();
+    if !accounts.is_empty() {
+        sections.push(("Cloudové účty (Ctrl+Shift+K spravuje)".to_owned(), accounts));
+    }
+
     let bookmarks: Vec<Place> = gtk_bookmarks()
         .into_iter()
         .filter(|(_, path)| !seen.contains(path))
@@ -261,8 +277,10 @@ pub fn open(
     hotpaths: &[Option<PathBuf>],
     history: &[PathBuf],
     servers: Vec<Server>,
+    accounts: Vec<Account>,
     on_choose: impl Fn(PathBuf) + 'static,
     on_server: impl Fn(Server) + 'static,
+    on_account: impl Fn(Account) + 'static,
 ) {
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -295,7 +313,7 @@ pub fn open(
     let mut targets: Vec<Option<Target>> = Vec::new();
     let mut rows = Vec::new();
     let (sender, findings) = async_channel::unbounded();
-    for (title, places) in collect_places(hotpaths, history, servers) {
+    for (title, places) in collect_places(hotpaths, history, servers, accounts) {
         let header = gtk::Label::new(Some(&title));
         header.set_xalign(0.0);
         header.add_css_class("heading");
@@ -381,6 +399,10 @@ pub fn open(
             Some(Target::Server(server)) => {
                 window.close();
                 on_server(server);
+            }
+            Some(Target::Cloud(account)) => {
+                window.close();
+                on_account(account);
             }
             Some(Target::Volume(volume)) => {
                 let operation = gtk::MountOperation::new(Some(&window));

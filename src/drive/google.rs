@@ -291,6 +291,10 @@ impl Service for Google {
         self.version_of(&self.need(path, cancel)?, cancel)
     }
 
+    fn is_converted(&self, path: &str, cancel: &AtomicBool) -> Result<bool> {
+        Ok(self.need(path, cancel)?.mime.starts_with(OWN_TYPES))
+    }
+
     fn delete(&self, path: &str, version: Option<&str>, cancel: &AtomicBool) -> Result<()> {
         if path == "/" {
             return other("celé úložiště nelze smazat");

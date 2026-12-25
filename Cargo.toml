@@ -33,6 +33,7 @@ russh = { version = "0.67", default-features = false, features = [
     "ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa",
 ] }
 sha2 = "0.10"
+smb2 = "0.45"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -60,6 +61,7 @@ russh = { version = "0.67", default-features = false, features = [
 ] }
 sha2 = "0.10"
 tempfile = "3"
+smb2 = "0.45"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [package.metadata.deb]

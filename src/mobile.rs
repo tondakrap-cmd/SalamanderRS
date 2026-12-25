@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::archive::{self, ExtractRequest, JobResult, PackFormat};
 use crate::model::{self, EntryKind, FileEntry, Mask, OpError};
 use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind, Outcome};
-use crate::drive::servers::{AuthMethod, Server};
+use crate::drive::servers::{AuthMethod, Protocol, Server};
 use crate::drive::{self, transfer, Drives, ItemKind, Place};
 use crate::{portable, search, trashcan};
 
@@ -583,13 +583,14 @@ pub fn cloud_accounts() -> String {
 
 /// For each server `path of the root, id, name, host, port, user, way of signing in (auto,
 /// password, key), file with the key, first directory, offer to save the password, password
-/// stored, connected`; the last three are 0 or 1.
+/// stored, connected, protocol (sftp, smb), shared folder, domain`; those about the password and
+/// the connection are 0 or 1.
 pub fn servers() -> String {
     let servers = drive::global().map(|drives| drives.servers.all()).unwrap_or_default();
     let flag = |value: bool| u8::from(value).to_string();
     let fields = servers.into_iter().flat_map(|(server, stored, connected)| {
         [
-            format!("sftp://{}", server.display_name()),
+            format!("{}://{}", server.protocol.key(), server.display_name()),
             server.id,
             server.name,
             server.host,
@@ -601,6 +602,9 @@ pub fn servers() -> String {
             flag(server.save_password),
             flag(stored),
             flag(connected),
+            server.protocol.key().to_owned(),
+            server.share,
+            server.domain,
         ]
     });
     fields.collect::<Vec<_>>().join("\0")
@@ -608,12 +612,13 @@ pub fn servers() -> String {
 
 /// Changes a server; an empty answer means success. The arguments of `job` are
 /// `put`: id (empty for a new server), name, host, port, user, way of signing in, file with the
-/// key, first directory, offer to save the password; others: id.
+/// key, first directory, offer to save the password, protocol, shared folder, domain;
+/// others: id.
 pub fn change_server(job: &str, arguments: &[String]) -> String {
     let result = drive::global().and_then(|drives| {
         let servers = &drives.servers;
         match (job, arguments) {
-            ("put", [id, name, host, port, user, auth, identity, directory, save]) => {
+            ("put", [id, name, host, port, user, auth, identity, directory, save, protocol, share, domain]) => {
                 let (new, identity) = (Server::new(), identity.trim());
                 servers.put(Server {
                     id: if id.is_empty() { new.id } else { id.clone() },
@@ -626,6 +631,9 @@ pub fn change_server(job: &str, arguments: &[String]) -> String {
                     initial_dir: directory.trim().to_owned(),
                     options: String::new(),
                     save_password: save == "1",
+                    protocol: Protocol::parse(protocol),
+                    share: share.trim().to_owned(),
+                    domain: domain.trim().to_owned(),
                 })
             }
             ("remove", [id]) => servers.remove(id),
@@ -866,11 +874,15 @@ mod tests {
             change_server(job, &arguments.iter().map(|text| (*text).to_owned()).collect::<Vec<_>>())
         };
         assert_eq!(servers(), "");
-        assert_eq!(change("put", &["", "Domov", "localhost", "x", "me", "auto", "", "", "0"]), "Neplatný port");
-        assert_eq!(change("put", &["", " Domov ", "localhost", "1", "me", "key", "/key", "www", "1"]), "");
+        assert_eq!(change("put", &["", "Domov", "localhost", "x", "me", "auto", "", "", "0", "sftp", "", ""]), "Neplatný port");
+        assert_eq!(change("put", &["", " Domov ", "localhost", "1", "me", "key", "/key", "www", "1", "sftp", "", ""]), "");
+        assert_eq!(change("put", &["", "NAS", "nas", "445", "", "auto", "", "", "0", "smb", "data", "DOMA"]), "");
+        assert!(servers().ends_with("smb\0data\0DOMA") && servers().contains("smb://NAS"));
         let answer = servers();
         let fields: Vec<&str> = answer.split('\0').collect();
-        assert_eq!((fields[0], &fields[2..]), ("sftp://Domov", &["Domov", "localhost", "1", "me", "key", "/key", "www", "1", "0", "0"][..]));
+        assert_eq!(change("remove", &fields[16..17]), "");
+        let fields = &fields[..15];
+        assert_eq!((fields[0], &fields[2..]), ("sftp://Domov", &["Domov", "localhost", "1", "me", "key", "/key", "www", "1", "0", "0", "sftp", "", ""][..]));
         assert!(enter_server(fields[1]).ends_with('\0') && !list(Path::new("sftp://Domov"), true).starts_with('\0'));
         for job in ["disconnect", "forget-key", "forget-password", "remove"] {
             assert_eq!(change(job, &fields[1..2]), "", "{job}");

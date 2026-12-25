@@ -811,7 +811,8 @@ fn places_and_encoding() {
     assert_eq!(place("gdrive://x/../..").unwrap().text(), "gdrive://x");
     assert_eq!(place("/storage/onedrive"), None);
     assert_eq!(place("sftp://user@host:22/x"), Some(Place { kind: Kind::Sftp, account: "user@host:22".into(), path: "/x".into() }));
-    assert_eq!(place("smb://id/x"), None);
+    assert_eq!(place("smb://NAS/x"), Some(Place { kind: Kind::Smb, account: "NAS".into(), path: "/x".into() }));
+    assert_eq!(place("ftp://id/x"), None);
     assert_eq!(oauth::decode(&encode("ž +%/")), "ž +%/");
     assert_eq!(oauth::base64(b"\xfb\xff\xfe\x00"), "-__-AA");
     // RFC 7636, appendix B.

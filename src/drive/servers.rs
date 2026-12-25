@@ -1,4 +1,5 @@
-//! Servers of the user, their passwords and their known keys, for `sftp://<name>/path`.
+//! Servers of the user, their passwords and their known keys, for `sftp://<name>/path` and
+//! `smb://<name>/path`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,11 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 
-use super::sftp::Remote;
-use super::{hex, other, unhex, Error, Result, Seal};
+use super::{hex, other, sftp, smb, unhex, Error, Result, Seal, Service};
 use crate::portable::OpenOptionsExt;
 use crate::remote::servers as list;
-pub use crate::remote::servers::{AuthMethod, Server};
+pub use crate::remote::servers::{AuthMethod, Protocol, Server};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Question {
@@ -37,6 +37,16 @@ pub trait Prompts: Send + Sync {
     fn ask(&self, server: &str, question: &Question) -> Option<Answer>;
 }
 
+/// The drive of a server.
+pub trait ServerDrive: Service {
+    fn server(&self) -> &Server;
+    fn is_connected(&self) -> bool;
+    /// For good; the server may have been changed or removed.
+    fn close(&self);
+    /// Connects and returns where browsing begins.
+    fn start(&self) -> Result<String>;
+}
+
 /// `host:port`, algorithm and the key in base64.
 type KnownKey = (String, String, String);
 
@@ -46,7 +56,7 @@ struct State {
     /// Sealed, by the id of the server.
     passwords: BTreeMap<String, String>,
     known: Vec<KnownKey>,
-    remotes: Vec<Arc<Remote>>,
+    remotes: Vec<Arc<dyn ServerDrive>>,
 }
 
 pub struct Servers {
@@ -123,7 +133,7 @@ impl Servers {
     /// The servers, whether a password is stored for each and whether it is connected.
     pub fn all(&self) -> Vec<(Server, bool, bool)> {
         let state = self.state();
-        let connected = |id: &str| state.remotes.iter().any(|remote| remote.server.id == id && remote.is_connected());
+        let connected = |id: &str| state.remotes.iter().any(|remote| remote.server().id == id && remote.is_connected());
         state.servers.iter().map(|server| (server.clone(), state.passwords.contains_key(&server.id), connected(&server.id))).collect()
     }
 
@@ -134,7 +144,8 @@ impl Servers {
     /// Adds the server, or changes the one with the same id.
     pub fn put(&self, server: Server) -> Result<()> {
         server.validate().map_err(Error::Other)?;
-        if server.user.is_empty() {
+        // Without a user a shared folder is open to guests.
+        if server.user.is_empty() && server.protocol == Protocol::Sftp {
             return other("Zadejte uživatelské jméno.");
         }
         // The name is a part of paths.
@@ -150,7 +161,7 @@ impl Servers {
         let mut servers = state.servers.clone();
         let old = servers.iter().position(|known| known.id == server.id);
         // A password must not go to another server or under another name.
-        let elsewhere = old.is_some_and(|at| (host_of(&servers[at]), &servers[at].user) != (host_of(&server), &server.user));
+        let elsewhere = old.is_some_and(|at| (servers[at].protocol, host_of(&servers[at]), &servers[at].user) != (server.protocol, host_of(&server), &server.user));
         if (elsewhere || !server.save_password) && state.passwords.contains_key(&server.id) {
             let mut passwords = state.passwords.clone();
             passwords.remove(&server.id);
@@ -180,10 +191,10 @@ impl Servers {
     /// Closes the connection and forgets what was entered for it.
     pub fn disconnect(&self, id: &str) {
         let mut state = self.state();
-        let (closed, kept) = std::mem::take(&mut state.remotes).into_iter().partition(|remote| remote.server.id == id);
+        let (closed, kept) = std::mem::take(&mut state.remotes).into_iter().partition(|remote| remote.server().id == id);
         state.remotes = kept;
         drop(state);
-        let closed: Vec<Arc<Remote>> = closed;
+        let closed: Vec<Arc<dyn ServerDrive>> = closed;
         closed.iter().for_each(|remote| remote.close());
     }
 
@@ -235,22 +246,27 @@ impl Servers {
     }
 
     /// The server called `name`; connects only when it is used.
-    pub(super) fn remote(self: &Arc<Self>, name: &str) -> Result<Arc<Remote>> {
+    pub(super) fn remote(self: &Arc<Self>, protocol: Protocol, name: &str) -> Result<Arc<dyn ServerDrive>> {
         let mut state = self.state();
-        let server = state.servers.iter().find(|server| server.display_name() == name).cloned();
+        let server = state.servers.iter().find(|server| server.protocol == protocol && server.display_name() == name).cloned();
         let server = server.ok_or_else(|| Error::Other(format!("Server „{name}“ neexistuje.")))?;
-        if let Some(remote) = state.remotes.iter().find(|remote| remote.server.id == server.id) {
+        if let Some(remote) = state.remotes.iter().find(|remote| remote.server().id == server.id) {
             return Ok(Arc::clone(remote));
         }
-        let remote = Arc::new(Remote::new(Arc::downgrade(self), server));
+        let servers = Arc::downgrade(self);
+        let remote: Arc<dyn ServerDrive> = match protocol {
+            Protocol::Sftp => Arc::new(sftp::Remote::new(servers, server)),
+            Protocol::Smb => Arc::new(smb::Remote::new(servers, server)),
+        };
         state.remotes.push(Arc::clone(&remote));
         Ok(remote)
     }
 
     /// Connects and returns the path where browsing of the server begins.
     pub fn enter(self: &Arc<Self>, id: &str) -> Result<String> {
-        let name = Self::find(&self.state(), id)?.display_name();
-        let start = self.remote(&name)?.start()?;
-        Ok(format!("sftp://{name}{}", if start == "/" { "" } else { &start }))
+        let server = Self::find(&self.state(), id)?;
+        let name = server.display_name();
+        let start = self.remote(server.protocol, &name)?.start()?;
+        Ok(format!("{}://{name}{}", server.protocol.key(), if start == "/" { "" } else { &start }))
     }
 }

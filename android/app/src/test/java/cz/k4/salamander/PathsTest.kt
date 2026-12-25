@@ -22,8 +22,9 @@ class PathsTest {
     fun remotePathsAreRecognized() {
         assertTrue(isServer("sftp://me@host:22/a") && !isServer("gdrive://sftp://x") && !isServer("/sftp://x"))
         assertEquals("sftp://me@host:22", parentOf("sftp://me@host:22/a"))
+        assertTrue(isServer("smb://NAS/a") && parentOf("smb://NAS") == null)
         assertTrue(isRemote("gdrive://x") && isRemote("onedrive://x/a\nb"))
-        assertFalse(isRemote("/storage/gdrive://x") || isRemote("smb://x") || isRemote(""))
+        assertFalse(isRemote("/storage/gdrive://x") || isRemote("ftp://x") || isRemote(""))
     }
 
     @Test
@@ -37,9 +38,12 @@ class PathsTest {
     @Test
     fun serversAreParsed() {
         assertTrue(RemoteServer.parse("").isEmpty())
-        val fields = listOf("sftp://Domov", "1", "Domov", "nas", "22", "me", "key", "/k", "", "1", "0", "1")
-        val server = RemoteServer.parse((fields + fields).joinToString("\u0000"))[1]
+        val fields = listOf("sftp://Domov", "1", "Domov", "nas", "22", "me", "key", "/k", "", "1", "0", "1", "sftp", "", "")
+        val share = listOf("smb://NAS", "2", "NAS", "nas", "445", "", "auto", "", "", "0", "0", "0", "smb", "data", "DOMA")
+        val (server, disk) = RemoteServer.parse((fields + share).joinToString("\u0000"))
         assertEquals("Server: Domov", server.label)
+        assertEquals("Síťový disk: NAS", disk.label)
+        assertTrue(disk.isShare && !server.isShare && disk.share == "data" && disk.domain == "DOMA")
         assertTrue(server.savePassword && !server.hasPassword && server.connected)
     }
 

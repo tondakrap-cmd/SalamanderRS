@@ -452,6 +452,7 @@ pub fn edit_server(
             initial_dir: dir.text().trim().to_owned(),
             options: options.text().trim().to_owned(),
             save_password: save.is_active(),
+            ..server.clone()
         };
         if let Err(error) = edited.validate() {
             status.set_text(&error);

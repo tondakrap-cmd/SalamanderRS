@@ -207,6 +207,47 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// One computer may offer the same files by more protocols. A file moved onto itself would
+    /// then be lost, and the servers have nothing in common that would tell.
+    fn check_servers(&self, source: &End, item: &Item, target: &End) -> Result<()> {
+        let (End::Cloud(_, from), End::Cloud(service, to)) = (source, target) else { return Ok(()) };
+        if from.kind.protocol().is_none() || to.kind.protocol().is_none() || from.same_account(to) {
+            return Ok(());
+        }
+        match service.stat(&to.path, self.cancel)? {
+            Some(old) if (old.size, old.modified) == (item.size, item.modified) => {
+                super::other("cíl má stejnou velikost i čas a může to být týž soubor na stejném serveru; zdroj proto zůstal")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for a directory, whose copy in itself would never end: puts a directory with
+    /// an unused name into the target and looks whether it has appeared in the source.
+    fn check_overlap(&self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<()> {
+        let (End::Cloud(service, from), End::Cloud(target_service, to)) = (source, directory) else { return Ok(()) };
+        if item.kind != ItemKind::Directory || from.kind.protocol().is_none() || to.kind.protocol().is_none() || from.same_account(to) {
+            return Ok(());
+        }
+        let present = existing.and_then(|existing| existing.get(&item.name));
+        let to = if present == Some(ItemKind::Directory) { to.join(&item.name) } else { to.clone() };
+        let mut random = [0; 6];
+        getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
+        let name = format!(".salamander-check-{}", super::hex(&random));
+        let mark = to.join(&name);
+        target_service.create_directory(&mark.path, None, self.cancel)?;
+        let mut found = false;
+        let walked = walk(&**service, from, true, self.cancel, &mut |_, item| {
+            found |= item.as_ref().is_ok_and(|item| item.name == name);
+            !found
+        });
+        // Also after a cancel.
+        let removed = target_service.delete(&mark.path, None, &AtomicBool::new(false));
+        walked?;
+        removed?;
+        if found { super::other("složku nelze umístit do ní samotné") } else { Ok(()) }
+    }
+
     /// Copies or moves one item into `directory`. Returns whether all of it arrived.
     fn transfer(&mut self, source: &End, item: &Item, directory: &End, existing: Option<&Existing>) -> Result<bool> {
         self.check_cancel()?;
@@ -244,7 +285,8 @@ impl Job<'_> {
             if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
                 return super::other("zdroj a cíl jsou stejné");
             }
-            if to_key.starts_with(&format!("{from_key}/")) {
+            let is_inside = || item.kind == ItemKind::Directory && service.is_inside(&to.path, &from.path, self.cancel).unwrap_or(true);
+            if to_key.starts_with(&format!("{from_key}/")) || is_inside() {
                 return super::other("složku nelze umístit do ní samotné");
             }
             if self.moving && present.is_none() {
@@ -269,6 +311,9 @@ impl Job<'_> {
                 if present.is_some() && !self.replace(source, target)? {
                     return Ok(false);
                 }
+                if self.moving && present.is_some() {
+                    self.check_servers(source, item, target)?;
+                }
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
                 if let Some(version) = version {
@@ -281,6 +326,12 @@ impl Job<'_> {
     }
 
     fn directory(&mut self, source: &End, item: &Item, target: &End, new: bool) -> Result<bool> {
+        if let End::Cloud(service, place) = source {
+            // Moving would delete files elsewhere, and a link upwards would never end.
+            if service.is_alias(&place.path, self.moving, self.cancel)? {
+                return super::other("na serveru je to odkaz na jinou složku, nebo na ni vede odkaz vedle ní; takovou složku nejde přenést");
+            }
+        }
         if new {
             match target {
                 End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
@@ -425,6 +476,7 @@ pub fn run(
             let found = End::new(drives, path).and_then(|end| {
                 job.check_accounts(&end, &target)?;
                 let item = job.item(&end)?.ok_or_else(|| Error::Other("neexistuje".to_owned()))?;
+                job.check_overlap(&end, &item, &target, existing.as_ref())?;
                 Ok((end, item))
             });
             match found {
@@ -466,21 +518,27 @@ pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, li
     job.finish(result)
 }
 
-/// Visits everything under `directory`, hidden entries and what is in them only with `hidden`;
+/// Visits everything under `start`, hidden entries and what is in them only with `hidden`;
 /// `visit` returns false to stop.
 pub fn walk(
     service: &dyn Service,
-    directory: &Place,
+    start: &Place,
     hidden: bool,
     cancel: &AtomicBool,
     visit: &mut dyn FnMut(&Place, &Result<Item>) -> bool,
 ) -> Result<()> {
-    let mut waiting = vec![directory.clone()];
+    let mut waiting = vec![start.clone()];
     while let Some(directory) = waiting.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let items = match service.list(&directory.path, cancel) {
+        // A link upwards would never end.
+        let items = match service.is_alias(&directory.path, false, cancel) {
+            Ok(true) if directory != *start => continue,
+            Ok(_) | Err(Error::Cancelled) => service.list(&directory.path, cancel),
+            Err(error) => Err(error),
+        };
+        let items = match items {
             Ok(items) => items,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {

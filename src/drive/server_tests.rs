@@ -208,7 +208,7 @@ impl Ssh {
 
 /// Answers as told and remembers the questions.
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     answers: Mutex<VecDeque<Option<Answer>>>,
     questions: Mutex<Vec<Question>>,
 }
@@ -221,18 +221,18 @@ impl Prompts for Script {
 }
 
 impl Script {
-    fn expect(&self, answers: &[Option<(&str, bool)>]) {
+    pub(super) fn expect(&self, answers: &[Option<(&str, bool)>]) {
         assert!(self.answers.lock().unwrap().is_empty());
         self.answers.lock().unwrap().extend(answers.iter().map(|answer| answer.map(|(text, save)| Answer { text: text.into(), save })));
     }
 
-    fn asked(&self) -> Vec<Question> {
+    pub(super) fn asked(&self) -> Vec<Question> {
         assert!(self.answers.lock().unwrap().is_empty());
         std::mem::take(&mut self.questions.lock().unwrap())
     }
 }
 
-const YES: Option<(&str, bool)> = Some(("", false));
+pub(super) const YES: Option<(&str, bool)> = Some(("", false));
 
 struct World {
     ssh: Arc<Ssh>,
@@ -241,7 +241,7 @@ struct World {
     drives: Arc<Drives>,
 }
 
-fn drives(directory: &Path, script: &Arc<Script>) -> Arc<Drives> {
+pub(super) fn drives(directory: &Path, script: &Arc<Script>) -> Arc<Drives> {
     Drives::load(directory.join("accounts"), Arc::new(Curl), Arc::new(Reversed), Endpoints::default(), Arc::clone(script) as Arc<dyn Prompts>)
 }
 
@@ -290,9 +290,9 @@ impl World {
     }
 }
 
-static NO: AtomicBool = AtomicBool::new(false);
+pub(super) static NO: AtomicBool = AtomicBool::new(false);
 
-struct Overwrite;
+pub(super) struct Overwrite;
 
 impl transfer::Listener for Overwrite {
     fn progress(&mut self, _: &str, _: u64, _: u64) {}
@@ -301,11 +301,11 @@ impl transfer::Listener for Overwrite {
     }
 }
 
-fn errors(result: &JobResult) -> Vec<String> {
+pub(super) fn errors(result: &JobResult) -> Vec<String> {
     result.errors.iter().map(|error| error.error.clone()).collect()
 }
 
-fn password(again: bool, save: bool) -> Question {
+pub(super) fn password(again: bool, save: bool) -> Question {
     Question::Password { again, save }
 }
 

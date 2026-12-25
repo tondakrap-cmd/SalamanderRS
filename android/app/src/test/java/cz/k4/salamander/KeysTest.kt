@@ -2,7 +2,9 @@ package cz.k4.salamander
 
 import android.view.KeyEvent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeysTest {
@@ -33,5 +35,14 @@ class KeysTest {
         assertEquals("soubor 2", Received.safeName("..", 1))
         assertEquals("soubor 1", Received.safeName(null, 0))
         assertEquals("fotka 1.jpg", Received.safeName("fotka 1.jpg\n", 0))
+    }
+
+    @Test
+    fun ownProviderIsRecognized() {
+        assertTrue(Received.isOwn("cz.k4.salamander.files", "cz.k4.salamander"))
+        assertTrue(Received.isOwn("0@cz.k4.salamander.files", "cz.k4.salamander"))
+        assertTrue(Received.isOwn("10@0@cz.k4.salamander.files", "cz.k4.salamander"))
+        assertFalse(Received.isOwn("com.android.providers.media.documents", "cz.k4.salamander"))
+        assertFalse(Received.isOwn(null, "cz.k4.salamander"))
     }
 }

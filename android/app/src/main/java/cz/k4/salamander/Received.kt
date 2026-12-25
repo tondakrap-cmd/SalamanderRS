@@ -37,16 +37,17 @@ object Received {
         return if (safe.isEmpty() || safe == "." || safe == "..") "soubor ${index + 1}" else safe
     }
 
+    /** Whether the address leads to our own provider. Android ignores the number of a user in front of `@`. */
+    fun isOwn(authority: String?, packageName: String) =
+        authority.orEmpty().substringAfterLast('@').equals("$packageName.files", ignoreCase = true)
+
     /**
      * Another application may only send its own files. Our provider would read for it also what
      * belongs to this application, such as the stored accounts.
      */
     private fun check(context: Context, uri: Uri) {
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) throw IOException("neznámý druh adresy")
-        if (uri.authority != "${context.packageName}.files") return
-        val path = File(uri.path.orEmpty()).canonicalPath
-        val own = listOf(context.dataDir, context.cacheDir, context.filesDir).map { it.canonicalPath }
-        if (own.any { path == it || path.startsWith("$it/") }) throw IOException("soubor patří aplikaci")
+        if (isOwn(uri.authority, context.packageName)) throw IOException("soubor už je v tomto zařízení, zkopírujte ho v Salamanderovi")
     }
 
     private fun nameOf(context: Context, uri: Uri): String? = try {

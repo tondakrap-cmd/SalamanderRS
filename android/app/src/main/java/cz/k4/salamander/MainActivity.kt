@@ -1055,12 +1055,13 @@ open class MainActivity : Activity(), PanelView.Host {
                 before()
                 Core.run("copy", arrayOf(entry.path), directory.path, "", callback)
             }
-            return jobs.start("Stahování", download) { answer ->
+            jobs.start("Stahování", download) { answer ->
                 when {
                     answer.size > 1 -> toast(answer[1])
                     answer[0] == "0" -> action(join(directory.path, entry.name))
                 }
             }
+            return
         }
         if (!panel.inArchive) return action(entry.path)
         waiting.run("Rozbaluji ${entry.name}…", true, { Core.extractToTemp(entry.path).split('\u0000') }) { answer ->

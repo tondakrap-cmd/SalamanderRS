@@ -54,6 +54,9 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Fri Dec 25 2026 Salamander RS contributors - 0.14.0-1
+- Tablet layout and size map in the Android application
+
 * Fri Dec 25 2026 Salamander RS contributors - 0.13.0-1
 - OneDrive and Google Drive accounts opened in the panels
 - Shared folders (SMB), trash, viewer, editor and keyboard control in the Android application

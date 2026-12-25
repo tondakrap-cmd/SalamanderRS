@@ -27,18 +27,32 @@ class JobRunner(private val activity: Activity) {
     var running = false
         private set
 
+    /** A job runs in this or another window. */
+    val isBusy get() = busy
+
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
 
-    /** `job` runs in the background; `done` gets the fields of its answer in the UI thread. */
+    /** How the running job is cancelled. */
+    private var cancelJob: () -> Unit = {}
+
+    /**
+     * `job` runs in the background; `done` gets the fields of its answer in the UI thread. Returns
+     * false, after telling the user, when another job runs.
+     */
     fun start(
         title: String,
         job: (Core.Callback) -> String,
         cancel: () -> Unit = Core::cancel,
         message: String = "Připravuji…",
         done: (List<String>) -> Unit,
-    ) {
-        if (running) return Toast.makeText(activity, "Předchozí operace ještě běží.", Toast.LENGTH_LONG).show()
+    ): Boolean {
+        if (busy) {
+            Toast.makeText(activity, "Předchozí operace ještě běží, možná v jiném okně.", Toast.LENGTH_LONG).show()
+            return false
+        }
         running = true
+        busy = true
+        cancelJob = cancel
         directories = null
         val current = TextView(activity).apply {
             maxLines = 2
@@ -114,6 +128,7 @@ class JobRunner(private val activity: Activity) {
             }
             activity.runOnUiThread {
                 running = false
+                busy = false
                 OperationService.stop(activity)
                 if (closed) return@runOnUiThread
                 activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -122,6 +137,7 @@ class JobRunner(private val activity: Activity) {
                 done(answer)
             }
         }
+        return true
     }
 
     private fun askConflict(target: String, merge: Boolean, details: String) {
@@ -168,13 +184,18 @@ class JobRunner(private val activity: Activity) {
         thread(name = "reply") { replies.put(action) }
     }
 
+    private companion object {
+        /** The core does one job at a time for all windows; used in the UI thread. */
+        var busy = false
+    }
+
     /** The activity is going away for good; the job must not wait for an answer. */
     fun close() {
         closed = true
         dialog?.dismiss()
         dialog = null
         if (running) {
-            Core.cancel()
+            cancelJob()
             thread(name = "reply", isDaemon = true) { replies.offer(Core.ABORT, 5, java.util.concurrent.TimeUnit.SECONDS) }
         }
     }

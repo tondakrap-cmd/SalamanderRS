@@ -22,7 +22,22 @@ object Core {
     }
 
     /** `accounts` is the file with the cloud accounts; those with servers are next to it. */
-    @JvmStatic external fun init(temp: String, accounts: String): String
+    @JvmStatic private external fun init(temp: String, accounts: String): String
+
+    /** Version of the core; set by [start]. */
+    var version = ""
+        private set
+
+    /**
+     * Once for the whole process: it deletes temporary files, which another window may be using.
+     * Returns whether this was the first call.
+     */
+    fun start(temp: String, accounts: String): Boolean {
+        if (version.isNotEmpty()) return false
+        version = init(temp, accounts)
+        return true
+    }
+
     @JvmStatic external fun list(path: String, hidden: Boolean): String
     @JvmStatic external fun run(job: String, sources: Array<String>, target: String, option: String, callback: Callback): String
     @JvmStatic external fun find(root: String, mask: String, content: String, hidden: Boolean, callback: Callback): String

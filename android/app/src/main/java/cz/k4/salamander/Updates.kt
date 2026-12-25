@@ -230,7 +230,7 @@ class Updates(private val activity: Activity, version: String, private val jobs:
     fun checkWhenDue() {
         // A time in the future comes from a clock that was wrong.
         val age = System.currentTimeMillis() - preferences.getLong("checked", 0)
-        if (!automatic || checking || jobs.running || age in 0 until CHECK_INTERVAL) return
+        if (!automatic || checking || jobs.isBusy || age in 0 until CHECK_INTERVAL) return
         checking = true
         thread(name = "update") {
             // The package that installed this version, an older one or what was left of a download.

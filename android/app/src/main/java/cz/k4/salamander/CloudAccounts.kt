@@ -162,11 +162,11 @@ class CloudAccounts(
     }
 
     private fun signIn(kind: String, name: String) {
-        if (jobs.running) return toast("Předchozí operace ještě běží.")
+        if (jobs.isBusy) return toast("Předchozí operace ještě běží.")
         waiting.run("Připravuji přihlášení…", true, { Core.startSignIn(kind, name).split('\u0000') }) { (error, address) ->
             if (error.isNotEmpty()) return@run toast(error)
             // The job keeps the application running while the browser is in front of it.
-            jobs.start(
+            val started = jobs.start(
                 "Přihlášení",
                 { Core.finishSignIn() },
                 message = "Přihlaste se v prohlížeči a pak se vraťte sem.",
@@ -174,7 +174,8 @@ class CloudAccounts(
                 val account = CloudAccount.all().firstOrNull { it.kind == kind && it.name == name }
                 if (failure.isNotEmpty()) toast(failure) else account?.let { open(it.root) }
             }
-            if (!browse(address)) Core.cancel()
+            // Another window could have begun a job in the meantime, which must not be cancelled.
+            if (started && !browse(address)) Core.cancel()
         }
     }
 

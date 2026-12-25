@@ -50,6 +50,8 @@ mod archive_ui;
 #[cfg(any(feature = "gui", target_os = "android", test))]
 mod attrs;
 #[cfg(feature = "gui")]
+mod checksum;
+#[cfg(feature = "gui")]
 mod clipboard;
 #[cfg(feature = "gui")]
 mod cloud_drives;

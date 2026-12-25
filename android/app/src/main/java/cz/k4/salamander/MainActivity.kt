@@ -39,6 +39,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -1057,7 +1058,60 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
                 if (entries.any { it.isDirectory } || single == null) lines.add("Souborů: ${numbers[0]}, podsložek: ${numbers[1]}")
                 if (numbers[3] > 0) lines.add("Nečitelných: ${numbers[3]}")
             }
-            showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
+            if (single == null || single.isDirectory || isRemote(single.path)) {
+                showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
+                return@start
+            }
+            AlertDialog.Builder(this).setTitle(single.name).setMessage(lines.joinToString("\n"))
+                .setPositiveButton("Zavřít", null)
+                .setNeutralButton("Kontrolní součty") { _, _ -> checksums(File(single.path)) }
+                .show()
+        }
+    }
+
+    private fun checksums(file: File) {
+        val cancelled = AtomicBoolean()
+        val compute = { callback: Core.Callback ->
+            try {
+                val total = file.length()
+                var shown = 0L
+                val sums = file.inputStream().use { input ->
+                    Checksums.compute(input) { done ->
+                        val now = System.currentTimeMillis()
+                        if (now - shown >= 100) {
+                            shown = now
+                            callback.progress(file.path, "", done, total)
+                        }
+                        !cancelled.get()
+                    }
+                }
+                (listOf("") + sums.orEmpty()).joinToString("\u0000")
+            } catch (error: IOException) {
+                error.message ?: "Soubor nelze přečíst."
+            }
+        }
+        jobs.start("Kontrolní součty", compute, { cancelled.set(true) }) { answer ->
+            if (answer[0].isNotEmpty()) return@start showText(file.name, answer[0])
+            val sums = answer.drop(1).ifEmpty { return@start }
+            val text = TextView(this).apply {
+                text = Checksums.KINDS.zip(sums).joinToString("\n\n") { (kind, sum) -> "$kind\n$sum" }
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                setTextIsSelectable(true)
+            }
+            val verdict = TextView(this)
+            val typed = input("").apply { hint = "Porovnat se součtem z webu" }
+            typed.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(text: Editable?) {
+                    verdict.text = Checksums.verdict(text.toString(), sums)
+                }
+            })
+            AlertDialog.Builder(this).setTitle(file.name)
+                .setView(ScrollView(this).apply { addView(form(text, typed, verdict)) })
+                .setPositiveButton("Zavřít", null)
+                .show()
         }
     }
 

@@ -544,6 +544,8 @@ fn install_style() {
          .folder-tree:focus-within > row:selected .folder-tree-bar { color: @theme_selected_fg_color; }
          .folder-tree-heading { padding: 4px 8px; background-color: alpha(currentColor, 0.06); }
          .folder-tree-path { font-weight: bold; }
+         .verdict.success { color: @success_color; }
+         .verdict.error { color: @error_color; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {

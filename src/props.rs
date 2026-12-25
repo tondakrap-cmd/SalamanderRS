@@ -14,6 +14,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::attrs::{self, AttrChange, ModeChange, ModeSummary, Scope};
+use crate::checksum;
 use crate::model::{
     self, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
     FileEntry,
@@ -712,6 +713,18 @@ fn show(
     ctime_note.add_css_class("dim-label");
     times.attach(&ctime_note, 0, 3, 2, 1);
     notebook.append_page(&times, Some(&gtk::Label::with_mnemonic("Č_asy")));
+
+    // ---- Checksums ----
+    if let [entry] = &entries[..] {
+        if entry.kind == EntryKind::File {
+            let sums = checksum::page(&entry.path, entry.size);
+            sums.set_margin_top(12);
+            sums.set_margin_bottom(12);
+            sums.set_margin_start(12);
+            sums.set_margin_end(12);
+            notebook.append_page(&sums, Some(&gtk::Label::with_mnemonic("_Kontrolní součty")));
+        }
+    }
     #[cfg(not(windows))]
     let extended = examined.extended.map(|extended| build_extended_page(&notebook, &window, &entries[0], extended));
 

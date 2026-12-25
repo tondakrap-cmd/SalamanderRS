@@ -306,11 +306,6 @@ impl OperationUi {
         let window = question.window.clone();
         *self.question.borrow_mut() = Some(question);
         window.present();
-        if let Some(first) = buttons.child_at(0, 0) {
-            first.grab_focus();
-        }
-        // Focusing the text would select all of it.
-        message.select_region(0, 0);
     }
 
     fn close_question(&self) {

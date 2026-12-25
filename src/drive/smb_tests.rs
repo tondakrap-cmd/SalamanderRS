@@ -292,3 +292,29 @@ fn links_on_the_server_do_not_lead_out_of_a_tree() {
     service.delete("/plain", None, &NO).unwrap();
     assert!(!share.join("plain").exists());
 }
+
+#[test]
+fn directory_does_not_get_into_itself_through_a_link() {
+    let Some(samba) = Samba::connected() else { return };
+    let share = samba.share();
+    fs::create_dir_all(share.join("src/sub/deep/src")).unwrap();
+    fs::write(share.join("src/a.txt"), "alpha").unwrap();
+    symlink("src/sub", share.join("alias")).unwrap();
+    symlink("..", share.join("src/up")).unwrap();
+    for target in ["alias", "alias/deep"] {
+        for moving in [false, true] {
+            let errors = samba.run(moving, "smb://NAS/src".into(), &Path::new("smb://NAS").join(target));
+            assert_eq!(errors.len(), 1, "{target}: {errors:?}");
+            assert!(errors[0].contains("do ní samotné"), "{errors:?}");
+            assert_eq!(fs::read_to_string(share.join("src/a.txt")).unwrap(), "alpha");
+            assert_eq!(fs::read_dir(share.join("src/sub")).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(share.join("src/sub/deep/src")).unwrap().count(), 0);
+        }
+    }
+    // A link elsewhere is a target like any other.
+    fs::create_dir_all(share.join("other/sub")).unwrap();
+    fs::create_dir(share.join("plain")).unwrap();
+    symlink("other/sub", share.join("away")).unwrap();
+    assert_eq!(samba.run(false, "smb://NAS/plain".into(), Path::new("smb://NAS/away")), Vec::<String>::new());
+    assert!(share.join("other/sub/plain").is_dir());
+}

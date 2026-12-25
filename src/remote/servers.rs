@@ -155,12 +155,16 @@ impl Server {
             return Err("Zadejte adresu serveru".to_owned());
         }
         plain(&self.host, "Adresa serveru")?;
-        plain(&self.user, "Uživatelské jméno")?;
+        // Names of accounts on Windows may have spaces and never get to a command line.
+        if self.protocol != Protocol::Smb {
+            plain(&self.user, "Uživatelské jméno")?;
+        }
         if self.port == 0 {
             return Err("Neplatný port".to_owned());
         }
         for (value, what) in [
             (self.name.as_str(), "Název"),
+            (self.user.as_str(), "Uživatelské jméno"),
             (self.initial_dir.as_str(), "Počáteční adresář"),
             (self.options.as_str(), "Volby SSH"),
             (self.share.as_str(), "Sdílená složka"),
@@ -299,6 +303,10 @@ mod tests {
         let c = Server { protocol: Protocol::Smb, host: "nas".to_owned(), port: 445, share: "Fotky 2026".to_owned(), domain: "DOMA".to_owned(), ..Server::new() };
         assert!(c.label().ends_with("nas") && c.validate().is_ok());
         assert!(Server { share: "a/b".to_owned(), ..c.clone() }.validate().is_err());
+        let c = Server { user: "Jan Novák".to_owned(), ..c };
+        assert!(c.validate().is_ok());
+        assert!(Server { protocol: Protocol::Sftp, ..c.clone() }.validate().is_err());
+        assert!(Server { user: "a\nshare=b".to_owned(), ..c.clone() }.validate().is_err());
         let servers = vec![a.clone(), b.clone(), c];
         assert_eq!(parse(&serialize(&servers)), servers);
         assert_eq!(a.label(), "admin@example.com:2222");

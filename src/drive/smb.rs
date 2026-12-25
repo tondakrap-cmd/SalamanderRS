@@ -1,5 +1,6 @@
 //! A shared folder of Windows or a NAS (SMB 2 and 3) as a drive.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -135,6 +136,38 @@ fn number(entries: &[DirectoryEntry], name: &str) -> Option<u64> {
     entries.iter().find(|entry| entry.name == name)?.index_number
 }
 
+/// The numbers of the directory `path` and of the one that is really above it.
+async fn numbers(tree: &Tree, connection: &mut Connection, path: &str) -> Answer<(Option<u64>, Option<u64>)> {
+    let options = ListOptions::new().index_numbers(true);
+    let mut reader = tree.open_directory_reader_with(connection.clone(), path, options).await?;
+    // Both `.` and `..` come first.
+    let entries = reader.next_batch().await?.unwrap_or_default();
+    Ok((number(&entries, "."), number(&entries, "..")))
+}
+
+/// Whether the directory with number `wanted` is somewhere under `directory`.
+async fn contains(tree: &Tree, connection: &mut Connection, directory: &str, wanted: u64, cancel: &AtomicBool) -> Answer<bool> {
+    let (mut waiting, mut seen) = (vec![directory.to_owned()], HashSet::new());
+    while let Some(path) = waiting.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(smb2::Error::Cancelled);
+        }
+        for entry in tree.list_directory_with(connection, &path, ListOptions::new().index_numbers(true)).await? {
+            if !entry.is_directory || entry.name == "." || entry.name == ".." || !is_safe_name(&entry.name) {
+                continue;
+            }
+            if entry.index_number == Some(wanted) {
+                return Ok(true);
+            }
+            // Links could go round in circles.
+            if entry.index_number.is_some_and(|number| seen.insert(number)) {
+                waiting.push(join(&path, &entry.name));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Samba shows a link on its side as the directory it leads to. Such a directory does not have
 /// `parent` above it, or there is another one like it beside, which is looked for with `beside`.
 /// The latter cannot tell which of them is the link.
@@ -144,14 +177,11 @@ async fn is_alias(tree: &Tree, connection: &mut Connection, path: &str, beside: 
     }
     let (parent, options) = (path.rsplit_once('/').map_or("", |(parent, _)| parent), ListOptions::new().index_numbers(true));
     let above = tree.stat_with_identity(connection, parent).await?.1.map(|identity| identity.index_number);
-    let mut reader = tree.open_directory_reader_with(connection.clone(), path, options.clone()).await?;
-    // Both `.` and `..` come first.
-    let entries = reader.next_batch().await?.unwrap_or_default();
-    drop(reader);
-    if differs(above, number(&entries, "..")) {
+    let (own, real) = numbers(tree, connection, path).await?;
+    if differs(above, real) {
         return Ok(true);
     }
-    let Some(own) = number(&entries, ".").filter(|_| beside) else { return Ok(false) };
+    let Some(own) = own.filter(|_| beside) else { return Ok(false) };
     let siblings = tree.list_directory_with(connection, parent, options).await?;
     Ok(siblings.iter().filter(|entry| entry.name != "." && entry.name != ".." && entry.index_number == Some(own)).count() > 1)
 }
@@ -614,15 +644,26 @@ impl Service for Remote {
     fn is_inside(&self, path: &str, directory: &str, cancel: &AtomicBool) -> Result<bool> {
         Ok(self.read(cancel, |mut connection, tree| async move {
             let (_, wanted) = tree.stat_with_identity(&mut connection, inner(directory)).await?;
-            let mut path = path;
+            let (mut path, mut nearest, mut through_alias) = (path, None, false);
             while wanted.is_some() && path != "/" {
                 match tree.stat_with_identity(&mut connection, inner(path)).await {
                     Ok((_, found)) if found == wanted => return Ok(true),
+                    Ok((info, _)) if info.is_directory => {
+                        if nearest.is_none() {
+                            nearest = numbers(&tree, &mut connection, inner(path)).await?.0;
+                        }
+                        through_alias |= info.is_link() || is_alias(&tree, &mut connection, inner(path), false).await?;
+                    }
                     Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-                    _ => path = split(path).0,
+                    _ => {}
                 }
+                path = split(path).0;
             }
-            Ok(false)
+            // The directories above the path are not the real ones then.
+            match nearest {
+                Some(nearest) if through_alias => contains(&tree, &mut connection, inner(directory), nearest, cancel).await,
+                _ => Ok(false),
+            }
         })?)
     }
 }

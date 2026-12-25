@@ -385,7 +385,7 @@ impl Job<'_> {
     /// Reports the progress of one file.
     fn control<R>(&mut self, name: &str, total: u64, body: impl FnOnce(&mut Control) -> R) -> R {
         let listener = &mut *self.listener;
-        body(&mut Control { cancel: self.cancel, progress: &mut |done| listener.progress(name, done, total) })
+        body(&mut Control { cancel: self.cancel, expected: "", progress: &mut |done| listener.progress(name, done, total) })
     }
 
     fn file(&mut self, source: &End, item: &Item, target: &End, replace: bool) -> Result<()> {

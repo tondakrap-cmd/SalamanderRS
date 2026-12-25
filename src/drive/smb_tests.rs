@@ -232,7 +232,7 @@ fn cancelled_upload_leaves_nothing_and_connection_recovers() {
     fs::write(share.join("old"), "old").unwrap();
     let cancel = AtomicBool::new(false);
     let mut progress = |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut control = Control { cancel: &cancel, progress: &mut progress };
+    let mut control = Control { cancel: &cancel, expected: "", progress: &mut progress };
     assert_eq!(service.upload(&source, "/old", true, None, &mut control), Err(Error::Cancelled));
     assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(share.join("old")).unwrap(), "old");
@@ -347,4 +347,26 @@ fn directory_does_not_get_into_itself_through_another_share() {
     assert_eq!(samba.run(true, "smb://NAS/free".into(), Path::new("smb://Nested")), Vec::<String>::new());
     assert!(share.join("src/sub/free/pod").is_dir() && !share.join("free").exists());
     assert_eq!(fs::read_dir(share.join("src/sub")).unwrap().count(), 2);
+}
+
+#[test]
+fn upload_does_not_replace_a_newer_file() {
+    let Some(samba) = Samba::connected() else { return };
+    let (service, share, local) = (samba.service(), samba.share(), samba.local());
+    let source = local.join("source");
+    fs::write(&source, "mine").unwrap();
+    fs::write(share.join("a.txt"), "old").unwrap();
+    let path = share.join("a.txt");
+    let remote = "/a.txt";
+    let expected = service.version(remote, &NO).unwrap();
+    // Somebody else changes it during the transfer.
+    let mut progress = |_| fs::write(&path, "somebody else's").unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut progress };
+    assert_eq!(service.upload(&source, remote, true, None, &mut control), Err(Error::Other(crate::drive::VERSION_CHANGED.to_owned())));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "somebody else's");
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
+    let expected = service.version(remote, &NO).unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
+    service.upload(&source, remote, true, None, &mut control).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 }

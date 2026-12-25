@@ -434,7 +434,7 @@ fn save_cloud(
     let total = fs::metadata(source).map_or(0, |metadata| metadata.len());
     let name = target.text();
     let mut progress = |done| Reporter::progress(reporter, Path::new(&name), done, total);
-    service.upload(source, &target.path, true, None, &mut drive::Control { cancel, progress: &mut progress })
+    service.upload(source, &target.path, true, None, &mut drive::Control { cancel, expected, progress: &mut progress })
 }
 
 /// `error, version` of a file, for `save` and [`save_text`].
@@ -453,8 +453,8 @@ pub fn version(path: &Path) -> String {
 }
 
 /// `error, form, size, shown bytes, content` of a local file, see [`textfile::view`].
-pub fn view(path: &Path, form: &str) -> String {
-    match textfile::view(path, form) {
+pub fn view(path: &Path, form: &str, end: bool) -> String {
+    match textfile::view(path, form, end) {
         Ok(view) => ["", view.form, &view.size.to_string(), &view.shown.to_string(), &view.content].join("\0"),
         Err(error) => format!("{error}\0\0\0\0"),
     }
@@ -524,7 +524,7 @@ fn create_cloud(place: &Place, directory: bool) -> String {
         let temporary = archive::private_temp_dir().map_err(drive::Error::Other)?;
         let empty = temporary.join("data");
         let created = fs::File::create(&empty).map_err(|error| drive::Error::Other(error.to_string())).and_then(|_| {
-            let mut control = drive::Control { cancel, progress: &mut |_| {} };
+            let mut control = drive::Control { cancel, expected: "", progress: &mut |_| {} };
             service.upload(&empty, &place.path, false, None, &mut control)
         });
         let _ = fs::remove_dir_all(&temporary);
@@ -998,7 +998,7 @@ mod tests {
         let (copy, remote) = (temp.path().join("a.txt"), root.join("a.txt"));
         let first = version(&remote);
         assert!(first.starts_with('\0'), "{first:?}");
-        assert!(view(&copy, "").ends_with("\0alpha"));
+        assert!(view(&copy, "", false).ends_with("\0alpha"));
         let opened = open_text(&copy);
         let opened: Vec<&str> = opened.split('\0').collect();
         assert_eq!((opened[0], opened[3]), ("", "alpha"));

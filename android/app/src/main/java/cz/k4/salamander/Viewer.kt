@@ -33,9 +33,9 @@ class FileText(
     companion object {
         const val HEX = "hex"
 
-        /** An empty form recognizes it. Not for the UI thread. */
-        fun read(path: String, form: String): FileText {
-            val fields = Core.view(path, form).split('\u0000')
+        /** An empty form recognizes it; `end` reads the end instead. Not for the UI thread. */
+        fun read(path: String, form: String, end: Boolean = false): FileText {
+            val fields = Core.view(path, form, end).split('\u0000')
             return FileText(fields[0], fields[1], fields[2].toLongOrNull() ?: 0, fields[3].toLongOrNull() ?: 0, linesOf(fields[4]))
         }
 
@@ -153,7 +153,7 @@ class Viewer(activity: Activity, private val waiting: Waiting, private val path:
     }
 
     /** Reads the file first, so that an error does not open an empty window. */
-    fun open(form: String = "") = waiting.run("Otevírám ${nameOf(path)}…", true, { FileText.read(path, form) }) { read ->
+    fun open(form: String = "") = waiting.run("Otevírám ${nameOf(path)}…", true, { FileText.read(path, form, end) }) { read ->
         if (read.error.isNotEmpty()) {
             Toast.makeText(activity, "${nameOf(path)}: ${read.error}", Toast.LENGTH_LONG).show()
             return@run
@@ -162,7 +162,7 @@ class Viewer(activity: Activity, private val waiting: Waiting, private val path:
         lines.show(read)
         if (end) lines.setSelection(read.lines.size - 1)
         val size = Formatter.formatFileSize(activity, read.size)
-        val part = if (read.shown < read.size) ", zobrazen jen začátek (${Formatter.formatFileSize(activity, read.shown)})" else ""
+        val part = if (read.shown < read.size) ", zobrazen jen ${if (end) "konec" else "začátek"} (${Formatter.formatFileSize(activity, read.shown)})" else ""
         status.text = "${if (read.isHex) "Hexadecimálně" else read.form}, $size$part"
         show()
     }

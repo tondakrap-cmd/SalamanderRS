@@ -1,5 +1,6 @@
 //! A server with SFTP as a drive.
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::servers::{Server, ServerDrive, Servers};
 use super::ssh::{self, Channel, Secrets, Session};
-use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
+use super::{join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED, VERSION_CHANGED};
 use crate::remote::log::log;
 use crate::remote::sftp::{
     Attrs, Sftp, SftpError, OPEN_CREATE, OPEN_EXCLUSIVE, OPEN_WRITE, STATUS_FAILURE, STATUS_NO_SUCH_FILE, STATUS_PERMISSION_DENIED,
@@ -270,6 +271,12 @@ fn put_in_place(sftp: &mut Sftp, part: &Path, target: &Path, replace: bool) -> A
     Ok(())
 }
 
+fn version(sftp: &mut Sftp, path: &str) -> Answer<String> {
+    let own = sftp.lstat(Path::new(path))?;
+    let target = if own.is_symlink() { stamp(&sftp.stat(Path::new(path))?) } else { String::new() };
+    Ok(format!("{} {target}", stamp(&own)))
+}
+
 impl Service for Remote {
     fn list(&self, directory: &str, cancel: &AtomicBool) -> Result<Vec<Item>> {
         check(directory)?;
@@ -328,7 +335,8 @@ impl Service for Remote {
         let mut random = [0; 6];
         getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
         let part_name = format!(".salamander-part-{}", super::hex(&random));
-        self.change("UPLOAD", path, control.cancel, |sftp| {
+        let stale = Cell::new(false);
+        let result = self.change("UPLOAD", path, control.cancel, |sftp| {
             let old = sftp.try_lstat(Path::new(path))?;
             if old.is_some() && !replace {
                 return Err(failure("cíl již existuje"));
@@ -372,6 +380,10 @@ impl Service for Remote {
                 if let Some(modified) = modified.and_then(|time| u32::try_from(time.as_secs()).ok()) {
                     let _ = sftp.setstat(&part, &Attrs { atime: Some(modified), mtime: Some(modified), ..Attrs::default() });
                 }
+                if !control.expected.is_empty() && version(sftp, path)? != control.expected {
+                    stale.set(true);
+                    return Err(failure(CHANGED));
+                }
                 put_in_place(sftp, &part, &target, old.is_some())
             };
             let result = send();
@@ -380,7 +392,8 @@ impl Service for Remote {
                 let _ = sftp.remove(&part);
             }
             result
-        })
+        });
+        if stale.get() { other(VERSION_CHANGED) } else { result }
     }
 
     fn create_directory(&self, path: &str, mode: Option<u32>, cancel: &AtomicBool) -> Result<()> {
@@ -400,11 +413,7 @@ impl Service for Remote {
 
     fn version(&self, path: &str, cancel: &AtomicBool) -> Result<String> {
         check(path)?;
-        self.run(true, cancel, |sftp| {
-            let own = sftp.lstat(Path::new(path))?;
-            let target = if own.is_symlink() { stamp(&sftp.stat(Path::new(path))?) } else { String::new() };
-            Ok(format!("{} {target}", stamp(&own)))
-        })
+        self.run(true, cancel, |sftp| version(sftp, path))
     }
 
     /// There is no trash, everything is deleted for good.

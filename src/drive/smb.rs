@@ -14,7 +14,7 @@ use smb2::{ClientConfig, DirectoryEntry, ErrorKind, FileInfo, FileTimes, ListOpt
 
 use super::servers::{Question, Server, ServerDrive, Servers};
 use super::ssh::runtime;
-use super::{NO_MODE, join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED};
+use super::{NO_MODE, join, other, split, Control, Error, Item, ItemKind, Result, Service, CHANGED, RENAME_FAILED, VERSION_CHANGED};
 use crate::remote::log::log;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -517,8 +517,8 @@ impl Service for Remote {
         getrandom::fill(&mut random).map_err(|error| Error::Other(error.to_string()))?;
         let part = join(split(path).0, &format!(".salamander-part-{}", super::hex(&random)));
         let part = part.as_str();
-        let (cancel, progress) = (control.cancel, Mutex::new(&mut *control.progress));
-        let progress = &progress;
+        let (cancel, expected, progress) = (control.cancel, control.expected, Mutex::new(&mut *control.progress));
+        let (progress, stale) = (&progress, &AtomicBool::new(false));
         let result = self.change("UPLOAD", path, cancel, |mut connection, tree| async move {
             let metadata = fs::metadata(source).map_err(local)?;
             let mut file = File::open(source).map_err(local)?;
@@ -546,11 +546,18 @@ impl Service for Remote {
             if stored != sent || sent != metadata.len() || fs::metadata(source).map_err(local)?.len() != sent {
                 return Err(failure("soubor se během nahrávání změnil"));
             }
+            if !expected.is_empty() && version(&tree, &mut connection, inner(path)).await? != expected {
+                stale.store(true, Ordering::Relaxed);
+                return Err(failure(CHANGED));
+            }
             let options = RenameOptions::new().replace_if_exists(replace);
             tree.rename_with(&mut connection, inner(part), inner(path), options).await
         });
         if result.is_err() {
             self.remove_part(part);
+        }
+        if stale.load(Ordering::Relaxed) {
+            return other(VERSION_CHANGED);
         }
         Ok(result?)
     }

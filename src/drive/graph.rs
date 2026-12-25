@@ -100,6 +100,7 @@ impl Service for Graph {
         let times = modified.map(|time| json!({ "lastModifiedDateTime": time }));
         if size == 0 {
             // An upload session cannot send an empty file.
+            control.check(self, path)?;
             let url = format!("{}?@microsoft.graph.conflictBehavior={behavior}", self.url(path, "content"));
             let request = Request { body: Some(b""), ..Request::new("PUT", url) };
             self.session.json(request, control.cancel)?;
@@ -116,7 +117,7 @@ impl Service for Graph {
         let Some(url) = created["uploadUrl"].as_str() else { return other("služba poslala nečekanou odpověď") };
         // The file appears only when it is complete. The address carries its own permission
         // and must not get the token.
-        let sent = send_parts(source, size, PART, control, |data, offset, cancel| {
+        let sent = send_parts(source, size, PART, control, |control| control.check(self, path), |data, offset, cancel| {
             let mut request = Request::new("PUT", url);
             request.headers.push(("Content-Range", format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1)));
             let response = self.session.send(Request { body: Some(data), ..request }, false, None, cancel, &mut |_| {})?;

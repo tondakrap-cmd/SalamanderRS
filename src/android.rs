@@ -393,8 +393,8 @@ extern "system" fn Java_cz_k4_salamander_Core_version<'l>(env: JNIEnv<'l>, _: JC
 }
 
 #[no_mangle]
-extern "system" fn Java_cz_k4_salamander_Core_view<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>, form: JString<'l>) -> jstring {
-    respond(env, |env| Ok(mobile::view(Path::new(&string(env, &path)?), &string(env, &form)?)))
+extern "system" fn Java_cz_k4_salamander_Core_view<'l>(env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>, form: JString<'l>, end: jboolean) -> jstring {
+    respond(env, |env| Ok(mobile::view(Path::new(&string(env, &path)?), &string(env, &form)?, end != 0)))
 }
 
 #[no_mangle]

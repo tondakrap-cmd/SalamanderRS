@@ -64,6 +64,8 @@ fn other<T>(message: &str) -> Result<T> {
 const RENAME_FAILED: u16 = 4;
 
 /// Why something was not deleted after it had been moved.
+/// The error when a file to replace is not what it was; the application then asks.
+pub const VERSION_CHANGED: &str = "changed";
 const CHANGED: &str = "zdroj se během přesunu změnil, proto zůstal na místě";
 
 fn now() -> i64 {
@@ -265,8 +267,21 @@ pub struct Item {
 /// What a transfer reports to and is stopped by.
 pub struct Control<'a> {
     pub cancel: &'a AtomicBool,
+    /// An upload replaces only a file with this version, otherwise it fails with
+    /// [`VERSION_CHANGED`]. Empty for any.
+    pub expected: &'a str,
     /// Gets the number of transferred bytes of the current file.
     pub progress: &'a mut dyn FnMut(u64),
+}
+
+impl Control<'_> {
+    /// Compares the version just before a file is replaced.
+    fn check(&self, service: &dyn Service, path: &str) -> Result<()> {
+        if !self.expected.is_empty() && service.version(path, self.cancel)? != self.expected {
+            return other(VERSION_CHANGED);
+        }
+        Ok(())
+    }
 }
 
 /// A drive seen as a file system with absolute paths.
@@ -635,12 +650,14 @@ enum Stored {
 }
 
 /// Reads parts of `source` of the announced `size` and passes them to `send` with their offset.
-/// Succeeds only when the service confirms that it has the complete file.
+/// Succeeds only when the service confirms that it has the complete file. The last part, which
+/// changes the file on the service, goes only after `check`.
 fn send_parts(
     source: &Path,
     size: u64,
     part: usize,
     control: &mut Control,
+    check: impl Fn(&Control) -> Result<()>,
     mut send: impl FnMut(&[u8], u64, &AtomicBool) -> Result<Stored>,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
@@ -657,6 +674,9 @@ fn send_parts(
             return other("soubor se během nahrávání změnil");
         }
         let end = offset + wanted;
+        if end == size {
+            check(control)?;
+        }
         match send(&buffer, offset, control.cancel)? {
             Stored::Complete if end == size => {
                 (control.progress)(size);

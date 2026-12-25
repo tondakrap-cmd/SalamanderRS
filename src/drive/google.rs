@@ -254,13 +254,13 @@ impl Service for Google {
             check(&response).map(|()| Stored::Complete)
         };
         let sent = if size == 0 {
-            match send(b"", "bytes */0".to_owned(), control.cancel) {
+            match control.check(self, path).and_then(|()| send(b"", "bytes */0".to_owned(), control.cancel)) {
                 Ok(Stored::Part(_)) => other("služba nepotvrdila přijetí celého souboru"),
                 Ok(Stored::Complete) => Ok(()),
                 Err(error) => Err(error),
             }
         } else {
-            send_parts(source, size, PART, control, |data, offset, cancel| {
+            send_parts(source, size, PART, control, |control| control.check(self, path), |data, offset, cancel| {
                 send(data, format!("bytes {offset}-{}/{size}", offset + data.len() as u64 - 1), cancel)
             })
         };

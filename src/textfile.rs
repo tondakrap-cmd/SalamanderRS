@@ -1,7 +1,7 @@
 //! What the viewer and the editor of the Android application read and write.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::text::{self, Encoding};
@@ -12,7 +12,7 @@ const HEX_LIMIT: usize = 256 * 1024;
 pub const EDIT_LIMIT: u64 = 1024 * 1024;
 
 /// The file is not what it was when it was opened.
-pub const CHANGED: &str = "changed";
+pub const CHANGED: &str = crate::drive::VERSION_CHANGED;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -29,17 +29,24 @@ pub struct View {
     pub content: String,
 }
 
-/// Reads the beginning of a file; `form` as in [`View`], empty to recognize it.
-pub fn view(path: &Path, form: &str) -> Result<View> {
+/// Reads the beginning of a file, or its `end` from the start of a line; `form` as in [`View`],
+/// empty to recognize it.
+pub fn view(path: &Path, form: &str, end: bool) -> Result<View> {
     let metadata = fs::metadata(path).map_err(message)?;
     if !metadata.is_file() {
         return Err("není to běžný soubor".to_owned());
     }
     let mut data = Vec::new();
     let limit = if form == "hex" { HEX_LIMIT } else { VIEW_LIMIT };
-    File::open(path).and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut data)).map_err(message)?;
+    let skipped = if end { metadata.len().saturating_sub(limit as u64) } else { 0 };
+    let mut file = File::open(path).map_err(message)?;
+    file.seek(SeekFrom::Start(skipped)).and_then(|_| file.take(limit as u64 + 1).read_to_end(&mut data)).map_err(message)?;
     let truncated = data.len() > limit;
     data.truncate(limit);
+    if skipped > 0 && form != "hex" {
+        let line = data.iter().position(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        data.drain(..line);
+    }
     let chosen = Encoding::ALL.into_iter().find(|encoding| encoding.name() == form);
     let decoded = match chosen {
         Some(encoding) => Some((encoding.name(), text::decode_as(&data, encoding, truncated))),
@@ -118,12 +125,18 @@ pub fn save(path: &Path, text: &str, format: &str, expected: &str) -> Result<()>
         file.write_all(&data)?;
         // Shared storage of Android has no permissions of its own.
         let _ = file.set_permissions(fs::metadata(&path)?.permissions());
-        file.sync_all()?;
-        fs::rename(&part, &path)
+        file.sync_all()
     };
-    write().map_err(|error| {
+    let replace = || {
+        write().map_err(message)?;
+        // Again, writing takes a while.
+        if !expected.is_empty() && version(&path)? != expected {
+            return Err(CHANGED.to_owned());
+        }
+        fs::rename(&part, &path).map_err(message)
+    };
+    replace().inspect_err(|_| {
         let _ = fs::remove_file(&part);
-        message(error)
     })
 }
 
@@ -170,13 +183,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("a");
         fs::write(&path, b"\x9akola\n").unwrap();
-        let shown = view(&path, "").unwrap();
+        let shown = view(&path, "", false).unwrap();
         assert_eq!((shown.form, shown.content.as_str(), shown.size, shown.shown), ("Windows-1250", "škola\n", 6, 6));
-        assert!(view(&path, "hex").unwrap().content.starts_with("00000000  9a 6b"));
-        assert_eq!(view(&path, "UTF-8").unwrap().content, "\u{fffd}kola\n");
+        assert!(view(&path, "hex", false).unwrap().content.starts_with("00000000  9a 6b"));
+        assert_eq!(view(&path, "UTF-8", false).unwrap().content, "\u{fffd}kola\n");
         fs::write(&path, vec![0; HEX_LIMIT + 5]).unwrap();
-        let shown = view(&path, "").unwrap();
+        let shown = view(&path, "", false).unwrap();
         assert_eq!((shown.form, shown.size, shown.shown), ("hex", HEX_LIMIT as u64 + 5, HEX_LIMIT));
-        assert!(view(temp.path(), "").is_err());
+        assert!(view(temp.path(), "", false).is_err());
+
+        let line = "2026-12-25 záznam\n";
+        fs::write(&path, line.repeat(VIEW_LIMIT / line.len() + 1000) + "poslední\n").unwrap();
+        let shown = view(&path, "", true).unwrap();
+        assert!(shown.content.starts_with(line) && shown.content.ends_with("\nposlední\n") && (shown.shown as u64) < shown.size);
+        assert!(!view(&path, "", false).unwrap().content.contains("poslední"));
     }
 }

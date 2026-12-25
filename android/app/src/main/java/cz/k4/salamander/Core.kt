@@ -33,7 +33,7 @@ object Core {
     @JvmStatic external fun extractToTemp(path: String): String
 
     // Reading and editing of text and marking, see src/mobile.rs for the answers.
-    @JvmStatic external fun view(path: String, form: String): String
+    @JvmStatic external fun view(path: String, form: String, end: Boolean): String
     @JvmStatic external fun openText(path: String): String
     @JvmStatic external fun saveText(path: String, text: String, format: String, expected: String): String
     @JvmStatic external fun version(path: String): String

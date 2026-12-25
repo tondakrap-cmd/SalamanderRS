@@ -487,7 +487,7 @@ fn works_with_files_of_the_server() {
     assert!(service.rename(&at("a.txt"), &at("broken"), &NO).is_err());
     let source = world.local().join("source");
     fs::write(&source, "new").unwrap();
-    let mut control = Control { cancel: &NO, progress: &mut |_| {} };
+    let mut control = Control { cancel: &NO, expected: "", progress: &mut |_| {} };
     assert!(service.upload(&source, &at("a.txt"), false, None, &mut control).is_err());
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "alpha");
     // Replacing goes through a link and keeps the permissions.
@@ -497,7 +497,7 @@ fn works_with_files_of_the_server() {
     assert!(root.join("to-file").is_symlink());
     assert!(service.upload(&source, &at("dir"), true, None, &mut control).is_err());
     let stopped = AtomicBool::new(true);
-    let mut control = Control { cancel: &stopped, progress: &mut |_| {} };
+    let mut control = Control { cancel: &stopped, expected: "", progress: &mut |_| {} };
     assert_eq!(service.upload(&source, &at("a.txt"), true, None, &mut control), Err(Error::Cancelled));
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "new");
 
@@ -599,7 +599,7 @@ fn connects_again_and_browses_during_a_transfer() {
             assert_eq!(service.list(&path, &NO).unwrap().len(), 1);
         }
     };
-    let mut control = Control { cancel: &NO, progress: &mut progress };
+    let mut control = Control { cancel: &NO, expected: "", progress: &mut progress };
     service.download(&format!("{path}/big"), &world.local().join("big"), &mut control).unwrap();
     assert_eq!((listed, world.ssh.connections()), (true, 3));
 
@@ -648,7 +648,7 @@ fn a_stopped_server_does_not_block_cancelling() {
             world.ssh.stalled.store(true, Ordering::Relaxed);
             cancel.store(true, Ordering::Relaxed);
         };
-        let mut control = Control { cancel: &cancel, progress: &mut progress };
+        let mut control = Control { cancel: &cancel, expected: "", progress: &mut progress };
         let result = if upload {
             service.upload(&source, &format!("{path}-copy"), false, None, &mut control)
         } else {
@@ -721,4 +721,26 @@ fn changes_attributes_of_whole_trees() {
     fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(mode("dir/run"), 0);
     fs::set_permissions(root.join("dir/sub"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn upload_does_not_replace_a_newer_file() {
+    let Some(world) = World::connected() else { return };
+    let (service, share, local) = (world.service(), world.root(), world.local());
+    let source = local.join("source");
+    fs::write(&source, "mine").unwrap();
+    fs::write(share.join("a.txt"), "old").unwrap();
+    let path = share.join("a.txt");
+    let remote = path.to_str().unwrap();
+    let expected = service.version(remote, &NO).unwrap();
+    // Somebody else changes it during the transfer.
+    let mut progress = |_| fs::write(&path, "somebody else's").unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut progress };
+    assert_eq!(service.upload(&source, remote, true, None, &mut control), Err(Error::Other(crate::drive::VERSION_CHANGED.to_owned())));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "somebody else's");
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 1);
+    let expected = service.version(remote, &NO).unwrap();
+    let mut control = Control { cancel: &NO, expected: &expected, progress: &mut |_| {} };
+    service.upload(&source, remote, true, None, &mut control).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 }

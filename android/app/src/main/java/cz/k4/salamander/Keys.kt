@@ -9,7 +9,7 @@ enum class Command {
     CURSOR_UP, CURSOR_DOWN, PAGE_UP, PAGE_DOWN, FIRST, LAST, MARK, MARK_UP, MARK_DOWN, MARK_ALL, CLEAR_MARKS, INVERT,
     MARK_GROUP, UNMARK_GROUP, COMPARE, RENAME, VIEW, EDIT, NEW_FILE, COPY, MOVE, NEW_FOLDER, DELETE, DELETE_FOR_GOOD,
     PROPERTIES, ATTRIBUTES, CLIP_COPY, CLIP_CUT, CLIP_PASTE, COPY_PATH, PACK, UNPACK, FIND, HIDDEN, REFRESH, SORT_NAME,
-    SORT_EXTENSION, SORT_DATE, SORT_SIZE, PREVIEW, SHARE, NEW_WINDOW, SERVERS, ACCOUNTS, MENU, HELP, EXIT, NOTHING,
+    SORT_EXTENSION, SORT_DATE, SORT_SIZE, PREVIEW, SIZE_MAP, SHARE, NEW_WINDOW, SERVERS, ACCOUNTS, MENU, HELP, EXIT, NOTHING,
 }
 
 private val DIGITS = KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9
@@ -96,6 +96,7 @@ fun commandOf(code: Int, ctrl: Boolean, shift: Boolean, alt: Boolean): Command? 
                 KeyEvent.KEYCODE_A -> Command.MARK_ALL
                 KeyEvent.KEYCODE_C -> Command.CLIP_COPY
                 KeyEvent.KEYCODE_D -> Command.CLEAR_MARKS
+                KeyEvent.KEYCODE_G -> Command.SIZE_MAP
                 KeyEvent.KEYCODE_H -> Command.HIDDEN
                 KeyEvent.KEYCODE_I -> Command.INVERT
                 KeyEvent.KEYCODE_K -> Command.SERVERS
@@ -143,6 +144,7 @@ Ctrl+S – sdílet
 
 Ostatní
 Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+P náhled
+Ctrl+G mapa velikostí
 Ctrl+F3 až F6 – řadit podle jména, přípony, data, velikosti
 Ctrl+K servery, Ctrl+Shift+K cloudové účty
 Ctrl+N nové okno, F9 nabídka, Ctrl+Q konec

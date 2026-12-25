@@ -18,9 +18,11 @@ import android.os.storage.StorageManager
 import android.provider.Settings as SystemSettings
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.format.Formatter
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.ContextMenu
 import android.view.DragEvent
@@ -49,8 +51,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
-open class MainActivity : Activity(), PanelView.Host {
-    private val settings = Settings()
+open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
+    private var look = Look()
+
+    /** The look for tablets: dense panels under a menu. */
+    private var isTable = false
+    private var topMenu: TopMenu? = null
     private lateinit var leftPanel: PanelView
     private lateinit var rightPanel: PanelView
     private lateinit var active: PanelView
@@ -65,6 +71,10 @@ open class MainActivity : Activity(), PanelView.Host {
 
     /** Stands in for the other panel while the quick preview is on. */
     private var preview: PreviewPane? = null
+
+    /** Or the size map; only one of them is there. */
+    private var sizeMap: SizeMapPane? = null
+    private val side: View? get() = preview ?: sizeMap
     private lateinit var more: View
 
     /** Files from another application that wait for the access to the storage. */
@@ -96,11 +106,21 @@ open class MainActivity : Activity(), PanelView.Host {
             for (panel in listOf(leftPanel, rightPanel)) if ("${panel.lasting}/".startsWith("$root/")) panel.open(storage)
         }
         val saved = getPreferences(MODE_PRIVATE)
-        settings.sort = SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME }
-        settings.descending = saved.getBoolean("descending", false)
-        settings.hidden = saved.getBoolean("hidden", false)
+        look = Look.load(getSharedPreferences("look", MODE_PRIVATE))
+        val settings = Settings(
+            SortBy.entries.getOrElse(saved.getInt("sort", 0)) { SortBy.NAME },
+            saved.getBoolean("descending", false),
+            saved.getBoolean("hidden", false),
+        )
         leftPanel = PanelView(this, settings, this)
-        rightPanel = PanelView(this, settings, this)
+        rightPanel = PanelView(
+            this,
+            settings.copy(
+                sort = SortBy.entries.getOrElse(saved.getInt("sortRight", -1)) { settings.sort },
+                descending = saved.getBoolean("descendingRight", settings.descending),
+            ),
+            this,
+        )
         for (panel in listOf(leftPanel, rightPanel)) {
             registerForContextMenu(panel)
             // Only the mouse opens it, holding a finger marks files.
@@ -163,20 +183,36 @@ open class MainActivity : Activity(), PanelView.Host {
         save()
     }
 
+    // The files are read in onResume, which follows.
+    override fun onStart() {
+        super.onStart()
+        for (panel in listOf(leftPanel, rightPanel)) panel.watch(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        for (panel in listOf(leftPanel, rightPanel)) panel.watch(false)
+    }
+
+    override val isWorking get() = jobs.isBusy
+
     private fun save() {
         getPreferences(MODE_PRIVATE).edit()
             .putString("leftPath", leftPanel.lasting)
             .putString("rightPath", rightPanel.lasting)
             .putBoolean("right", active === rightPanel)
-            .putInt("sort", settings.sort.ordinal)
-            .putBoolean("descending", settings.descending)
-            .putBoolean("hidden", settings.hidden)
+            .putInt("sort", leftPanel.settings.sort.ordinal)
+            .putBoolean("descending", leftPanel.settings.descending)
+            .putInt("sortRight", rightPanel.settings.sort.ordinal)
+            .putBoolean("descendingRight", rightPanel.settings.descending)
+            .putBoolean("hidden", leftPanel.settings.hidden)
             .apply()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         windows.remove(this)
+        sizeMap?.close()
         Prompts.detach(this)
         jobs.close()
         waiting.close()
@@ -186,12 +222,17 @@ open class MainActivity : Activity(), PanelView.Host {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
-    private val bothVisible get() = resources.configuration.screenWidthDp >= 600
+    private val bothVisible get() = resources.configuration.screenWidthDp >= Look.WIDE
 
     private fun buildLayout() {
-        for (panel in listOfNotNull(leftPanel, rightPanel, preview)) (panel.parent as? LinearLayout)?.removeView(panel)
-        if (!bothVisible) preview = null
+        for (panel in listOfNotNull(leftPanel, rightPanel, side)) (panel.parent as? LinearLayout)?.removeView(panel)
+        if (!bothVisible) closeSide()
+        isTable = look.isTable(resources.configuration.screenWidthDp, Look.displayWidth(this))
+        leftPanel.setLook(isTable, look)
+        rightPanel.setLook(isTable, look)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        topMenu = if (isTable) TopMenu(this, MENUS, ::menuEntries) else null
+        topMenu?.let { root.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)) }
         tabs = LinearLayout(this)
         root.addView(tabs)
         access = accessRequest()
@@ -201,10 +242,10 @@ open class MainActivity : Activity(), PanelView.Host {
             addView(leftPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(rightPanel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginStart = if (bothVisible) dp(2) else 0 })
             // On the side of the panel it stands in for.
-            preview?.let { addView(it, if (active === leftPanel) 2 else 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)) }
+            side?.let { addView(it, if (active === leftPanel) 2 else 0, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)) }
         }
         root.addView(panels, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(functionBar())
+        if (!isTable) root.addView(functionBar()) else if (look.buttons) root.addView(keyBar())
         keepInside(root)
         setContentView(root)
         access.visibility = if (hasAccess()) View.GONE else View.VISIBLE
@@ -250,10 +291,64 @@ open class MainActivity : Activity(), PanelView.Host {
         return bar
     }
 
+    /** The function keys for those who have no keyboard or do not remember them. */
+    private fun keyBar(): View {
+        val keys = listOf(
+            Triple("F2", "Přejmenovat", Command.RENAME),
+            Triple("F3", "Zobrazit", Command.VIEW),
+            Triple("F4", "Upravit", Command.EDIT),
+            Triple("F5", "Kopírovat", Command.COPY),
+            Triple("F6", "Přesunout", Command.MOVE),
+            Triple("F7", "Složka", Command.NEW_FOLDER),
+            Triple("F8", "Smazat", Command.DELETE),
+            Triple("Alt+F7", "Hledat", Command.FIND),
+        )
+        val bar = LinearLayout(this)
+        val buttons = keys.map { (key, label, command) ->
+            TextView(this).apply {
+                text = SpannableString("$key $label").apply { setSpan(StyleSpan(Typeface.BOLD), 0, key.length, 0) }
+                textSize = 13f
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                setTextColor(getColor(R.color.text))
+                setBackgroundResource(selectable())
+                setOnClickListener { run(command) }
+                bar.addView(this, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44), 1f))
+            }
+        }
+        val available = dp(resources.configuration.screenWidthDp - 8 * buttons.size)
+        fun needed() = buttons.sumOf { it.paint.measureText(it.text.toString()).toDouble() }
+        // A narrow window has space only for the names, or for smaller ones.
+        if (needed() > available) buttons.forEachIndexed { at, button -> button.text = keys[at].second }
+        val rest = needed()
+        if (rest > available) buttons.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_PX, (it.textSize * available / rest).toFloat()) }
+        return bar
+    }
+
+    private fun changeLook(changed: Look) {
+        changed.save(getSharedPreferences("look", MODE_PRIVATE))
+        for (window in windows) {
+            window.look = changed
+            window.buildLayout()
+        }
+    }
+
+    private fun chooseFontSize() {
+        val sizes = Look.FONT_SIZES.toList()
+        AlertDialog.Builder(this)
+            .setTitle("Velikost písma v panelech")
+            .setSingleChoiceItems(sizes.map { it.toString() }.toTypedArray(), sizes.indexOf(look.fontSize)) { dialog, which ->
+                dialog.dismiss()
+                changeLook(look.copy(fontSize = sizes[which]))
+            }
+            .setNegativeButton("Zrušit", null)
+            .show()
+    }
+
     private fun showActive() {
         leftPanel.setActive(active === leftPanel)
         rightPanel.setActive(active === rightPanel)
-        val both = bothVisible && preview == null
+        val both = bothVisible && side == null
         leftPanel.visibility = if (both || active === leftPanel) View.VISIBLE else View.GONE
         rightPanel.visibility = if (both || active === rightPanel) View.VISIBLE else View.GONE
         tabs.removeAllViews()
@@ -312,11 +407,13 @@ open class MainActivity : Activity(), PanelView.Host {
         if (active === panel) return
         active = panel
         showActive()
+        followSizes()
     }
 
     override fun onChanged(panel: PanelView) {
         showActive()
         save()
+        if (panel === active) followSizes()
     }
 
     override fun onOpen(panel: PanelView, entry: Entry) {
@@ -330,10 +427,11 @@ open class MainActivity : Activity(), PanelView.Host {
     private val showCurrent = Runnable { active.current?.let { preview?.show(it, active.inArchive) } }
 
     override fun onCursorMoved(panel: PanelView) {
+        if (panel === active) sizeMap?.select(panel.current?.name)
         if (preview == null || panel !== active) return
         // Not every file that a held key passes.
-        more.removeCallbacks(showCurrent)
-        more.postDelayed(showCurrent, 150)
+        leftPanel.removeCallbacks(showCurrent)
+        leftPanel.postDelayed(showCurrent, 150)
     }
 
     // Mouse
@@ -539,17 +637,21 @@ open class MainActivity : Activity(), PanelView.Host {
             Command.UNPACK -> unpack()
             Command.FIND -> find()
             Command.HIDDEN -> toggleHidden()
-            Command.REFRESH -> refresh(false)
+            Command.REFRESH -> {
+                refresh(false)
+                sizeMap?.rescan()
+            }
             Command.SORT_NAME -> sortBy(SortBy.NAME)
             Command.SORT_EXTENSION -> sortBy(SortBy.EXTENSION)
             Command.SORT_DATE -> sortBy(SortBy.DATE)
             Command.SORT_SIZE -> sortBy(SortBy.SIZE)
             Command.PREVIEW -> if (bothVisible) togglePreview() else previewSelected()
+            Command.SIZE_MAP -> toggleSizeMap()
             Command.SHARE -> share()
             Command.NEW_WINDOW -> newWindow()
             Command.SERVERS -> servers.show()
             Command.ACCOUNTS -> cloud.show()
-            Command.MENU -> showMenu(more)
+            Command.MENU -> topMenu?.open(0) ?: showMenu(more)
             Command.HELP -> showText("Klávesy a myš", SHORTCUTS)
             Command.EXIT -> finish()
             Command.NOTHING -> {}
@@ -566,15 +668,25 @@ open class MainActivity : Activity(), PanelView.Host {
         toast("Rychlá složka $number: ${placeName(active.path)}")
     }
 
-    private fun sortBy(sort: SortBy) {
-        settings.descending = settings.sort == sort && !settings.descending
-        settings.sort = sort
-        leftPanel.sort()
-        rightPanel.sort()
+    override fun onSort(panel: PanelView, sort: SortBy) {
+        onActivated(panel)
+        sortBy(sort)
+    }
+
+    private fun sortBy(sort: SortBy) = order(sort, active.settings.sort == sort && !active.settings.descending)
+
+    /** The headings of the table belong to one panel, elsewhere both have the same order. */
+    private fun order(sort: SortBy, descending: Boolean) {
+        for (panel in if (isTable) listOf(active) else listOf(leftPanel, rightPanel)) {
+            panel.settings.sort = sort
+            panel.settings.descending = descending
+            panel.sort()
+        }
     }
 
     private fun toggleHidden() {
-        settings.hidden = !settings.hidden
+        val hidden = !active.settings.hidden
+        for (panel in listOf(leftPanel, rightPanel)) panel.settings.hidden = hidden
         refresh()
     }
 
@@ -611,7 +723,10 @@ open class MainActivity : Activity(), PanelView.Host {
         when {
             active.typed.isNotEmpty() -> active.type("")
             active.cancelOpening() -> {}
-            preview != null -> togglePreview()
+            side != null -> {
+                closeSide()
+                buildLayout()
+            }
             active.marked.isNotEmpty() -> active.clearMarks()
             active.path != storage && active.goUp() -> {}
             isRemote(active.path) -> active.open(storage)
@@ -777,7 +892,9 @@ open class MainActivity : Activity(), PanelView.Host {
     /** The marked entries; explains how to mark some when there are none. */
     private fun selection(): List<Entry>? {
         val entries = active.selection()
-        if (entries.isEmpty()) toast("Nejdřív označte soubory: podržte prst na řádku nebo klepněte na ikonu.")
+        if (entries.isEmpty()) toast(
+            if (isTable) "Nejdřív klepněte na soubor. Podržením prstu jich označíte víc." else "Nejdřív označte soubory: podržte prst na řádku nebo klepněte na ikonu.",
+        )
         return entries.ifEmpty { null }
     }
 
@@ -811,7 +928,10 @@ open class MainActivity : Activity(), PanelView.Host {
             answer[0] == "1" -> toast("Zrušeno")
             else -> active.clearMarks()
         }
-        windows.forEach { it.refresh() }
+        windows.forEach {
+            it.refresh()
+            it.sizeMap?.rescan()
+        }
     }
 
     private fun copyOrMove(move: Boolean) {
@@ -864,6 +984,7 @@ open class MainActivity : Activity(), PanelView.Host {
 
     /** The user may have gone elsewhere before a slow change was finished. */
     private fun showChanged(panel: PanelView, directory: String, name: String) {
+        sizeMap?.rescan()
         if (panel.lasting != directory || panel.isOpening) return panel.refresh()
         panel.clearMarks()
         panel.open(directory, name)
@@ -1023,7 +1144,7 @@ open class MainActivity : Activity(), PanelView.Host {
             .setView(if (isRemote(panel.path)) form(mask) else form(mask, content))
             .setPositiveButton("Hledat") { _, _ ->
                 val (names, text) = mask.text.toString().ifBlank { "*" } to content.text.toString()
-                jobs.start("Hledání", { Core.find(panel.path, names, text, settings.hidden, it) }) { showFound(panel, it) }
+                jobs.start("Hledání", { Core.find(panel.path, names, text, panel.settings.hidden, it) }) { showFound(panel, it) }
             }
             .setNegativeButton("Zrušit", null)
             .show()
@@ -1128,9 +1249,43 @@ open class MainActivity : Activity(), PanelView.Host {
 
     /** Between two panels in place of the other one, otherwise over the whole screen. */
     private fun togglePreview() {
-        preview = if (preview == null) PreviewPane(this) else null
+        val new = if (preview == null) PreviewPane(this) else null
+        closeSide()
+        preview = new
         buildLayout()
+        if (new != null) active.current?.let { new.show(it, active.inArchive) }
     }
+
+    /** The caller builds the layout. */
+    private fun closeSide() {
+        sizeMap?.close()
+        for (view in listOfNotNull(side)) (view.parent as? LinearLayout)?.removeView(view)
+        sizeMap = null
+        preview = null
+    }
+
+    private fun toggleSizeMap() {
+        if (!bothVisible) return toast("Mapa velikostí potřebuje širší okno.")
+        val new = if (sizeMap == null) SizeMapPane(this, this) else null
+        closeSide()
+        sizeMap = new
+        buildLayout()
+        followSizes()
+    }
+
+    private fun followSizes() {
+        val map = sizeMap ?: return
+        map.follow(active.path)
+        map.select(active.current?.name)
+    }
+
+    override fun onPicked(name: String): Boolean {
+        val isShown = active.select(name)
+        if (!isShown) toast(if (name.startsWith(".")) "„$name“ patří mezi skryté soubory. Nejdřív je zobrazte klávesami Ctrl+H nebo v nabídce." else "„$name“ v panelu není, obnovte ho.")
+        return isShown
+    }
+
+    override fun onEnter(path: String, select: String?) = active.open(path, select)
 
     private fun previewSelected() {
         val panel = active
@@ -1207,9 +1362,12 @@ open class MainActivity : Activity(), PanelView.Host {
             add(if (hotFolders.numberOf(active.path) == null) "Přidat do rychlých složek" else "Odebrat z rychlých složek") { toggleHotFolder() }
             add("Druhý panel na stejnou složku") { other.open(active.path) }
         }
+        val settings = active.settings
         group("Zobrazení") {
+            if (bothVisible && !isTable) add("Vzhled pro tablet") { changeLook(look.copy(wanted = true)) }
             add("Řazení: ${settings.sort.label}${if (settings.descending) " ↓" else " ↑"}") { chooseSort() }
             add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") { toggleHidden() }
+            if (bothVisible) add(if (sizeMap == null) "Mapa velikostí" else "Zavřít mapu velikostí") { toggleSizeMap() }
             if (bothVisible) add(if (preview == null) "Náhled v druhém panelu" else "Zavřít náhled") { togglePreview() }
             add("Obnovit") { refresh(false) }
         }
@@ -1222,28 +1380,116 @@ open class MainActivity : Activity(), PanelView.Host {
             add(if (updates.automatic) "Nehledat nové verze automaticky" else "Hledat nové verze automaticky") {
                 updates.automatic = !updates.automatic
             }
-            add("O aplikaci") {
-                showText("Salamander RS ${Core.version}", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
-            }
+            add("O aplikaci") { showAbout() }
+        }
+    }
+
+    private fun showAbout() =
+        showText("Salamander RS ${Core.version}", "Dvoupanelový správce souborů inspirovaný Open Salamanderem.\n\nLicence GPL-3.0-or-later. Archivy čte a zapisuje knihovna libarchive.")
+
+    /** The menus of the look for tablets, in the order of [MENUS]. */
+    private fun menuEntries(menu: Int): List<MenuEntry?> {
+        fun entry(label: String, keys: String, command: Command, checked: Boolean? = null) = MenuEntry(label, keys, checked) { run(command) }
+        fun sorted(label: String, keys: String, command: Command, sort: SortBy) = entry(label, keys, command, active.settings.sort == sort)
+        val inTrash = Trash.contains(active.path)
+        return when (MENUS[menu]) {
+            "Soubor" -> listOfNotNull(
+                entry("Otevřít v aplikaci…", "Shift+Enter", Command.OPEN_WITH),
+                entry("Zobrazit", "F3", Command.VIEW),
+                entry("Upravit", "F4", Command.EDIT),
+                entry("Přejmenovat…", "F2", Command.RENAME),
+                entry("Kopírovat…", "F5", Command.COPY),
+                entry("Přesunout…", "F6", Command.MOVE),
+                entry("Smazat…", "F8", Command.DELETE),
+                MenuEntry("Vrátit z koše") { runJob("Vracení z koše", "restore", selection() ?: return@MenuEntry, "") }.takeIf { inTrash },
+                MenuEntry("Vysypat koš…") { emptyTrash(Trash.storageOf(active.path)) }.takeIf { inTrash },
+            ) + listOf(
+                null,
+                entry("Nová složka…", "F7", Command.NEW_FOLDER),
+                entry("Nový soubor…", "Shift+F4", Command.NEW_FILE),
+                null,
+                entry("Zabalit…", "Alt+F5", Command.PACK),
+                entry("Rozbalit…", "Alt+F9", Command.UNPACK),
+                entry("Sdílet…", "Ctrl+S", Command.SHARE),
+                null,
+                entry("Vlastnosti…", "Alt+Enter", Command.PROPERTIES),
+                entry("Atributy…", "Ctrl+F2", Command.ATTRIBUTES),
+                null,
+                entry("Konec", "Ctrl+Q", Command.EXIT),
+            )
+            "Úpravy" -> listOf(
+                entry("Kopírovat", "Ctrl+C", Command.CLIP_COPY),
+                entry("Vyjmout", "Ctrl+X", Command.CLIP_CUT),
+                entry("Vložit", "Ctrl+V", Command.CLIP_PASTE),
+                entry("Kopírovat cestu", "Ctrl+Shift+C", Command.COPY_PATH),
+                null,
+                entry("Označit vše", "Ctrl+A", Command.MARK_ALL),
+                entry("Zrušit označení", "Ctrl+D", Command.CLEAR_MARKS),
+                entry("Obrátit označení", "Num *", Command.INVERT),
+                entry("Označit podle masky…", "Num +", Command.MARK_GROUP),
+                entry("Zrušit označení podle masky…", "Num −", Command.UNMARK_GROUP),
+                entry("Porovnat složky v panelech", "Shift+F2", Command.COMPARE),
+            )
+            "Přejít" -> listOf(
+                entry("Levý panel…", "Alt+F1", Command.PLACES_LEFT),
+                entry("Pravý panel…", "Alt+F2", Command.PLACES_RIGHT),
+                entry("Zadat cestu…", "Ctrl+L", Command.PATH),
+                null,
+                entry("Zpět", "Alt+←", Command.BACK),
+                entry("Vpřed", "Alt+→", Command.FORWARD),
+                entry("Nadřazená složka", "Backspace", Command.UP),
+                entry("Úložiště", "Alt+Home", Command.HOME),
+                MenuEntry("Historie…") { if (active.history.others.isEmpty()) toast("Historie je prázdná.") else showHistory(active) },
+                null,
+                MenuEntry("Mezi rychlými složkami", checked = hotFolders.numberOf(active.path) != null) { toggleHotFolder() },
+                entry("Prohodit panely", "Ctrl+U", Command.SWAP_PANELS),
+                MenuEntry("Druhý panel na stejnou složku") { other.open(active.path) },
+            )
+            "Zobrazit" -> listOf(
+                sorted("Řadit podle jména", "Ctrl+F3", Command.SORT_NAME, SortBy.NAME),
+                sorted("Řadit podle přípony", "Ctrl+F4", Command.SORT_EXTENSION, SortBy.EXTENSION),
+                sorted("Řadit podle data", "Ctrl+F5", Command.SORT_DATE, SortBy.DATE),
+                sorted("Řadit podle velikosti", "Ctrl+F6", Command.SORT_SIZE, SortBy.SIZE),
+                null,
+                entry("Náhled souboru", "Ctrl+P", Command.PREVIEW, preview != null),
+                entry("Mapa velikostí", "Ctrl+G", Command.SIZE_MAP, sizeMap != null),
+                entry("Skryté soubory", "Ctrl+H", Command.HIDDEN, active.settings.hidden),
+                entry("Obnovit", "Ctrl+R", Command.REFRESH),
+                null,
+                MenuEntry("Sloupec Přípona", checked = look.extension) { changeLook(look.copy(extension = !look.extension)) },
+                MenuEntry("Sloupec Práva", checked = look.permissions) { changeLook(look.copy(permissions = !look.permissions)) },
+                MenuEntry("Lišta tlačítek", checked = look.buttons) { changeLook(look.copy(buttons = !look.buttons)) },
+                MenuEntry("Velikost písma…") { chooseFontSize() },
+                MenuEntry("Vzhled pro tablet", checked = true) { changeLook(look.copy(wanted = false)) },
+            )
+            "Nástroje" -> listOf(
+                entry("Hledat…", "Alt+F7", Command.FIND),
+                entry("Servery a síťové disky…", "Ctrl+K", Command.SERVERS),
+                entry("Cloudové účty…", "Ctrl+Shift+K", Command.ACCOUNTS),
+                null,
+                entry("Nové okno", "Ctrl+N", Command.NEW_WINDOW),
+            )
+            else -> listOf(
+                entry("Klávesy a myš", "F1", Command.HELP),
+                MenuEntry("Zkontrolovat aktualizace") { updates.check() },
+                MenuEntry("Hledat nové verze automaticky", checked = updates.automatic) { updates.automatic = !updates.automatic },
+                null,
+                MenuEntry("O aplikaci") { showAbout() },
+            )
         }
     }
 
     private fun chooseSort() {
         val descending = CheckBox(this).apply {
             text = "Sestupně"
-            isChecked = settings.descending
+            isChecked = active.settings.descending
         }
-        var chosen = settings.sort.ordinal
+        var chosen = active.settings.sort.ordinal
         AlertDialog.Builder(this)
             .setTitle("Řadit podle")
             .setSingleChoiceItems(SortBy.entries.map { it.label }.toTypedArray(), chosen) { _, which -> chosen = which }
             .setView(form(descending))
-            .setPositiveButton("Použít") { _, _ ->
-                settings.sort = SortBy.entries[chosen]
-                settings.descending = descending.isChecked
-                leftPanel.sort()
-                rightPanel.sort()
-            }
+            .setPositiveButton("Použít") { _, _ -> order(SortBy.entries[chosen], descending.isChecked) }
             .setNegativeButton("Zrušit", null)
             .show()
     }
@@ -1287,6 +1533,8 @@ open class MainActivity : Activity(), PanelView.Host {
         /** All open windows of the application and what is being dragged between them; for the UI thread. */
         val windows = mutableSetOf<MainActivity>()
         var dragged: Dragged? = null
+
+        val MENUS = listOf("Soubor", "Úpravy", "Přejít", "Zobrazit", "Nástroje", "Nápověda")
 
         /** What a held key repeats. */
         val REPEATED = setOf(

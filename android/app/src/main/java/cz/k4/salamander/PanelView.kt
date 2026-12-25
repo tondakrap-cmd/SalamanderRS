@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.FileObserver
 import android.text.TextUtils
 import android.text.format.DateFormat
 import android.text.format.Formatter
@@ -26,12 +27,13 @@ import android.widget.TextView
 import java.io.File
 import java.text.Collator
 import java.util.Date
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
 enum class SortBy(val label: String) { NAME("Jméno"), EXTENSION("Přípona"), SIZE("Velikost"), DATE("Datum") }
 
-/** What the panels share. */
+/** What a panel lists and how; only in the look for tablets each panel has its own order. */
 data class Settings(
     var sort: SortBy = SortBy.NAME,
     var descending: Boolean = false,
@@ -53,7 +55,7 @@ private fun arranged(entries: List<Entry>, settings: Settings): List<Entry> {
 
 /** One of the two panels: path, list of files and a status line. */
 @SuppressLint("ViewConstructor")
-class PanelView(context: Context, private val settings: Settings, private val host: Host) : LinearLayout(context) {
+class PanelView(context: Context, val settings: Settings, private val host: Host) : LinearLayout(context) {
     interface Host {
         fun onActivated(panel: PanelView)
         fun onOpen(panel: PanelView, entry: Entry)
@@ -66,6 +68,12 @@ class PanelView(context: Context, private val settings: Settings, private val ho
 
         /** The mouse began to drag what [selection] returns. */
         fun onDrag(panel: PanelView)
+
+        /** A tap on the heading of a column. */
+        fun onSort(panel: PanelView, sort: SortBy)
+
+        /** Something is just changing files; the panels are read again after it. */
+        val isWorking: Boolean
     }
 
     var path = "/"
@@ -96,9 +104,14 @@ class PanelView(context: Context, private val settings: Settings, private val ho
 
     val history = History()
 
+    /** The dense list with columns for tablets, see [setLook]. */
+    private var isTable = false
+    private var look = Look()
+    private var columns = emptyMap<Column, Int>()
+
     /**
      * Row for the keyboard and the mouse. Fingers do not need it, so it is visible only after one
-     * of them was used, and only then it counts as selected.
+     * of them was used, and only then it counts as selected. The table shows it always.
      */
     private var cursor = 0
     var hasCursor = false
@@ -120,6 +133,10 @@ class PanelView(context: Context, private val settings: Settings, private val ho
     private val list = ListView(context)
     private val message = TextView(context)
     private val status = TextView(context)
+
+    /** Headings of the columns and the file under the cursor; only with the table. */
+    private val header = LinearLayout(context)
+    private val info = TextView(context)
     private val waiting = WaitingRow(context, "Čekám na odpověď úložiště")
     private val waitingCard = LinearLayout(context)
     private val notice = Runnable { showWaiting() }
@@ -144,6 +161,8 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             }
         }
         addView(pathView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        header.visibility = GONE
+        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         message.apply {
             setPadding(dp(16), dp(24), dp(16), dp(24))
             gravity = Gravity.CENTER_HORIZONTAL
@@ -155,8 +174,9 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         list.isFastScrollEnabled = true
         list.setOnTouchListener(mouse)
         list.setOnItemClickListener { _, _, position, _ ->
+            val wasActive = isActive
             host.onActivated(this)
-            if (mouse.used) return@setOnItemClickListener clicked(position)
+            if (mouse.used || isTable) return@setOnItemClickListener clicked(position, wasActive)
             hideCursor()
             val entry = entryAt(position)
             when {
@@ -169,6 +189,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             // Holding the button of the mouse precedes dragging.
             if (mouse.used) return@setOnItemLongClickListener true
             host.onActivated(this)
+            if (isTable) moveTo(position, true)
             entryAt(position)?.let { toggle(it) }
             true
         }
@@ -199,6 +220,15 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             })
         }
         addView(files, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        info.apply {
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setTextColor(context.getColor(R.color.text))
+            setBackgroundColor(context.getColor(R.color.bar))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            visibility = GONE
+        }
+        addView(info, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         status.apply {
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setTextColor(context.getColor(R.color.secondary))
@@ -259,11 +289,12 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         }
     }
 
-    private fun clicked(position: Int) {
+    private fun clicked(position: Int, wasActive: Boolean) {
         val entry = entryAt(position)
         val from = anchor
-        val again = hasCursor && cursor == position
-        moveTo(position)
+        // The table shows the cursor in both panels; the first tap only goes to the other one.
+        val again = hasCursor && cursor == position && (wasActive || !isTable)
+        moveTo(position, true)
         when {
             mouse.shift -> {
                 anchor = from
@@ -286,8 +317,8 @@ class PanelView(context: Context, private val settings: Settings, private val ho
 
     private val rows get() = (list.adapter as Adapter).count
 
-    /** Moves the cursor to a row and shows it. */
-    fun moveTo(row: Int) {
+    /** Moves the cursor to a row and shows it. A list that was `touched` stays still under the finger. */
+    fun moveTo(row: Int, touched: Boolean = false) {
         if (rows == 0) return
         val old = cursor
         cursor = row.coerceIn(0, rows - 1)
@@ -296,12 +327,22 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         hasCursor = true
         show()
         val visible = list.firstVisiblePosition..list.lastVisiblePosition
-        if (cursor <= visible.first) {
+        val view = if (touched) list.getChildAt(cursor - visible.first) else null
+        if (view != null && view.top >= 0 && view.bottom <= list.height) {
+            // The whole row is visible.
+        } else if (cursor <= visible.first) {
             list.setSelection(cursor)
         } else if (cursor >= visible.last) {
             list.setSelection(maxOf(0, cursor - maxOf(0, visible.last - visible.first - 1)))
         }
         if (old != cursor || !shown) host.onCursorMoved(this)
+    }
+
+    /** Moves the cursor to the entry `name`; false when the panel does not show it. */
+    fun select(name: String): Boolean {
+        val at = entries.indexOfFirst { it.name == name }
+        if (at >= 0) moveTo(at + if (hasParent) 1 else 0, true)
+        return at >= 0
     }
 
     /** The first use only shows the cursor on a row that is visible. */
@@ -441,6 +482,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
             else -> cursor
         }.coerceIn(0, maxOf(0, entries.size + first - 1))
         anchor = cursor
+        if (isTable) hasCursor = true
         show()
         if (at >= 0) {
             list.setSelection(maxOf(0, at - 2))
@@ -449,6 +491,7 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         }
         host.onChanged(this)
         if (hasCursor) host.onCursorMoved(this)
+        follow()
         if (outdated || used.hidden != settings.hidden) refresh() else if (used != settings) sort()
     }
 
@@ -569,16 +612,215 @@ class PanelView(context: Context, private val settings: Settings, private val ho
         listing.free?.let { parts.add("Volno ${Formatter.formatShortFileSize(context, it)}") }
         if (listing.note.isNotEmpty()) parts.add(listing.note)
         status.text = if (typed.isEmpty()) parts.joinToString("  ·  ") else "Hledání: $typed"
+        if (isTable) showTable()
+    }
+
+    // The table for tablets
+
+    /** Switches between the list for fingers and the dense table with columns. */
+    fun setLook(table: Boolean, look: Look) {
+        if (isTable == table && this.look == look) return
+        if (isTable != table) hasCursor = table && loaded
+        isTable = table
+        this.look = look
+        val first = list.firstVisiblePosition
+        val padding = if (table) dp(3) else dp(6)
+        pathView.setPadding(dp(12), padding * 5 / 3, dp(12), padding * 5 / 3)
+        status.setPadding(if (table) dp(8) else dp(12), padding, dp(12), padding)
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (table) smallFont else 12f)
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, smallFont)
+        header.visibility = if (table) VISIBLE else GONE
+        info.visibility = header.visibility
+        list.dividerHeight = if (table) 0 else 1
+        fitColumns()
+        // Rows of the other look must not be used again.
+        list.adapter = Adapter()
+        list.setSelection(first)
+        if (loaded) show()
+        follow()
+    }
+
+    private val smallFont get() = maxOf(10, look.fontSize - 2).toFloat()
+
+    private fun fitColumns() {
+        columns = if (isTable) fitting(columnWidths(context, look), width - dp(16), dp(look.fontSize * 12)) else emptyMap()
+        header.removeAllViews()
+        if (!isTable) return
+        header.setPadding(dp(8), 0, dp(8), 0)
+        header.addView(heading("Název", SortBy.NAME, Gravity.START), LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        for ((column, width) in columns) {
+            header.addView(heading(column.label, column.sort, if (column == Column.SIZE) Gravity.END else Gravity.START), LayoutParams(width, LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun heading(label: String, sort: SortBy?, side: Int) = TextView(context).apply {
+        text = label
+        tag = sort
+        gravity = side or Gravity.CENTER_VERTICAL
+        minHeight = dp(30)
+        isSingleLine = true
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, smallFont)
+        setTextColor(context.getColor(R.color.secondary))
+        if (sort != SortBy.NAME && side == Gravity.START) setPadding(dp(12), 0, 0, 0)
+        if (sort != null) {
+            setBackgroundResource(context.selectable())
+            setOnClickListener { host.onSort(this@PanelView, sort) }
+        }
+    }
+
+    override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight)
+        // Views must not change while they are being laid out.
+        if (isTable && width != oldWidth) post {
+            fitColumns()
+            show()
+        }
+    }
+
+    /** The headings with the order and the line about the file under the cursor. */
+    private fun showTable() {
+        for (at in 0 until header.childCount) {
+            val view = header.getChildAt(at) as TextView
+            val sort = view.tag as SortBy? ?: continue
+            val label = if (sort == SortBy.NAME) "Název" else Column.entries.first { it.sort == sort }.label
+            view.text = if (sort != settings.sort) label else "$label ${if (settings.descending) "▼" else "▲"}"
+        }
+        val entry = current
+        info.text = if (entry == null) {
+            if (loaded && hasParent) "Nadřazená složka" else ""
+        } else {
+            val link = if (entry.link.isEmpty()) "" else " → ${entry.link}"
+            listOf(entry.name + link, sizeOf(entry), dateOf(entry), entry.permissions).filter { it.isNotEmpty() }.joinToString("   ")
+        }
+    }
+
+    private fun sizeOf(entry: Entry) = if (entry.isDirectory) "" else Formatter.formatShortFileSize(context, entry.size)
+
+    private fun dateOf(entry: Entry) = entry.modified?.let { Date(it * 1000) }?.let { "${dateFormat.format(it)} ${timeFormat.format(it)}" }.orEmpty()
+
+    // Changes made by other applications
+
+    private var isWatching = false
+    private var watched: Pair<String, FileObserver>? = null
+    private var hasChanged = false
+    private val changed = Runnable {
+        hasChanged = false
+        // Searching does not read the panels at its end, so nothing is forgotten here.
+        if (host.isWorking) noticed() else refresh()
+    }
+
+    /** Whether the table is to follow changes on the disk; not in a window that is not visible. */
+    fun watch(on: Boolean) {
+        isWatching = on
+        follow()
+    }
+
+    private fun follow() {
+        val target = path.takeIf { isWatching && isTable && loaded && !isRemote(path) && !inArchive }
+        if (watched?.first == target) return
+        watched?.second?.let { old -> WATCHERS.execute { old.stopWatching() } }
+        watched = null
+        if (target == null) return
+        @Suppress("DEPRECATION") // The other constructor needs Android 10.
+        val observer = object : FileObserver(target, CHANGES) {
+            override fun onEvent(event: Int, name: String?) {
+                if (name != null) post { if (watched?.second === this) noticed() }
+            }
+        }
+        watched = target to observer
+        // A slow disk must not stop the application.
+        WATCHERS.execute { observer.startWatching() }
+    }
+
+    /** Many changes at once are read together. */
+    private fun noticed() {
+        if (hasChanged) return
+        hasChanged = true
+        postDelayed(changed, 700)
+    }
+
+    private companion object {
+        const val CHANGES = FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_FROM or FileObserver.MOVED_TO or
+            FileObserver.CLOSE_WRITE or FileObserver.ATTRIB
+        val WATCHERS = Executors.newSingleThreadExecutor { work -> Thread(work, "watch").apply { isDaemon = true } }
     }
 
     private class Row(val icon: ImageView, val name: TextView, val detail: TextView)
+
+    private class TableRow(val icon: ImageView, val name: TextView, val cells: Map<Column, TextView>)
 
     private inner class Adapter : BaseAdapter() {
         override fun getCount() = entries.size + if (hasParent) 1 else 0
         override fun getItem(position: Int) = entryAt(position)
         override fun getItemId(position: Int) = position.toLong()
 
-        override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+        override fun getView(position: Int, recycled: View?, parent: ViewGroup) =
+            if (isTable) tableRow(position, recycled) else fingerRow(position, recycled)
+
+        private fun tableRow(position: Int, recycled: View?): View {
+            val view = recycled ?: createTableRow()
+            val row = view.tag as TableRow
+            val entry = entryAt(position)
+            view.setBackgroundColor(
+                if (position != cursor) Color.TRANSPARENT else context.getColor(if (isActive) R.color.active else R.color.bar),
+            )
+            val isMarked = entry != null && entry.path in marked
+            row.icon.setImageResource(
+                when {
+                    entry == null -> R.drawable.ic_up
+                    entry.isDirectory -> R.drawable.ic_folder
+                    entry.isArchive -> R.drawable.ic_archive
+                    else -> R.drawable.ic_file
+                },
+            )
+            row.icon.contentDescription = if (isMarked) "Označeno" else null
+            row.name.text = entry?.name ?: ".."
+            for ((column, cell) in row.cells) {
+                val width = columns[column]
+                cell.visibility = if (width == null) GONE else VISIBLE
+                if (width == null) continue
+                if (cell.layoutParams.width != width) cell.layoutParams = LayoutParams(width, LayoutParams.WRAP_CONTENT)
+                cell.text = if (entry == null) "" else when (column) {
+                    Column.SIZE -> sizeOf(entry)
+                    Column.DATE -> dateOf(entry)
+                    Column.EXTENSION -> entry.extension
+                    Column.PERMISSIONS -> entry.permissions
+                }
+            }
+            for (text in row.cells.values + row.name) {
+                text.setTextColor(context.getColor(if (isMarked) R.color.marked else R.color.text))
+                text.typeface = if (isMarked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                text.alpha = if (entry != null && entry.name.startsWith(".")) 0.6f else 1f
+            }
+            return view
+        }
+
+        private fun createTableRow(): View {
+            val size = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, look.fontSize * 1.3f, resources.displayMetrics).toInt()
+            val icon = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+            fun text() = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, look.fontSize.toFloat())
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val name = text().apply {
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                setPadding(dp(8), 0, 0, 0)
+            }
+            val cells = Column.entries.associateWith { column ->
+                text().apply { if (column == Column.SIZE) gravity = Gravity.END else setPadding(dp(12), 0, 0, 0) }
+            }
+            return LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                addView(icon, LayoutParams(size, size))
+                addView(name, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                cells.values.forEach { addView(it, LayoutParams(0, LayoutParams.WRAP_CONTENT)) }
+                tag = TableRow(icon, name, cells)
+            }
+        }
+
+        private fun fingerRow(position: Int, recycled: View?): View {
             val view = recycled ?: createRow()
             val row = view.tag as Row
             val entry = entryAt(position)

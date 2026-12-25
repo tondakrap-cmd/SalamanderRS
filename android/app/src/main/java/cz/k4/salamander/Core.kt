@@ -55,6 +55,12 @@ object Core {
     @JvmStatic external fun matching(mask: String, names: Array<String>): String
     @JvmStatic external fun compare(left: Array<String>, right: Array<String>): String
 
+    // Size maps, see src/size_map.rs for the answers. The scan and the layout are not for the UI thread.
+    @JvmStatic external fun openMap(id: String): String
+    @JvmStatic external fun scanMap(id: String, path: String): String
+    @JvmStatic external fun closeMap(id: String): String
+    @JvmStatic external fun layoutMap(id: String, shown: String, width: Float, height: Float, line: Float, unit: Float): String
+
     // Cloud accounts, see src/mobile.rs for the answers.
     @JvmStatic external fun stat(path: String): String
     @JvmStatic external fun cloudAccounts(): String

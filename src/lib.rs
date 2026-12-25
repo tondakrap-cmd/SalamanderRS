@@ -34,6 +34,8 @@ mod xattr;
 mod android;
 #[cfg(any(target_os = "android", test))]
 mod mobile;
+#[cfg(any(target_os = "android", test))]
+mod size_map;
 
 #[cfg(feature = "gui")]
 mod app;

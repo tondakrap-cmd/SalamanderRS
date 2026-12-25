@@ -249,7 +249,7 @@ pub fn prompt_with_check(
 }
 
 /// Informational window with selectable text and a Close button.
-pub fn info(parent: &gtk::ApplicationWindow, title: &str, text: &str) {
+pub fn info(parent: &impl IsA<gtk::Window>, title: &str, text: &str) {
     let (window, content) = dialog_window(parent, title, 460);
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);

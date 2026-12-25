@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::copied::Stamp;
-use crate::model::{count, OpError};
+use crate::model::count;
 use crate::trashed;
 
 /// Older operations are forgotten.
@@ -65,11 +65,18 @@ impl History {
     }
 }
 
-/// "„name“ in directory" or "3 items in directory".
-fn items<'a>(mut paths: impl ExactSizeIterator<Item = &'a PathBuf>) -> (String, String) {
+/// "„name“" or "3 items", and the directories they are in.
+fn items<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> (String, String) {
+    let paths: Vec<_> = paths.collect();
     let number = paths.len();
-    let first = paths.next().cloned().unwrap_or_default();
-    let directory = first.parent().map(|directory| directory.to_string_lossy().into_owned()).unwrap_or_default();
+    let first = paths.first().copied().cloned().unwrap_or_default();
+    let mut directories: Vec<_> = paths.iter().filter_map(|path| path.parent()).collect();
+    directories.sort();
+    directories.dedup();
+    let mut directory = directories.first().map(|directory| directory.to_string_lossy().into_owned()).unwrap_or_default();
+    if directories.len() > 1 {
+        directory.push_str(&format!(" a další složky ({})", directories.len() - 1));
+    }
     let what = if number == 1 { format!("„{}“", wait::name(&first)) } else { count(number, "položku", "položky", "položek") };
     (what, directory)
 }
@@ -232,6 +239,8 @@ mod tests {
         let paths = |names: &[&str]| names.iter().map(|name| Path::new("/a").join(name)).collect::<Vec<_>>();
         let (text, _) = question(&Done::Trashed(paths(&["x.txt"]), 0));
         assert_eq!(text.lines().next(), Some("Obnovit z koše „x.txt“?"));
+        let (text, _) = question(&Done::Trashed(paths(&["b/x", "b/y", "c/x"]), 0));
+        assert_eq!(text.replace('\\', "/"), "Obnovit z koše 3 položky?\n\n/a/b a další složky (1)");
         let moved = paths(&["x", "y"]).into_iter().map(|path| (path, PathBuf::from("/b/x"))).collect();
         assert_eq!(question(&Done::Moved(moved)).0, "Přesunout 2 položky zpět?\n\nZ: /b\nDo: /a".replace('/', std::path::MAIN_SEPARATOR_STR));
         let created = question(&Done::Created(paths(&["n/deep", "n"]))).0;

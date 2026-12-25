@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -19,8 +20,10 @@ use crate::clipboard;
 use crate::compare_ui;
 use crate::config::{Config, HOTPATH_COUNT};
 use crate::dialogs;
+use crate::duplicates;
+use crate::duplicates_ui;
 use crate::find;
-use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask};
+use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask, OpError};
 use crate::ops::{self, Op, OpKind};
 use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
@@ -454,6 +457,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         None,
         &section(&[
             ("Hledat soubory…", "win.find", None),
+            ("Hledat duplicity…", "win.duplicates", None),
             ("Otevřít terminál zde", "win.terminal", None),
         ]),
     );
@@ -1372,6 +1376,7 @@ fn install_actions(
             },
         );
     });
+    fs_action("duplicates", &["<Alt><Shift>F7"], begin_duplicates);
     action("terminal", &["<Control>t"], |window, state| {
         if state.active_panel().is_remote() {
             remote_terminal(window, state);
@@ -1454,7 +1459,8 @@ Zobrazení a nástroje
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
-  Alt+F7 hledat soubory, Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
+  Alt+F7 hledat soubory, Alt+Shift+F7 hledat duplicity v označených složkách nebo v celém panelu,
+  Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
 
 Vzdálené servery (SSH/SFTP)
   Ctrl+K — správce serverů a připojení; servery jsou i v Alt+F1/Alt+F2
@@ -2715,14 +2721,7 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
             if permanent {
                 return ops::delete_permanently(paths);
             }
-            // Their directory may be deleted as well.
-            let remembered: Vec<_> = paths.iter().map(|path| (path.clone(), trashed::remembered(path))).collect();
-            let since = trashed::now();
-            let errors = ops::trash_paths(paths);
-            let deleted = |path: &PathBuf| errors.iter().all(|error| error.source != *path);
-            let done = remembered.into_iter().filter(|(path, _)| deleted(path)).map(|(_, remembered)| remembered);
-            history.add(Done::Trashed(done.collect(), since));
-            errors
+            move_to_trash(paths, &history)
         };
         let text = if permanent { "Mažu" } else { "Přesouvám do koše" };
         run_quietly(&window, &state, &format!("{text} {what}…"), work, |window, state, errors| {
@@ -2731,6 +2730,72 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
             dialogs::show_errors(window, &errors);
         });
     });
+}
+
+/// Moves files to the trash so that it can be undone (blocking).
+fn move_to_trash(paths: Vec<PathBuf>, history: &History) -> Vec<OpError> {
+    // Their directory may be deleted as well.
+    let remembered: Vec<_> = paths.iter().map(|path| (path.clone(), trashed::remembered(path))).collect();
+    let since = trashed::now();
+    let errors = ops::trash_paths(paths);
+    let deleted = |path: &PathBuf| errors.iter().all(|error| error.source != *path);
+    let done = remembered.into_iter().filter(|(path, _)| deleted(path)).map(|(_, remembered)| remembered);
+    history.add(Done::Trashed(done.collect(), since));
+    errors
+}
+
+/// Looks for duplicates in the marked directories, or in the shown one.
+fn begin_duplicates(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    let panel = state.active_panel();
+    let marked = panel.selected_entries().into_iter().filter(|entry| entry.is_marked() || panel.map_targeted() || panel.tree_targeted());
+    let directories = marked.filter(|entry| entry.with_entry(|item| item.is_dir_like()));
+    let mut roots: Vec<PathBuf> = directories.map(|entry| entry.with_entry(|item| item.path.clone())).collect();
+    if roots.is_empty() {
+        roots.push(panel.dir());
+    }
+    let weak_window = window.downgrade();
+    let view = move |path: PathBuf| {
+        if let Some(window) = weak_window.upgrade() {
+            viewer::open(&window, &path);
+        }
+    };
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    let goto = move |path: PathBuf| {
+        if let (Some(state), Some(window), Some(parent)) = (weak_state.upgrade(), weak_window.upgrade(), path.parent()) {
+            state.active_panel().navigate_and_focus(parent, Some(&path));
+            state.active_panel().focus();
+            window.present();
+        }
+    };
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    let delete = move |deletions: Vec<duplicates_ui::Deletion>, deleted: duplicates_ui::Deleted| {
+        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+        let history = state.history.clone();
+        let work = move || {
+            let mut paths = Vec::new();
+            let mut errors = Vec::new();
+            for (kept, copies) in deletions {
+                let (same, different) = duplicates::confirmed(&kept, copies, &AtomicBool::new(false));
+                paths.extend(same);
+                errors.extend(different);
+            }
+            let failed = move_to_trash(paths.clone(), &history);
+            let failures: HashSet<&PathBuf> = failed.iter().map(|error| &error.source).collect();
+            let gone: HashSet<PathBuf> = paths.into_iter().filter(|path| !failures.contains(path)).collect();
+            errors.extend(failed);
+            (gone, errors)
+        };
+        run_quietly(&window, &state, "Porovnávám a přesouvám do koše…", work, |window, state, (gone, errors)| {
+            state.left.reload();
+            state.right.reload();
+            deleted(&gone);
+            dialogs::show_errors(window, &errors);
+        });
+    };
+    let actions = duplicates_ui::Actions { goto: Box::new(goto), view: Box::new(view), delete: Box::new(delete) };
+    duplicates_ui::open(window, roots, actions);
 }
 
 fn open_trash(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {

@@ -64,6 +64,10 @@ mod config;
 #[cfg(feature = "gui")]
 mod dialogs;
 #[cfg(any(feature = "gui", test))]
+mod duplicates;
+#[cfg(feature = "gui")]
+mod duplicates_ui;
+#[cfg(any(feature = "gui", test))]
 mod filediff;
 #[cfg(feature = "gui")]
 mod find;

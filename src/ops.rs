@@ -1294,11 +1294,30 @@ pub fn trash_paths(paths: Vec<PathBuf>) -> Vec<OpError> {
             errors.push(OpError {
                 source: path,
                 target: None,
-                error: error.to_string(),
+                error: trash_error(error),
             });
         }
     }
     errors
+}
+
+/// The beginning of messages of the system about the trash.
+pub const TRASH_FAILED: &str = "Nelze přesunout do koše";
+
+/// The library describes its errors for programmers and in English.
+#[cfg(not(target_os = "android"))]
+fn trash_error(error: trash::Error) -> String {
+    match error {
+        #[cfg(target_os = "linux")]
+        trash::Error::FileSystem { path, source } => format!("{TRASH_FAILED}: {}: {source}", path.to_string_lossy()),
+        trash::Error::Os { description, .. } => format!("{TRASH_FAILED}: {description}"),
+        // Windows says no more when a program uses the file.
+        trash::Error::Unknown { .. } if cfg!(windows) => TRASH_FAILED.to_owned(),
+        trash::Error::Unknown { description } => format!("{TRASH_FAILED}: {description}"),
+        trash::Error::CouldNotAccess { .. } => format!("{TRASH_FAILED}: soubor neexistuje nebo k němu nemáte přístup"),
+        trash::Error::TargetedRoot => format!("{TRASH_FAILED}: je to kořenový adresář"),
+        error => format!("{TRASH_FAILED}: {error}"),
+    }
 }
 
 pub fn delete_permanently(paths: Vec<PathBuf>) -> Vec<OpError> {

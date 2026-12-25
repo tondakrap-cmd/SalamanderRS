@@ -15,6 +15,7 @@ use gtk::prelude::*;
 
 use crate::attrs::{self, AttrChange, ModeChange, ModeSummary, Scope};
 use crate::checksum;
+use crate::holders;
 use crate::model::{
     self, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
     FileEntry,
@@ -466,6 +467,14 @@ fn show(
                 ),
             );
         }
+        // Shown only when some program has it open.
+        let used = gtk::Label::new(None);
+        used.set_xalign(0.0);
+        used.set_wrap(true);
+        used.set_selectable(true);
+        general.attach(&used, 0, row, 2, 1);
+        row += 1;
+        holders::show_in(&used, vec![entry.path.clone()], |found| found);
     } else {
         let dirs = entries
             .iter()

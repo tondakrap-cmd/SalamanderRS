@@ -68,6 +68,8 @@ mod filediff;
 #[cfg(feature = "gui")]
 mod find;
 #[cfg(feature = "gui")]
+mod holders;
+#[cfg(feature = "gui")]
 mod panel;
 #[cfg(feature = "gui")]
 mod places;

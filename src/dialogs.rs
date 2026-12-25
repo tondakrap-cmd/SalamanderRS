@@ -1,8 +1,10 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::holders;
 use crate::model::OpError;
 
 pub(crate) fn dialog_window(
@@ -174,6 +176,17 @@ pub fn show_errors(parent: &gtk::ApplicationWindow, errors: &[OpError]) {
     scrolled.set_propagate_natural_height(true);
     scrolled.set_child(Some(&label));
     content.append(&scrolled);
+
+    let used = errors.iter().filter(|error| holders::suspected(&error.error)).take(10);
+    let used: Vec<PathBuf> = used.flat_map(|error| std::iter::once(&error.source).chain(&error.target)).cloned().collect();
+    if !used.is_empty() {
+        let label = gtk::Label::new(None);
+        label.set_wrap(true);
+        label.set_selectable(true);
+        label.set_xalign(0.0);
+        content.append(&label);
+        holders::show_in(&label, used, |found| format!("{found}. Operaci zopakujte, až soubor zavřete."));
+    }
 
     let close = gtk::Button::with_label("Zavřít");
     close.set_halign(gtk::Align::End);

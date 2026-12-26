@@ -27,8 +27,8 @@ impl Pattern {
 
 pub struct Needle {
     patterns: Vec<Pattern>,
-    /// The longest match in bytes.
-    pub longest: usize,
+    /// How many bytes before the new ones [`Search::is_in`] needs.
+    pub overlap: usize,
 }
 
 impl Needle {
@@ -70,45 +70,77 @@ impl Needle {
         let length = |pattern: &Pattern| -> usize {
             pattern.letters.iter().filter_map(|forms| forms.iter().map(Vec::len).max()).sum()
         };
-        Needle { longest: patterns.iter().map(length).max().unwrap_or(0), patterns }
+        // A character in UTF-8 may miss up to three bytes.
+        Needle { overlap: patterns.iter().map(length).max().unwrap_or(0).max(4) - 1, patterns }
     }
 
-    /// Starts reading a file that begins with `data`. The encodings are chosen by it, otherwise
-    /// a single letter of an old one would be found in the middle of other characters.
+    /// Starts reading a file that begins with `data`.
     pub fn for_file(&self, data: &[u8]) -> Search<'_> {
         let marked = match data {
             [0xff, 0xfe, ..] => Some(Encoding::Utf16Le),
             [0xfe, 0xff, ..] => Some(Encoding::Utf16Be),
             _ => None,
         };
-        let old = std::str::from_utf8(data).is_err_and(|error| error.error_len().is_some());
-        // Where the zeros of Latin letters are tells the order of bytes. In other than text they
-        // are everywhere.
-        let zero_at = |odd: usize| data.iter().skip(odd).step_by(2).any(|byte| *byte == 0);
-        let (even, odd) = (zero_at(0), zero_at(1));
-        let used = |pattern: &&Pattern| match (marked, pattern.encoding) {
-            (Some(marked), encoding) => encoding == marked,
-            (None, Encoding::Utf8) => true,
-            (None, Encoding::Utf16Le) => odd,
-            (None, Encoding::Utf16Be) => even,
-            (None, Encoding::Windows1250 | Encoding::Iso8859_2) => old,
-        };
-        Search { patterns: self.patterns.iter().filter(used).collect(), step: if marked.is_some() { 2 } else { 1 } }
+        Search { needle: self, marked, old: false, cut: 0, even: false, odd: false }
     }
 }
 
+/// Encodings are chosen by what has been read of the file, otherwise a single letter of an old
+/// one would be found in the middle of other characters. The first accent may come late.
 pub struct Search<'a> {
-    patterns: Vec<&'a Pattern>,
-    /// How far from each other characters may begin.
-    step: usize,
+    needle: &'a Needle,
+    marked: Option<Encoding>,
+    /// It is not UTF-8.
+    old: bool,
+    /// How many bytes at the end begin a character in UTF-8.
+    cut: usize,
+    /// Where the zeros of Latin letters are tells the order of bytes in UTF-16. In other than
+    /// text they are everywhere.
+    even: bool,
+    odd: bool,
 }
 
 impl Search<'_> {
-    /// `data` begins at an even offset of the file.
-    pub fn is_in(&self, data: &[u8]) -> bool {
-        self.patterns.iter().any(|pattern| {
+    /// `data` begins at an even offset of the file and its last `new` bytes have not been
+    /// here yet.
+    pub fn is_in(&mut self, data: &[u8], new: usize) -> bool {
+        if self.marked.is_none() {
+            let zero_at = |odd: usize| data.iter().skip(odd).step_by(2).any(|byte| *byte == 0);
+            self.even = self.even || zero_at(0);
+            self.odd = self.odd || zero_at(1);
+        }
+        if !self.old {
+            let unchecked = &data[data.len().saturating_sub(new + self.cut)..];
+            match std::str::from_utf8(unchecked) {
+                Ok(_) => self.cut = 0,
+                Err(error) if error.error_len().is_none() => self.cut = unchecked.len() - error.valid_up_to(),
+                Err(_) => self.old = true,
+            }
+        }
+        self.find(data)
+    }
+
+    /// Nothing follows after `data`, which has been searched already.
+    pub fn is_at_end(&mut self, data: &[u8]) -> bool {
+        // What looked like the beginning of a character is a letter of an old encoding.
+        let another = self.cut > 0 && !self.old;
+        self.old |= another;
+        another && self.find(data)
+    }
+
+    fn find(&self, data: &[u8]) -> bool {
+        let used = |pattern: &&Pattern| match (self.marked, pattern.encoding) {
+            (Some(marked), encoding) => encoding == marked,
+            (None, Encoding::Utf8) => true,
+            (None, Encoding::Utf16Le) => self.odd,
+            (None, Encoding::Utf16Be) => self.even,
+            (None, Encoding::Windows1250 | Encoding::Iso8859_2) => self.old,
+        };
+        // How far from each other characters may begin.
+        let step = if self.marked.is_some() { 2 } else { 1 };
+        self.needle.patterns.iter().filter(used).any(|pattern| {
             let bytes = data.get(pattern.telling..).unwrap_or_default();
-            let mut places = bytes.iter().enumerate().step_by(self.step);
+            let mut places = bytes.iter().enumerate().step_by(step);
             places.any(|(at, byte)| pattern.first[usize::from(*byte)] && pattern.matches(&data[at..]))
         })
     }
@@ -119,7 +151,9 @@ mod tests {
     use super::*;
 
     fn found(text: &str, exact: bool, data: &[u8]) -> bool {
-        Needle::new(text, exact).for_file(data).is_in(data)
+        let needle = Needle::new(text, exact);
+        let mut search = needle.for_file(data);
+        search.is_in(data, data.len()) || search.is_at_end(data)
     }
 
     fn encoded(text: &str, encoding: Encoding) -> Vec<u8> {
@@ -170,6 +204,9 @@ mod tests {
         assert!(!found("š", false, "Ústí".as_bytes()));
         assert!(found("š", false, &encoded("Košice", Encoding::Windows1250)));
         assert!(!found("š", false, b""));
+        // The last letter alone could begin a character in UTF-8.
+        assert!(found("kafé", false, &encoded("kafé", Encoding::Windows1250)));
+        assert!(!found("é", false, "kafé".as_bytes().split_last().unwrap().1));
         assert!(!found("abc", false, b"ab"));
     }
 }

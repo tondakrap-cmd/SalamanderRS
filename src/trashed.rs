@@ -78,7 +78,14 @@ pub fn restore(items: Vec<TrashItem>) -> Vec<OpError> {
     for item in items {
         let original = item.original_path();
         let taken = fs::symlink_metadata(&original).is_ok();
-        let target = if taken { ops::unused_name(&original, false) } else { original.clone() };
+        let target = if taken { ops::unused_name(&original, false) } else { Ok(original.clone()) };
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
+                errors.push(OpError { source: original, target: None, error: error.to_string() });
+                continue;
+            }
+        };
         let result = fs::create_dir_all(&item.original_parent)
             .map_err(|error| error.to_string())
             .and_then(|()| system::restore(item, &target));

@@ -562,6 +562,18 @@ impl Listener for Script {
     }
 }
 
+/// Different answers to conflicts, which are noted.
+struct Answers<F: FnMut(&str) -> ConflictAction>(F, Vec<String>);
+
+impl<F: FnMut(&str) -> ConflictAction> Listener for Answers<F> {
+    fn progress(&mut self, _path: &str, _done: u64, _total: u64) {}
+
+    fn conflict(&mut self, _source: &str, target: &str) -> ConflictAction {
+        self.1.push(target.to_owned());
+        (self.0)(target)
+    }
+}
+
 /// Runs something during a transfer.
 struct Meanwhile<F: FnMut(&str, u64)>(F);
 
@@ -972,6 +984,82 @@ fn two_accounts_of_one_drive_do_not_lose_files() {
         test.ok(true, &[test.cloud("/file")], &target.join("other"));
         assert_eq!((test.names("/"), test.read("/other/file")), (vec!["other".to_owned()], "data".to_owned()));
     }
+}
+
+#[test]
+fn overwrite_all_asks_before_losing_another_source() {
+    for kind in Kind::CLOUD {
+        let test = Test::new(kind);
+        let left = test.dir("left");
+        for name in ["x.txt", "a/x.txt", "b/x.txt", "a/new.txt", "b/new.txt", "a/dir/y.txt", "b/dir/y.txt", "b/dir/z.txt"] {
+            fs::create_dir_all(left.join(name).parent().unwrap()).unwrap();
+            fs::write(left.join(name), name).unwrap();
+        }
+        test.ok(false, &[left.join("x.txt")], &test.cloud(""));
+        let sources = ["a/x.txt", "b/x.txt", "a/new.txt", "b/new.txt", "a/dir", "b/dir"].map(|name| left.join(name));
+        let run = |sources: &[PathBuf], target: &Path| {
+            let mut first = true;
+            let answers = move |_: &str| if std::mem::take(&mut first) { ConflictAction::OverwriteAll } else { ConflictAction::Skip };
+            let mut script = Answers(answers, Vec::new());
+            let result = transfer::run(&test.drives, true, sources, target, &AtomicBool::new(false), &mut script);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            script.1.iter().map(|target| target.rsplit('/').next().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&sources, &test.cloud("")), ["x.txt", "x.txt", "new.txt", "y.txt"]);
+        assert_eq!(test.names("/"), ["dir", "new.txt", "x.txt"]);
+        for (path, text) in [("/x.txt", "a/x.txt"), ("/new.txt", "a/new.txt"), ("/dir/y.txt", "a/dir/y.txt"), ("/dir/z.txt", "b/dir/z.txt")] {
+            assert_eq!(test.read(path), text);
+        }
+        for name in ["b/x.txt", "b/new.txt", "b/dir/y.txt"] {
+            assert_eq!(fs::read_to_string(left.join(name)).unwrap(), name);
+        }
+        assert!(!left.join("a/x.txt").exists() && !left.join("b/dir/z.txt").exists());
+
+        // The same within the account, where things are only renamed.
+        let service = test.service();
+        let cancel = AtomicBool::new(false);
+        for name in ["/one", "/two", "/target"] {
+            service.create_directory(name, None, &cancel).unwrap();
+        }
+        test.ok(false, &[left.join("b/x.txt")], &test.cloud("/one"));
+        test.ok(false, &[left.join("b/x.txt"), left.join("b/new.txt")], &test.cloud("/two"));
+        let moved = ["/one/x.txt", "/two/x.txt", "/two/new.txt"].map(|name| test.cloud(name));
+        let mut script = Answers(|_: &str| ConflictAction::Skip, Vec::new());
+        let result = transfer::run(&test.drives, true, &moved, &test.cloud("/target"), &cancel, &mut script);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!((script.1.len(), test.names("/two")), (1, vec!["x.txt".to_owned()]));
+
+        // Confirmed once more, the answer is for all.
+        for name in ["c/p", "c/q", "d/p", "d/q"] {
+            fs::create_dir_all(left.join(name).parent().unwrap()).unwrap();
+            fs::write(left.join(name), name).unwrap();
+        }
+        let sources = ["c/p", "c/q", "d/p", "d/q"].map(|name| left.join(name));
+        let (result, conflicts) = test.run(true, &sources, &test.cloud(""), ConflictAction::OverwriteAll);
+        assert!(result.errors.is_empty() && conflicts.len() == 1, "{:?} {conflicts:?}", result.errors);
+        assert_eq!((test.read("/p"), test.read("/q")), ("d/p".to_owned(), "d/q".to_owned()));
+    }
+}
+
+/// A new directory is known to be empty, so nobody asks about each file in it.
+#[test]
+fn upload_of_a_directory_needs_no_questions_to_the_service() {
+    let test = Test::new(Kind::OneDrive);
+    let dir = test.dir("left/dir");
+    test.names("/");
+    let requests = |count: usize| {
+        for number in 0..count {
+            fs::write(dir.join(number.to_string()), "x").unwrap();
+        }
+        test.fake.state().requests.clear();
+        test.ok(false, &[dir.clone()], &test.cloud(""));
+        let requests = test.fake.state().requests.len();
+        transfer::delete(&test.drives, &[test.cloud("/dir")], &AtomicBool::new(false), &mut Answers(|_: &str| ConflictAction::Abort, Vec::new()));
+        requests
+    };
+    let (few, more) = (requests(1), requests(5));
+    let each = (more - few) / 4;
+    assert!(each <= 2, "{each} requests for each file");
 }
 
 #[test]

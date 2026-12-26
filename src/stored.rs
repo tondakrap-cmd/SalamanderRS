@@ -30,19 +30,19 @@ pub fn read_lines(path: &Path) -> io::Result<Option<String>> {
         Ok(text) => text.into_bytes(),
         Err(error) => error.into_bytes(),
     };
-    set_aside(path);
+    set_aside(path)?;
     let whole = data.split(|byte| *byte == b'\n').filter(|line| !line.contains(&0));
     let lines: Vec<&str> = whole.filter_map(|line| std::str::from_utf8(line).ok()).collect();
     Ok(Some(lines.join("\n")))
 }
 
-/// Copies a damaged file next to itself, because it is going to be replaced.
-pub fn set_aside(path: &Path) {
+/// Copies a damaged file next to itself, because it is going to be replaced. When it fails, the
+/// file must not be used: nothing else than the original has what could not be understood.
+pub fn set_aside(path: &Path) -> io::Result<()> {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
-    if let Err(error) = fs::copy(path, PathBuf::from(name)) {
-        eprintln!("salamander-rs: nelze zálohovat {}: {error}", path.to_string_lossy());
-    }
+    let copied = fs::copy(path, PathBuf::from(name));
+    copied.map(drop).map_err(|error| io::Error::new(error.kind(), format!("je poškozený a nelze ho zálohovat: {error}")))
 }
 
 /// Replaces the file through a temporary one, so that a crash never leaves it truncated.
@@ -104,6 +104,23 @@ mod tests {
         fs::write(&path, b"a=1\nb=\xe9\nc=\0\0\nd=4\n").unwrap();
         assert_eq!(read_lines(&path).unwrap().unwrap(), "a=1\nd=4\n");
         assert_eq!(fs::read(temp.path().join("file.bak")).unwrap(), fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn damaged_file_without_a_backup_is_not_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, b"a=1\nb=\xe9\n").unwrap();
+        fs::create_dir(temp.path().join("file.bak")).unwrap();
+        let (stored, _) = StoredFile::open(path.clone(), read_lines);
+        let error = stored.write("a=2\n").unwrap_err().to_string();
+        assert!(error.contains("nelze ho zálohovat"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"a=1\nb=\xe9\n");
+
+        fs::remove_dir(temp.path().join("file.bak")).unwrap();
+        let (stored, content) = StoredFile::open(path.clone(), read_lines);
+        stored.write(&content.replace('1', "2")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a=2\n");
     }
 
     #[test]

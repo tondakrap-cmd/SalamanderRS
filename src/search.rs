@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::Mask;
-use crate::needle::Needle;
+use crate::needle::{Needle, Search};
 use crate::sys;
 
 #[derive(Clone, Debug)]
@@ -116,8 +116,7 @@ pub fn search(query: &Query, cancel: &AtomicBool, mut on_event: impl FnMut(FindE
 /// Streams the file looking for `needle`.
 fn contains(path: &Path, needle: &Needle, buffer: &mut [u8], cancel: &AtomicBool) -> io::Result<bool> {
     let mut file = File::open(path)?;
-    let overlap = needle.longest.saturating_sub(1);
-    let mut window: Vec<u8> = Vec::with_capacity(buffer.len() + overlap);
+    let mut window: Vec<u8> = Vec::with_capacity(buffer.len() + needle.overlap + 1);
     let mut search = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -125,15 +124,15 @@ fn contains(path: &Path, needle: &Needle, buffer: &mut [u8], cancel: &AtomicBool
         }
         let read = file.read(buffer)?;
         if read == 0 {
-            return Ok(false);
+            return Ok(search.is_some_and(|mut search: Search| search.is_at_end(&window)));
         }
         window.extend_from_slice(&buffer[..read]);
-        if search.get_or_insert_with(|| needle.for_file(&buffer[..read])).is_in(&window) {
+        if search.get_or_insert_with(|| needle.for_file(&buffer[..read])).is_in(&window, read) {
             return Ok(true);
         }
         // An even number, characters of UTF-16 begin at even places.
-        let read = window.len().saturating_sub(overlap) & !1;
-        window.drain(..read);
+        let done = window.len().saturating_sub(needle.overlap) & !1;
+        window.drain(..done);
     }
 }
 
@@ -201,6 +200,26 @@ mod tests {
         let mut sensitive = query(root, "*", "needle");
         sensitive.case_sensitive = true;
         assert_eq!(run(&sensitive), vec![root.join("small.txt")]);
+    }
+
+    #[test]
+    fn first_accent_comes_late() {
+        const BLOCK: usize = 256 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let found = |start: usize, rest: &[u8], text: &str| {
+            fs::write(temp.path().join("file"), [&vec![b'x'; start], rest].concat()).unwrap();
+            !run(&query(temp.path(), "file", text)).is_empty()
+        };
+        // Also when the word is in two blocks.
+        for start in [BLOCK, BLOCK - 1, BLOCK - 2, BLOCK - 3, 3 * BLOCK + 1] {
+            assert!(found(start, b"k\xf9\xf2", "kůň"), "{start}");
+            assert!(found(start, b"k\xf9\xf2 and more", "kun"), "{start}");
+            // At the very end it could begin a character in UTF-8.
+            assert!(found(start, b"kaf\xe9", "kafé"), "{start}");
+            // UTF-8 cut by the end of the block: no letter of the old encoding is there.
+            assert!(!found(start, "Ústí €€".as_bytes(), "š"), "{start}");
+            assert!(found(start, "Ústí €€".as_bytes(), "ústí"), "{start}");
+        }
     }
 
     #[test]

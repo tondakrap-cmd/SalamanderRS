@@ -425,7 +425,7 @@ fn read_json(path: &Path) -> std::io::Result<Option<Value>> {
     let Some(data) = stored::read(path)? else { return Ok(None) };
     let value = serde_json::from_slice(&data);
     if value.is_err() {
-        stored::set_aside(path);
+        stored::set_aside(path)?;
     }
     Ok(value.ok())
 }

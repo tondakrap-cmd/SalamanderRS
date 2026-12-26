@@ -34,6 +34,37 @@ impl Stamp {
     }
 }
 
+/// An entry before it was copied, to recognize that it is still the same one.
+#[derive(Clone, Copy, Debug)]
+pub struct Original {
+    stamp: Stamp,
+    /// Not known on a server.
+    mark: Option<portable::Mark>,
+}
+
+impl Original {
+    pub fn of(path: &Path, metadata: &fs::Metadata) -> Original {
+        let stamp = Stamp::of(metadata);
+        // What is in a directory is compared one by one.
+        let mark = if stamp == Stamp::Directory { None } else { portable::Mark::of(path, metadata) };
+        Original { stamp, mark }
+    }
+
+    pub fn at(path: &Path) -> io::Result<Original> {
+        fs::symlink_metadata(path).map(|metadata| Original::of(path, &metadata))
+    }
+
+    pub fn is_same(&self, now: &Original) -> bool {
+        self.stamp == now.stamp && self.mark.is_none_or(|mark| now.mark.is_some_and(|now| mark.is_same(&now)))
+    }
+}
+
+impl From<Stamp> for Original {
+    fn from(stamp: Stamp) -> Original {
+        Original { stamp, mark: None }
+    }
+}
+
 /// Paths, sizes and times of a file or a whole tree in a few bytes, to recognize later whether
 /// somebody has worked with it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -72,17 +103,17 @@ impl Contents {
 
 #[derive(Default)]
 pub struct Copied {
-    entries: HashMap<PathBuf, Stamp>,
+    entries: HashMap<PathBuf, Original>,
 }
 
 impl Copied {
-    /// `stamp` is from the time before the copying began.
-    pub fn add(&mut self, path: &Path, stamp: Stamp) {
-        self.entries.insert(path.to_path_buf(), stamp);
+    /// `original` is from the time before the copying began.
+    pub fn add(&mut self, path: &Path, original: impl Into<Original>) {
+        self.entries.insert(path.to_path_buf(), original.into());
     }
 
-    pub fn contains(&self, path: &Path, now: Stamp) -> bool {
-        self.entries.get(path) == Some(&now)
+    pub fn contains(&self, path: &Path, now: impl Into<Original>) -> bool {
+        self.entries.get(path).is_some_and(|original| original.is_same(&now.into()))
     }
 
     /// Deletes everything copied from `root` on the disk and reports what had to stay.
@@ -98,15 +129,15 @@ impl Copied {
             errors.push(OpError { source: path.to_path_buf(), target: None, error });
             false
         };
-        let now = match fs::symlink_metadata(path) {
-            Ok(metadata) => Stamp::of(&metadata),
+        let now = match Original::at(path) {
+            Ok(now) => now,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
             Err(error) => return fail(error.to_string()),
         };
         if !self.contains(path, now) {
             return fail(LEFT.to_owned());
         }
-        if now != Stamp::Directory {
+        if now.stamp != Stamp::Directory {
             return match portable::remove_file(path) {
                 Ok(()) => true,
                 Err(error) => fail(error.to_string()),
@@ -140,9 +171,9 @@ mod tests {
     use super::*;
 
     fn add_tree(copied: &mut Copied, path: &Path) {
-        let stamp = Stamp::of(&fs::symlink_metadata(path).unwrap());
-        copied.add(path, stamp);
-        if stamp == Stamp::Directory {
+        let original = Original::at(path).unwrap();
+        copied.add(path, original);
+        if original.stamp == Stamp::Directory {
             for entry in fs::read_dir(path).unwrap() {
                 add_tree(copied, &entry.unwrap().path());
             }
@@ -174,6 +205,37 @@ mod tests {
         for name in ["a", "sub/deep/c", "done"] {
             assert!(!root.join(name).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn another_file_with_the_same_size_and_time_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        fs::create_dir(&root).unwrap();
+        let time = SystemTime::now() - std::time::Duration::from_secs(1000);
+        let write = |path: &Path, text: &str| {
+            fs::write(path, text).unwrap();
+            crate::sys::set_times(path, None, Some(time)).unwrap();
+        };
+        for name in ["replaced", "rewritten", "same", "linked"] {
+            write(&root.join(name), "before");
+        }
+        fs::hard_link(root.join("linked"), root.join("linked too")).unwrap();
+        let mut copied = Copied::default();
+        add_tree(&mut copied, &root);
+        // Times on the disk are not finer than a tick of the system clock.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        write(&temp.path().join("new"), "AFTER!");
+        fs::rename(temp.path().join("new"), root.join("replaced")).unwrap();
+        fs::remove_file(root.join("rewritten")).unwrap();
+        write(&root.join("rewritten"), "AFTER!");
+
+        let errors = copied.remove(&root);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for name in ["replaced", "rewritten"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "AFTER!");
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]

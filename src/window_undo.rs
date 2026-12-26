@@ -65,7 +65,7 @@ impl History {
         if replaced.is_empty() {
             return;
         }
-        let stays = |path: &PathBuf| !replaced.contains(&ops::path_key(path));
+        let stays = |path: &PathBuf| !replaced.contains(&crate::arrived::path_key(path));
         let mut list = self.list();
         for done in list.iter_mut() {
             let left = match &**done {

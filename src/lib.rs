@@ -7,6 +7,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod archive;
+mod arrived;
 #[cfg(any(windows, test))]
 mod cloud;
 mod copied;

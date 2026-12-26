@@ -1,16 +1,18 @@
 //! Copying, moving and deleting whole trees between the disk and remote drives.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
 use crate::attrs::AttrChange;
 use crate::archive::{self, JobResult};
+use crate::arrived::{self, Arrived};
+use crate::copied::Original;
 use crate::model::OpError;
 use crate::ops::{self, ConflictAction};
 use crate::portable;
@@ -67,9 +69,11 @@ struct Job<'a> {
     listener: &'a mut dyn Listener,
     /// The answer for all further conflicts.
     all: Option<ConflictAction>,
-    /// Files put on the disk by this job. Another source with the same name does not replace
-    /// them without asking.
-    arrived: HashSet<String>,
+    /// The directory everything goes to.
+    root: PathBuf,
+    arrived: Arrived,
+    /// The answer applies also to what has arrived.
+    overwrite_arrived: bool,
     result: JobResult,
 }
 
@@ -106,17 +110,9 @@ fn disk_item(path: &Path) -> Result<Option<Item>> {
 }
 
 /// Tells whether a file is still the one that was transferred.
-#[derive(Eq, PartialEq)]
 enum Version {
-    /// Identity of the file, its size and time of modification.
-    Disk((u64, u64), u64, Option<SystemTime>),
+    Disk(Original),
     Cloud(String),
-}
-
-fn disk_version(path: &Path) -> Result<Version> {
-    let metadata = fs::symlink_metadata(path).map_err(disk_error)?;
-    let identity = portable::file_identity(path).map_err(disk_error)?;
-    Ok(Version::Disk(identity, metadata.len(), metadata.modified().ok()))
 }
 
 /// What is in the target directory, asked for once instead of for every file.
@@ -135,7 +131,20 @@ impl Existing {
     }
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
+    fn new(moving: bool, root: &Path, cancel: &'a AtomicBool, listener: &'a mut dyn Listener) -> Job<'a> {
+        Job {
+            moving,
+            cancel,
+            listener,
+            all: None,
+            root: root.to_path_buf(),
+            arrived: Arrived::default(),
+            overwrite_arrived: false,
+            result: JobResult::default(),
+        }
+    }
+
     fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
     }
@@ -191,12 +200,24 @@ impl Job<'_> {
         Ok(Some(existing))
     }
 
+    /// Whether the target is there, or could be, because this job has put it there.
+    fn has_arrived(&self, target: &End) -> bool {
+        self.arrived.has(Path::new(&target.text()), &self.root, |directory, name| match target {
+            End::Disk(_) => arrived::listed(directory, name),
+            End::Cloud(service, _) => !service.ignores_case(),
+        })
+    }
+
     /// Asks what to do with a file that exists; the answer is about this one only.
     fn replace(&mut self, source: &End, target: &End) -> Result<ConflictAction> {
-        let arrived = self.arrived.contains(&target.text().to_lowercase());
+        let arrived = self.has_arrived(target);
         let action = match self.all {
-            Some(action) if !(arrived && action == ConflictAction::OverwriteAll) => action,
-            _ => self.listener.conflict(&source.text(), &target.text()),
+            Some(action) if !arrived || self.overwrite_arrived || action != ConflictAction::OverwriteAll => action,
+            _ => {
+                let action = self.listener.conflict(&source.text(), &target.text());
+                self.overwrite_arrived |= arrived && action == ConflictAction::OverwriteAll;
+                action
+            }
         };
         let one = match action {
             ConflictAction::Overwrite | ConflictAction::Skip | ConflictAction::KeepBoth => return Ok(action),
@@ -293,9 +314,10 @@ impl Job<'_> {
                 return super::other("jméno není v tomto systému povolené");
             }
         }
-        let mut present = match (existing, target) {
-            (Some(existing), _) => existing.get(&item.name),
-            (None, target) => self.item(target)?.map(|item| item.kind),
+        let mut present = match existing {
+            // The list is from the beginning.
+            Some(existing) if !self.arrived.may_be(Path::new(&target.text())) => existing.get(&item.name),
+            _ => self.item(target)?.map(|item| item.kind),
         };
         let mut target = target;
         let another;
@@ -326,6 +348,7 @@ impl Job<'_> {
             if self.moving && present.is_none() {
                 match service.rename(&from.path, &to.path, self.cancel) {
                     Ok(()) => {
+                        self.arrived.add(Path::new(&target.text()));
                         self.result.done += 1;
                         return Ok(true);
                     }
@@ -363,9 +386,7 @@ impl Job<'_> {
                 }
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
-                if matches!(target, End::Disk(_)) {
-                    self.arrived.insert(target.text().to_lowercase());
-                }
+                self.arrived.add(Path::new(&target.text()));
                 if let Some(version) = version {
                     self.delete_source(source, &version)?;
                 }
@@ -387,6 +408,7 @@ impl Job<'_> {
                 End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
                 End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
+            self.arrived.add(Path::new(&target.text()));
         }
         let children = self.children(source)?;
         let existing = self.existing(target, new)?;
@@ -403,7 +425,7 @@ impl Job<'_> {
 
     fn version(&self, source: &End) -> Result<Version> {
         match source {
-            End::Disk(path) => disk_version(path),
+            End::Disk(path) => Original::at(path).map(Version::Disk).map_err(disk_error),
             End::Cloud(service, place) => service.version(&place.path, self.cancel).map(Version::Cloud),
         }
     }
@@ -412,7 +434,9 @@ impl Job<'_> {
     fn delete_source(&self, source: &End, version: &Version) -> Result<()> {
         match (source, version) {
             (End::Cloud(service, place), Version::Cloud(version)) => service.delete(&place.path, Some(version), self.cancel),
-            (End::Disk(path), version) if disk_version(path)? == *version => fs::remove_file(path).map_err(disk_error),
+            (End::Disk(path), Version::Disk(version)) if version.is_same(&Original::at(path).map_err(disk_error)?) => {
+                fs::remove_file(path).map_err(disk_error)
+            }
             _ => super::other(super::CHANGED),
         }
     }
@@ -448,15 +472,7 @@ impl Job<'_> {
                     if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
                         let _ = crate::sys::set_times(&part, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
                     }
-                    if !replace {
-                        reserve(path)?;
-                    }
-                    fs::rename(&part, path).map_err(|error| {
-                        if !replace {
-                            let _ = fs::remove_file(path);
-                        }
-                        disk_error(error)
-                    })
+                    portable::put_in_place(&part, path, replace).map_err(disk_error)
                 });
                 if finished.is_err() {
                     let _ = fs::remove_file(&part);
@@ -536,13 +552,6 @@ impl Job<'_> {
     }
 }
 
-/// Creates the empty file `path`, which only then may be replaced by a downloaded one. Fails when
-/// something has appeared there meanwhile. Shared storage of Android can neither rename without
-/// replacing nor make hard links.
-fn reserve(path: &Path) -> Result<()> {
-    fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop).map_err(disk_error)
-}
-
 /// An unused hidden name in the directory of `target`.
 fn partial(target: &Path) -> Result<PathBuf> {
     let mut random = [0; 6];
@@ -559,7 +568,7 @@ pub fn run(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
+    let mut job = Job::new(moving, directory, cancel, listener);
     let mut body = || -> Result<()> {
         let start = End::new(drives, directory).and_then(|end| match job.item(&end)?.map(|item| item.kind) {
             Some(ItemKind::Directory | ItemKind::DirectoryLink) => Ok((job.existing(&end, false)?, end)),
@@ -629,7 +638,7 @@ pub fn save(
 
 /// Deletes `sources`, all of them on remote drives.
 pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
+    let mut job = Job::new(false, Path::new(""), cancel, listener);
     let mut body = || -> Result<()> {
         for path in sources {
             job.check_cancel()?;
@@ -659,7 +668,7 @@ pub fn set_attributes(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, arrived: HashSet::new(), result: JobResult::default() };
+    let mut job = Job::new(false, Path::new(""), cancel, listener);
     let mut body = || -> Result<()> {
         for path in sources {
             let found = End::new(drives, path).and_then(|end| {

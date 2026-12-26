@@ -707,6 +707,33 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_move_deletes_nothing_on_the_server() {
+        use crate::remote::{conn::tests::{registered, with_session}, servers::Server};
+        let (Some(first), Some(second)) = (local_session(), local_session()) else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let [remote, local] = ["remote", "local"].map(|name| temp.path().join(name));
+        fs::create_dir(&local).unwrap();
+        tree(&remote);
+        let server = |host: &str| Server { host: host.to_owned(), ..Server::new() };
+        let (left, kept) = (registered(&server("a.invalid"), None), registered(&server("b.invalid"), None));
+        let (mut first, mut second) = (with_session(&left, first), with_session(&kept, second));
+        let no = AtomicBool::new(false);
+        let items = [remote.join("dir")];
+
+        // The user connects elsewhere while the files are coming.
+        let mut disconnect = |_: &Path| left.disconnect();
+        let result = move_down_with(&mut first, "test".to_owned(), &items, &local, true, &no, &mut disconnect);
+        assert!(!result.errors.is_empty());
+        assert!(remote.join("dir/a.txt").exists() && remote.join("dir/sub/b.bin").exists());
+
+        // Another server goes on.
+        let result = move_down_with(&mut second, "test".to_owned(), &items, &local, true, &no, &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(!remote.join("dir").exists() && local.join("dir/sub/b.bin").exists());
+        kept.disconnect();
+    }
+
+    #[test]
     fn upload_download_and_delete_trees() {
         let Some(mut sftp) = local_session() else { return };
         let temp = tempfile::tempdir().unwrap();

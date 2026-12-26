@@ -7,13 +7,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::askpass::{self, AskpassServer, PromptKind};
 use super::log;
 use super::servers::{AuthMethod, Server};
-use super::sftp::{Sftp, SftpError};
+use super::sftp::{Killer, Sftp, SftpError};
 use crate::sodium::Secret;
 
 pub type PromptHandler = Box<dyn Fn(PromptKind, &str) -> Option<Secret> + Send + Sync>;
@@ -24,7 +24,18 @@ pub struct Connection {
     control_path: PathBuf,
     askpass: AskpassServer,
     browse: Mutex<Option<Sftp>>,
+    sessions: Mutex<Sessions>,
 }
+
+/// Sessions of a connection, also those that belong to running operations.
+#[derive(Default)]
+struct Sessions {
+    open: Vec<Killer>,
+    /// How many times the connection was closed.
+    closings: u32,
+}
+
+const CLOSED: &str = "server byl odpojen";
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Connection>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Connection>>>> = OnceLock::new();
@@ -45,6 +56,7 @@ pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
 pub fn forget(id: &str) {
     if let Some(connection) = get(id) {
         connection.unregister();
+        connection.interrupt();
         std::thread::spawn(move || connection.disconnect());
     }
 }
@@ -234,12 +246,14 @@ impl Connection {
         };
         remembered.connected.store(true, Ordering::Relaxed);
         log::log(&label, "CONNECTED", &format!("SFTP v{}, domov {}", sftp.version, super::path_text(&home)));
+        let sessions = Mutex::new(Sessions { open: vec![sftp.killer()], closings: 0 });
         let connection = Arc::new(Connection {
             server,
             home,
             control_path,
             askpass,
             browse: Mutex::new(Some(sftp)),
+            sessions,
         });
         registry()
             .lock()
@@ -252,9 +266,36 @@ impl Connection {
         self.server.label()
     }
 
-    /// A separate SFTP session for a long transfer, multiplexed over the ControlMaster.
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A separate SFTP session for a long transfer, multiplexed over the ControlMaster. A file
+    /// opened by F4 before the disconnect can still be uploaded where it came from.
     pub fn session(&self) -> Result<Sftp, String> {
-        spawn_sftp(&self.server, &self.control_path, &self.askpass)
+        let closings = self.sessions().closings;
+        let session = spawn_sftp(&self.server, &self.control_path, &self.askpass)?;
+        self.track(session, closings)
+    }
+
+    /// Notes a session, unless the connection was closed since there were so many `closings`.
+    fn track(&self, session: Sftp, closings: u32) -> Result<Sftp, String> {
+        let mut sessions = self.sessions();
+        if sessions.closings != closings {
+            session.killer().kill();
+            return Err(CLOSED.to_owned());
+        }
+        sessions.open.retain(Killer::is_needed);
+        sessions.open.push(session.killer());
+        Ok(session)
+    }
+
+    /// Ends what runs over this connection. Without a ControlMaster (Windows) each session has a
+    /// connection of its own and would go on, e.g. delete what it has moved.
+    fn interrupt(&self) {
+        let mut sessions = self.sessions();
+        sessions.closings += 1;
+        sessions.open.drain(..).for_each(|session| session.kill());
     }
 
     /// Runs `operation` on the shared browsing session, reconnecting once if it died.
@@ -262,6 +303,9 @@ impl Connection {
         let mut session = self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for attempt in 0..2 {
             if session.is_none() {
+                if self.sessions().closings > 0 {
+                    return Err(CLOSED.to_owned());
+                }
                 *session = Some(self.session()?);
             }
             match operation(session.as_mut().expect("session present")) {
@@ -300,6 +344,8 @@ impl Connection {
     /// Closes the sessions and the ControlMaster.
     pub fn disconnect(&self) {
         self.unregister();
+        // First, because browsing may be waiting for the server.
+        self.interrupt();
         *self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if cfg!(windows) {
             return;
@@ -359,15 +405,44 @@ pub mod tests {
 
     /// Registered like a real connection, but without ssh.
     pub fn registered(server: &Server, session: Option<Sftp>) -> Arc<Connection> {
+        let sessions = Mutex::new(Sessions { open: session.iter().map(Sftp::killer).collect(), closings: 0 });
         let connection = Arc::new(Connection {
             server: server.clone(),
             home: PathBuf::from("/"),
             control_path: std::env::temp_dir().join(format!("cm-{}", crate::sodium::random_hex(8))),
             askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
             browse: Mutex::new(session),
+            sessions,
         });
         registry().lock().unwrap().insert(server.id.clone(), Arc::clone(&connection));
         connection
+    }
+
+    /// As if `session` was opened by [`Connection::session`].
+    pub fn with_session(connection: &Connection, session: Sftp) -> Sftp {
+        connection.track(session, 0).unwrap()
+    }
+
+    /// The server does not answer to browsing until this is dropped.
+    pub fn delay(connection: &Connection) -> MutexGuard<'_, Option<Sftp>> {
+        connection.browse.lock().unwrap()
+    }
+
+    #[test]
+    fn disconnecting_ends_only_sessions_of_the_connection() {
+        let open = || crate::remote::sftp::tests::local_session();
+        let (Some(browsing), Some(job), Some(late), Some(other)) = (open(), open(), open(), open()) else { return };
+        let server = |host: &str| Server { host: host.to_owned(), ..Server::new() };
+        let (closed, kept) = (registered(&server("a.invalid"), Some(browsing)), registered(&server("b.invalid"), None));
+        let (mut job, mut other) = (with_session(&closed, job), with_session(&kept, other));
+        assert!(job.stat(Path::new("/")).is_ok() && closed.browse(|sftp| sftp.stat(Path::new("/"))).is_ok());
+        closed.disconnect();
+        assert!(job.stat(Path::new("/")).is_err());
+        assert_eq!(closed.browse(|sftp| sftp.stat(Path::new("/"))).err().unwrap(), CLOSED);
+        // One that was only being opened.
+        assert_eq!(closed.track(late, 0).err().unwrap(), CLOSED);
+        assert!(other.stat(Path::new("/")).is_ok());
+        kept.disconnect();
     }
 
     #[test]

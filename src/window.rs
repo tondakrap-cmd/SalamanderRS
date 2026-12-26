@@ -3320,8 +3320,49 @@ mod tests {
         panel.navigate(&target);
         wait_for("archive again", || shown() == ["inside.txt"]);
 
+        leaving_a_server();
         operations_from_the_tree();
         crate::pdf_view::tests::pages_that_fail(|what, done| wait_for(what, done));
+    }
+
+    /// Another server with the same id must not get operations on entries of the one left.
+    fn leaving_a_server() {
+        use crate::remote::{conn::tests::{delay, registered}, servers::Server, sftp::tests::local_session, virtual_path};
+        let (Some(first), Some(second)) = (local_session(), local_session()) else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("remote")).unwrap();
+        fs::write(root.join("remote/file"), "").unwrap();
+        let panel = Panel::new(Some(&root), None, false, false);
+        wait_for("directory", || panel.shown_names() == ["remote"]);
+
+        // The answer of the first server comes only after the second one is connected.
+        let server = Server { host: "a.invalid".to_owned(), ..Server::new() };
+        let old = registered(&server, Some(first));
+        let there = virtual_path(&server.id, &root.join("remote"));
+        let answer = delay(&old);
+        panel.navigate(&there);
+        wait_for("the first server is asked", || Arc::strong_count(&old) == 3);
+        panel.leave_server(&server.id);
+        let new = registered(&Server { host: "b.invalid".to_owned(), ..server.clone() }, Some(second));
+        drop(answer);
+        wait_for("the first server has answered", || Arc::strong_count(&old) == 1);
+        let since = std::time::Instant::now();
+        wait_for("a moment", || since.elapsed() > Duration::from_millis(300));
+        assert!(panel.remote().is_none());
+        assert_eq!(panel.shown_names(), ["remote"]);
+
+        // What is shown goes at once, before anything else is read.
+        panel.navigate(&there);
+        wait_for("the second server", || panel.shown_names() == ["file"]);
+        panel.mark_all();
+        panel.leave_server("another");
+        assert_eq!(panel.remote_selection().len(), 1);
+        panel.leave_server(&server.id);
+        assert!(panel.remote().is_none() && panel.cursor_entry().is_none());
+        assert_eq!(panel.selected_or_cursor(), [] as [PathBuf; 0]);
+        old.disconnect();
+        new.disconnect();
     }
 
     /// What operations started in the tree of the preview act on.

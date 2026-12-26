@@ -377,7 +377,9 @@ pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowS
                 return;
             }
             remote::conn::forget(&server.id);
-            leave_server(state, &server.id);
+            for panel in [&state.left, &state.right] {
+                panel.leave_server(&server.id);
+            }
             connect_server(window, state, server, which);
         });
     }
@@ -572,17 +574,10 @@ fn disconnect(state: &Rc<WindowState>, id: &str) {
     let Some(connection) = Link::get(id) else { return };
     let label = connection.server().label();
     std::thread::spawn(move || connection.disconnect());
-    leave_server(state, id);
-    state.flash(&format!("Odpojeno: {label}"));
-}
-
-/// Panels must not go on showing what is no longer connected.
-fn leave_server(state: &Rc<WindowState>, id: &str) {
     for panel in [&state.left, &state.right] {
-        if panel.remote().is_some_and(|(panel_id, _)| panel_id == id) || panel.sql().is_some_and(|place| place.id == id) {
-            panel.navigate_home();
-        }
+        panel.leave_server(id);
     }
+    state.flash(&format!("Odpojeno: {label}"));
 }
 
 /// Closes every connection (application exit).

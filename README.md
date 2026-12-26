@@ -45,11 +45,13 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
 **Panely**
 - sloupce Název (s ikonou podle MIME typu), Přípona, Velikost, Změněno, Práva
   (`rwxr-sr-t`), Vlastník:Skupina; viditelnost sloupců se nastavuje v *Zobrazit → Sloupce*
-- adresáře vždy nahoře, řazení klikem na záhlaví nebo Ctrl+F3–F6
+- adresáře vždy nahoře, řazení klikem na záhlaví nebo Ctrl+F3–F6; jména podle české abecedy
+  (č za c, ch za h) a čísla podle hodnoty (`file2` před `file10`)
 - informační řádek s položkou pod kurzorem (cíl symlinku, práva, vlastník)
 - stavový řádek se součty výběru a volným místem na svazku
 - automatická obnova při změnách na disku (inotify přes GIO)
-- rychlé hledání: stačí začít psát jméno (podporuje `*` a `?`)
+- rychlé hledání: stačí začít psát jméno (podporuje `*` a `?`); háčky a čárky psát nemusíte,
+  `prilis` najde i „Příliš“, stejně ve filtru a v hledání souborů
 - filtr (Ctrl+F, pole vedle menu): s každým znakem omezí seznam aktivního panelu na jména se
   zadaným textem, i s `*` a `?`; hledá kdekoli ve jménu, nebo od začátku (Nástroje → Nastavení…).
   Každý panel má svůj filtr, Esc nebo přechod do jiné složky ho zruší. Operace i výběr se týkají
@@ -66,14 +68,30 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
   se čeká, a čekání lze zrušit (Esc)
 
 **Soubory**
-- kopírování a přesun s řešením konfliktů a průběhem (zachovává práva i časy)
+- kopírování a přesun s řešením konfliktů a průběhem (zachovává práva i časy); při konfliktu jde
+  i **ponechat oba** soubory, druhý se uloží jako `jméno (2).txt`, a stejně vznikne kopie v téže složce
+- okno operace ukazuje rychlost a zbývající čas a operaci jde pozastavit; když se data do cíle
+  nejspíš nevejdou, program to řekne předem
+- **práce na pozadí**: tlačítkem *Na pozadí* se panely hned uvolní a operace má řádek nad funkčními
+  klávesami; její dotazy a chyby tam počkají, Ctrl+B ukáže její okno
+- **vrácení poslední operace** (Ctrl+Z): kopírování, přesun, přejmenování, smazání do koše i nová
+  složka nebo soubor, vždy po potvrzení; přepsané soubory se vrátit nedají
+- *Soubor → Koš…* ukáže smazané položky a obnoví je na původní místo
+- **nabídka pravého tlačítka** (i Shift+F10) v seznamu, ve stromu a v mapě velikostí
+- **přetahování myší** do druhého panelu, na složku, do jiných aplikací a z nich: kopíruje, se
+  Shiftem přesouvá a vždy se nejdřív zeptá
+- když operace selže, protože soubor používá jiný program, napíše který
 - koš (FreeDesktop) i trvalé mazání, přejmenování, nová složka (i `a/b/c`), nový soubor
 - F4 otevře soubor ve výchozím textovém editoru prostředí
 - symbolické odkazy (Ctrl+Shift+F5)
 - schránka kompatibilní s Nautilem, PCManFM-Qt a Dolphinem (Ctrl+C/X/V)
 - výpočet obsazeného místa (Alt+Shift+Enter)
-- hledání souborů podle masky a obsahu (Alt+F7)
+- hledání souborů podle masky a obsahu (Alt+F7), i v textech Windows-1250, ISO 8859-2 a UTF-16
+- **hledání duplicit** (Alt+Shift+F7) v označených složkách nebo v celém panelu: najde soubory se
+  stejným obsahem; maže jen do koše, z každé skupiny aspoň jeden nechá a předtím obsah znovu porovná
 - porovnání adresářů (Shift+F2) označí chybějící, novější a jinak velké soubory
+- **porovnání dvou souborů** (Shift+F3) vedle sebe: dva označené, nebo soubor pod kurzorem se
+  stejnojmenným v druhém panelu; text po řádcích, ostatní po bajtech
 - **hromadné přejmenování** (Ctrl+M): maska jména a přípony s poli jako `[N]` jméno,
   `[C]` počítadlo nebo `[D]` datum, najít a nahradit, změna velikosti písmen; náhled předem
   ukáže výsledek i kolize a poslední přejmenování se dá vrátit (Ctrl+Z); funguje i na serveru
@@ -129,6 +147,8 @@ složka, tím větší plocha
 - rekurzivní použití na soubory i adresáře, jen soubory nebo jen adresáře,
   včetně sémantiky `chmod X`
 - symbolické odkazy se nesledují: mění se vlastník a časy odkazu, ne cíle
+- záložka *Kontrolní součty* spočítá MD5, SHA-1, SHA-256 a SHA-512 a porovná je se součtem
+  vloženým z webu
 
 **Archivy** (přes systémovou knihovnu libarchive)
 - Enter na archivu ho otevře jako adresář, Backspace z kořene archivu vyjde ven;
@@ -218,7 +238,7 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   v archivech i na vzdálených úložištích: klepnutí vybere v panelu položku, ve které soubor leží,
   dvojí klepnutí k němu přejde; operace pracují s položkou vybranou v panelu
 - kopírování, přesun, mazání, přejmenování, nové složky a soubory, řešení konfliktů, hledání
-  podle masky a obsahu, vlastnosti, sdílení a otevírání v jiných aplikacích
+  podle masky a obsahu, vlastnosti s kontrolními součty, sdílení a otevírání v jiných aplikacích
 - archivy se procházejí jako složky; lze je vytvářet, rozbalovat, doplňovat i z nich mazat
 - pomalá karta nebo USB disk aplikaci nezastaví: ukáže se zpráva s animací, na co se čeká,
   a otevírání lze zrušit (tlačítkem Zrušit nebo Zpět)
@@ -262,7 +282,8 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   soubory jdou přetáhnout do druhého panelu, do jiného okna aplikace i do jiných aplikací a zpět
 - soubory sdílené z jiné aplikace uloží volba *Uložit do Salamandera*
 - *Více → Aplikace → Nové okno* otevře další okno; soubory přenáší vždy jen jedno z nich
-- chybí hromadné přejmenování, synchronizace složek a strom složek v náhledu
+- chybí hromadné přejmenování, synchronizace složek, strom složek v náhledu, vracení operací,
+  porovnání dvou souborů a hledání duplicit
 
 ## Registrace pro cloud
 
@@ -366,6 +387,11 @@ Skript stáhne a sestaví libarchive, xz, zstd a bzip2, přeloží jádro v Rust
 (`SALAMANDER_KEYSTORE`, viz začátek skriptu) je APK podepsané místním ladicím klíčem: jde
 nainstalovat, ale aktualizace musí být podepsaná stejným klíčem.
 
+### Testy na GitHubu
+
+Při každém pull requestu proběhnou testy pro Linux (`linux.yml`) a Windows (`windows.yml`) a při
+změně kódu se sestaví i Android (`android.yml`). Ručně je jde spustit v *Actions*.
+
 ### Vydání
 
 Vydání připraví GitHub Actions (`.github/workflows/release.yml`):
@@ -417,3 +443,8 @@ potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
 ## Licence
 
 GPL-3.0-or-later
+
+Porovnání řádků dvou souborů (`src/filediff.rs`) pochází z projektu
+[RustyFiles](https://github.com/gelenmedya/rustyfiles), © 2026 Özer Güzel, licence MIT; její text
+je v [assets/licenses/rustyfiles.txt](assets/licenses/rustyfiles.txt) a v okně *O aplikaci*.
+Odtud je i inspirace k několika dalším funkcím.

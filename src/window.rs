@@ -1449,7 +1449,13 @@ fn install_actions(
             .version(env!("CARGO_PKG_VERSION"))
             .comments("Dvoupanelový správce souborů inspirovaný Open Salamanderem")
             .website("https://github.com/tondakrap-cmd/SalamanderRS")
-            .license_type(gtk::License::Gpl30)
+            .license(concat!(
+                "Salamander RS je svobodný software pod licencí GNU GPL verze 3 nebo novější, bez záruky:\n",
+                "https://www.gnu.org/licenses/gpl-3.0.html\n\n",
+                // The license wants to be in every copy of the program.
+                include_str!("../assets/licenses/rustyfiles.txt")
+            ))
+            .wrap_license(true)
             .build();
         about.present();
     });
@@ -1507,7 +1513,7 @@ Zobrazení a nástroje
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
-  Alt+F7 hledat soubory, Alt+Shift+F7 hledat duplicity v označených složkách nebo v celém panelu,
+  Alt+F7 hledat soubory, Alt+Shift+F7 hledat duplicity v označených složkách nebo v celém panelu
   Ctrl+B — ukázat operaci poslanou tlačítkem Na pozadí
   Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
 

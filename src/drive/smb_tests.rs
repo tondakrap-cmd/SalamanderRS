@@ -216,7 +216,14 @@ fn shared_files_are_not_lost_through_links_and_other_names() {
         for moving in [false, true] {
             let (source, target) = (format!("smb://{source}"), format!("smb://{target}"));
             let errors = samba.run(moving, source.clone().into(), Path::new(&target));
-            assert_eq!(errors.len(), 1, "{source} {target}: {errors:?}");
+            if !moving && target == "smb://NAS/DIR" {
+                // The same directory of the same share: a second copy next to the original.
+                assert_eq!(errors, Vec::<String>::new());
+                assert_eq!(fs::read_to_string(share.join("dir/a (2).txt")).unwrap(), "alpha");
+                fs::remove_file(share.join("dir/a (2).txt")).unwrap();
+            } else {
+                assert_eq!(errors.len(), 1, "{source} {target}: {errors:?}");
+            }
             assert_eq!(fs::read_to_string(share.join("dir/a.txt")).unwrap(), "alpha");
             assert_eq!(fs::read_dir(share.join("dir")).unwrap().count(), 1);
         }

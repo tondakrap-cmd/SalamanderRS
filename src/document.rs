@@ -378,7 +378,11 @@ impl TableValue {
 
     /// `whole` was read later; it is still the same value as far as this one goes.
     pub fn is_beginning_of(&self, whole: &TableValue) -> bool {
-        if self.cut { whole.raw().starts_with(self.raw()) } else { whole.raw() == self.raw() }
+        match self.cut {
+            // The value went on.
+            true => whole.raw().len() > self.raw().len() && whole.raw().starts_with(self.raw()),
+            false => whole.raw() == self.raw(),
+        }
     }
 
     pub fn raw(&self) -> &str {

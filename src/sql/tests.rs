@@ -172,6 +172,10 @@ fn client_is_found_next_to_the_program() {
 struct Relay {
     port: u16,
     fault: std::sync::Arc<std::sync::Mutex<Fault>>,
+    /// The user cancels while the server is making the session read-only.
+    cancel: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Cancel>>>>,
+    /// What clients have sent since then.
+    sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -187,8 +191,9 @@ impl Relay {
     fn to(server: &Server) -> Relay {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)) };
+        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)), cancel: Default::default(), sent: Default::default() };
         let (address, fault) = ((server.host.clone(), server.port), std::sync::Arc::clone(&relay.fault));
+        let (cancel, sent) = (std::sync::Arc::clone(&relay.cancel), std::sync::Arc::clone(&relay.sent));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let (mut client, mut server) = (client.unwrap(), std::net::TcpStream::connect((address.0.as_str(), address.1)).unwrap());
@@ -198,6 +203,7 @@ impl Relay {
                     let _ = to.shutdown(std::net::Shutdown::Both);
                 });
                 let fault = std::sync::Arc::clone(&fault);
+                let (cancel, sent) = (std::sync::Arc::clone(&cancel), std::sync::Arc::clone(&sent));
                 std::thread::spawn(move || {
                     let mut buffer = [0; 4096];
                     while let Ok(size @ 1..) = client.read(&mut buffer) {
@@ -207,6 +213,13 @@ impl Relay {
                             break;
                         }
                         let text = b"TRANSACTION READ ONLY";
+                        sent.lock().unwrap().extend(&buffer[..size]);
+                        if buffer[..size].windows(text.len()).any(|part| part == text) {
+                            if let Some(cancel) = cancel.lock().unwrap().take() {
+                                sent.lock().unwrap().clear();
+                                cancel.cancel();
+                            }
+                        }
                         if let Some(start) = buffer[..size].windows(text.len()).position(|part| part == text).filter(|_| *fault == Fault::ReadOnly) {
                             buffer[start + text.len() - 1] = b'X';
                         }
@@ -385,7 +398,11 @@ fn whole_values(database: &Database, root: &Place) {
     assert!(without.is_read(0, &[0]));
     assert_eq!(value(&without, 0, 0), (beginning, true));
     // Somebody changes the row and leaves its key: an old value does not get among new ones.
-    for change in ["kratke = 3", "kratke = NULL", "kratke = 2, t = REPEAT('z', 1500)", "t = 'z'", "t = NULL"] {
+    for change in ["kratke = 3", "kratke = NULL", "kratke = 2, t = REPEAT('z', 1500)", "t = 'z'", "t = NULL", "t = LEFT('{long}', 1000)", "b = LEFT(x'{bytes}', 32)"] {
+        // Each alone.
+        let change = change.replace("{long}", &long).replace("{bytes}", &bytes);
+        admin.query_drop(format!("UPDATE sal_dlouhe.cisla SET kratke = 2, t = '{long}', b = x'{bytes}' WHERE b IS NOT NULL")).unwrap();
+        assert!(numbers.values(1, &[0, 1, 2, 3]).is_ok());
         admin.query_drop(format!("UPDATE sal_dlouhe.cisla SET {change} WHERE b IS NOT NULL")).unwrap();
         assert!(numbers.values(1, &[0, 1, 2, 3]).is_err(), "{change}");
     }
@@ -747,6 +764,16 @@ fn settings(database: &Database) {
     assert!(off.browse(|session| session.query_drop("SELECT 1")).unwrap_err().contains("jen pro čtení"));
     assert!(through.connect(Tls::Off, None).err().unwrap().contains("jen pro čtení"));
     relay.set(Fault::None);
+
+    // Nothing more is asked after the user has cancelled.
+    let cancel = std::sync::Arc::new(Cancel::default());
+    relay.cancel.lock().unwrap().replace(std::sync::Arc::clone(&cancel));
+    let server = Server { id: Server::new().id, tls: Tls::Off, ..through.server.clone() };
+    let password = database.password.clone();
+    let result = Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &cancel);
+    assert_eq!(result.err().unwrap(), crate::remote::conn::CANCELLED);
+    let sent = String::from_utf8_lossy(&relay.sent.lock().unwrap()).into_owned();
+    assert!(relay.cancel.lock().unwrap().is_none() && !sent.contains("SET"), "{sent}");
 
     // Other settings need another connection.
     let renamed = Server { name: "jiné jméno".into(), save_password: !off.server.save_password, ..off.server.clone() };

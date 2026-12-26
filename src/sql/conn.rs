@@ -173,7 +173,7 @@ fn open(server: &Server, password: &Secret, encryption: Encryption, read_limit: 
 }
 
 /// Settings of the session.
-fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
+fn prepare(session: &mut Conn, limit: Option<Duration>, cancel: &Cancel) -> Result<(), String> {
     // Also reading can change data, e.g. a view that calls a function.
     session.query_drop("SET SESSION TRANSACTION READ ONLY").map_err(|error| match is_lost(&error) {
         true => describe(&error),
@@ -190,6 +190,7 @@ fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
         // The disk may be slower than the server.
         "SET SESSION net_write_timeout = 3600".to_owned(),
     ] {
+        check(cancel)?;
         match session.query_drop(statement) {
             Err(error) if is_lost(&error) => return Err(describe(&error)),
             _ => {}
@@ -259,7 +260,7 @@ impl Connection {
                     let version = session.query_first::<String, _>("SELECT VERSION()").map_err(|error| describe(&error))?;
                     check(cancel)?;
                     let (version, is_mariadb) = version_text(&version.unwrap_or_default());
-                    prepare(&mut session, Some(BROWSE_LIMIT))?;
+                    prepare(&mut session, Some(BROWSE_LIMIT), cancel)?;
                     // It is not kept, because the server has little time to answer in it.
                     let idle = Mutex::default();
                     return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle, totals: Mutex::default(), readings: AtomicU64::new(0) }));
@@ -313,7 +314,7 @@ impl Connection {
         // forever for a server that is gone.
         let read_limit = limit.map_or(Duration::from_secs(3600), |limit| limit + CONNECT_LIMIT);
         let mut session = open(&self.server, &self.password, self.encryption, read_limit).map_err(|error| describe(&error))?;
-        prepare(&mut session, limit)?;
+        prepare(&mut session, limit, &Cancel::default())?;
         Ok(session)
     }
 

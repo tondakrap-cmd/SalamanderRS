@@ -316,6 +316,13 @@ pub struct EditedServer {
     pub forget_password: bool,
 }
 
+/// Whether the password stored for `before` must go when the server is saved as `after`. That of
+/// another server or user would be sent to the new one without asking. It goes also when a new one
+/// was typed, because the user may then leave the vault locked.
+fn must_forget(before: &Server, after: &Server) -> bool {
+    !after.save_password || !after.same_target(before)
+}
+
 pub fn edit_server(
     parent: &impl IsA<gtk::Window>,
     server: Server,
@@ -393,7 +400,7 @@ pub fn edit_server(
     content.append(&save);
     let password = password_entry();
     password.set_placeholder_text(Some(if has_stored_password {
-        "heslo je uloženo — vyplňte jen pro změnu"
+        "uloženo; vyplňte pro změnu, nebo když měníte server či uživatele"
     } else {
         "nepovinné; jinak se zeptá při připojení"
     }));
@@ -483,7 +490,7 @@ pub fn edit_server(
         let typed = take_secret(&password);
         let result = EditedServer {
             password: (edited.save_password && !typed.is_empty()).then_some(typed),
-            forget_password: forget.is_active() || (!edited.save_password && has_stored_password),
+            forget_password: has_stored_password && (forget.is_active() || must_forget(&server, &edited)),
             server: edited,
         };
         if let Some(window) = weak.upgrade() {
@@ -500,7 +507,8 @@ pub fn edit_server(
 /// Callbacks of the server manager, implemented by the main window.
 pub struct ManagerActions {
     pub connect: Box<dyn Fn(Server)>,
-    pub saved: Box<dyn Fn(&Server, Option<Secret>, bool)>,
+    pub saved: Box<dyn Fn(&Server, Option<Secret>)>,
+    pub forget_password: Box<dyn Fn(&Server) -> Result<(), String>>,
     pub deleted: Box<dyn Fn(&Server)>,
     pub has_password: Box<dyn Fn(&str) -> bool>,
 }
@@ -630,7 +638,15 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
             let refresh = Rc::clone(&refresh);
             let persist = Rc::clone(&persist);
             let actions = Rc::clone(&actions);
+            let parent = window.clone();
             edit_server(&window, server, has_password, move |edited| {
+                // First, so that the new address is never saved together with the old password.
+                if edited.forget_password {
+                    if let Err(error) = (actions.forget_password)(&edited.server) {
+                        let message = format!("Změny serveru se neuložily, protože nejde smazat jeho heslo: {error}");
+                        return gtk::AlertDialog::builder().modal(true).message(message).build().show(Some(&parent));
+                    }
+                }
                 {
                     let mut list = servers.borrow_mut();
                     match list.iter_mut().find(|server| server.id == edited.server.id) {
@@ -640,7 +656,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                     list.sort_by_key(|server| server.display_name().to_lowercase());
                 }
                 persist();
-                (actions.saved)(&edited.server, edited.password, edited.forget_password);
+                (actions.saved)(&edited.server, edited.password);
                 refresh(Some(&edited.server.id));
             });
         })
@@ -735,5 +751,21 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     list.grab_focus();
     if let Some(row) = list.selected_row() {
         row.grab_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_password_stays_only_with_its_server() {
+        let before = Server { host: "a.example".to_owned(), user: "me".to_owned(), save_password: true, ..Server::new() };
+        assert!(!must_forget(&before, &Server { name: "Jiný název".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { save_password: false, ..before.clone() }));
+        assert!(must_forget(&before, &Server { host: "b.example".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { port: 2222, ..before.clone() }));
+        assert!(must_forget(&before, &Server { user: "you".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { protocol: Protocol::MySql, host: "b.example".to_owned(), ..before.clone() }));
     }
 }

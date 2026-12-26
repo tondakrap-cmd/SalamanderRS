@@ -357,14 +357,14 @@ pub mod tests {
         assert!(!args.contains(&"example.com".to_owned()));
     }
 
-    /// Registered like a real connection, but nothing is behind it.
-    fn registered(server: &Server) -> Arc<Connection> {
+    /// Registered like a real connection, but without ssh.
+    pub fn registered(server: &Server, session: Option<Sftp>) -> Arc<Connection> {
         let connection = Arc::new(Connection {
             server: server.clone(),
             home: PathBuf::from("/"),
             control_path: std::env::temp_dir().join(format!("cm-{}", crate::sodium::random_hex(8))),
             askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
-            browse: Mutex::new(None),
+            browse: Mutex::new(session),
         });
         registry().lock().unwrap().insert(server.id.clone(), Arc::clone(&connection));
         connection
@@ -373,7 +373,7 @@ pub mod tests {
     #[test]
     fn other_settings_need_another_connection() {
         let server = Server { host: "old.invalid".to_owned(), user: "me".to_owned(), ..Server::new() };
-        let old = registered(&server);
+        let old = registered(&server, None);
         let is_old = |server: &Server| get_for(server).is_some_and(|connection| Arc::ptr_eq(&connection, &old));
 
         assert!(is_old(&server));
@@ -396,7 +396,7 @@ pub mod tests {
         forget(&server.id);
         assert!(get(&server.id).is_none());
         // The old one does not take the new one with it.
-        let new = registered(&moved);
+        let new = registered(&moved, None);
         old.disconnect();
         assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
         new.disconnect();

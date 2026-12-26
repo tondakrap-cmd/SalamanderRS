@@ -172,12 +172,14 @@ fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server:
     );
 }
 
-fn vault_forget(server: &Server) {
-    if let Ok(Some(mut vault)) = Vault::load(&vault::default_path()) {
-        if vault.contains(&server.id) && vault.remove(&server.id).is_ok() {
+fn vault_forget(server: &Server) -> Result<(), String> {
+    if let Some(mut vault) = Vault::load(&vault::default_path())? {
+        if vault.contains(&server.id) {
+            vault.remove(&server.id)?;
             log::log(&server.label(), "VAULT", "uložené heslo smazáno");
         }
     }
+    Ok(())
 }
 
 pub(super) fn lock_vault(state: &Rc<WindowState>) {
@@ -337,10 +339,8 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     connect_server(&window, &state, server, which);
                 }
             }),
-            saved: Box::new(move |server, password, forget| {
-                if forget {
-                    vault_forget(server);
-                }
+            forget_password: Box::new(vault_forget),
+            saved: Box::new(move |server, password| {
                 // Neither browsing nor a backup may go on with the old settings.
                 if password.is_some() {
                     sql::conn::forget(&server.id);
@@ -352,7 +352,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                 }
             }),
             deleted: Box::new(|server| {
-                vault_forget(server);
+                let _ = vault_forget(server);
                 if let Some(connection) = Link::get(&server.id) {
                     std::thread::spawn(move || connection.disconnect());
                 }
@@ -899,13 +899,13 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
         if new == old {
             return;
         }
-        let id = connection.server.id.clone();
-        let focus = remote::virtual_path(&id, &new);
-        let (pair, history) = ((remote::virtual_path(&id, &old), focus.clone()), state.history.clone());
+        let server = connection.server.clone();
+        let focus = remote::virtual_path(&server.id, &new);
+        let (pair, history) = ((remote::virtual_path(&server.id, &old), focus.clone()), state.history.clone());
         run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
                 .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))?;
-            history.add(Done::renamed(BatchRename { server: Some(id), pairs: vec![pair] }, crate::overwritten::now()));
+            history.add(Done::renamed(BatchRename { server: Some(server), pairs: vec![pair] }, crate::overwritten::now()));
             Ok(())
         }, |_| {});
     });

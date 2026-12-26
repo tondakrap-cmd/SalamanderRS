@@ -133,7 +133,8 @@ struct WindowState {
 
 /// Renamed files, old and new paths, on this computer or on a server.
 struct BatchRename {
-    server: Option<String>,
+    /// As it was then: its id stays when the user changes the address.
+    server: Option<crate::remote::servers::Server>,
     pairs: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -2389,7 +2390,13 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
         state.flash("Označte soubory k přejmenování");
         return;
     };
-    let server = panel.remote().map(|(id, _)| id);
+    let server = match panel.remote() {
+        Some((id, _)) => match crate::remote::conn::get(&id) {
+            Some(connection) => Some(connection.server.clone()),
+            None => return show_error(window, "Server už není připojen; připojte se znovu (Ctrl+K)"),
+        },
+        None => None,
+    };
     let remote = server.is_some();
 
     let text = format!("Čtu složku {}…", wait::name(&dir));
@@ -2434,34 +2441,48 @@ fn run_batch_rename(
         state,
         title,
         clear_marks,
-        Box::new(move |cancel, progress| {
-            let connection = batch.server.as_ref().map(|id| crate::remote::conn::get(id));
-            let since = undone.unwrap_or_else(overwritten::now);
-            let renamed = rename::execute(&batch.pairs, connection.is_some(), cancel, progress, &mut |from, to| match &connection {
-                None => rename::rename_local(from, to),
-                Some(None) => Err("server není připojen".to_owned()),
-                Some(Some(connection)) => {
-                    let remote = |path| crate::remote::split_virtual(path).map(|(_, path)| path).ok_or("neplatná cesta");
-                    crate::remote::transfer::rename(connection, &remote(from)?, &remote(to)?)
-                }
-            });
-            let result = archive::JobResult {
-                done: renamed.done.len() as u64,
-                errors: renamed.errors,
-                cancelled: renamed.cancelled,
-                ..Default::default()
-            };
-            // What an interrupted undo did not return can be tried again.
-            let pairs = if undone.is_some() {
-                let back = |(from, to): (PathBuf, PathBuf)| (to, from);
-                batch.pairs.into_iter().filter(|pair| !renamed.done.contains(pair)).map(back).collect()
-            } else {
-                renamed.done
-            };
-            history.add(Done::renamed(BatchRename { server: batch.server, pairs }, since));
-            result
-        }),
+        Box::new(move |cancel, progress| rename_batch(batch, undone, &history, cancel, progress)),
     );
+}
+
+/// The work of [`run_batch_rename`]; `undone` is when the renaming that it returns began.
+fn rename_batch(
+    batch: BatchRename,
+    undone: Option<Moment>,
+    history: &History,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> archive::JobResult {
+    let connection = batch.server.as_ref().map(|server| match crate::remote::conn::get(&server.id) {
+        Some(connection) if connection.server.same_target(server) => Ok(connection),
+        // The same path can be there as well.
+        Some(_) => Err("připojen je už jiný server".to_owned()),
+        None => Err("server není připojen".to_owned()),
+    });
+    let since = undone.unwrap_or_else(overwritten::now);
+    let renamed = rename::execute(&batch.pairs, connection.is_some(), cancel, progress, &mut |from, to| match &connection {
+        None => rename::rename_local(from, to),
+        Some(Err(error)) => Err(error.clone()),
+        Some(Ok(connection)) => {
+            let remote = |path| crate::remote::split_virtual(path).map(|(_, path)| path).ok_or("neplatná cesta");
+            crate::remote::transfer::rename(connection, &remote(from)?, &remote(to)?)
+        }
+    });
+    let result = archive::JobResult {
+        done: renamed.done.len() as u64,
+        errors: renamed.errors,
+        cancelled: renamed.cancelled,
+        ..Default::default()
+    };
+    // What an interrupted undo did not return can be tried again.
+    let pairs = if undone.is_some() {
+        let back = |(from, to): (PathBuf, PathBuf)| (to, from);
+        batch.pairs.into_iter().filter(|pair| !renamed.done.contains(pair)).map(back).collect()
+    } else {
+        renamed.done
+    };
+    history.add(Done::renamed(BatchRename { server: batch.server, pairs }, since));
+    result
 }
 
 /// Synchronizes the directories shown in the two panels.

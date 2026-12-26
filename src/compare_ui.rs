@@ -92,7 +92,9 @@ fn compare(paths: &[PathBuf; 2], cancel: &AtomicBool) -> Result<Comparison, Stri
     let sizes = [*first_size, *second_size];
     let texts = read(0, MAX_TEXT).map_err(failed)?;
     let decoded = [0, 1].map(|side| text::decode(&texts[side], sizes[side] > MAX_TEXT));
-    if let [Some(left), Some(right)] = &decoded {
+    let what = if decoded.iter().all(Option::is_some) { "Textové soubory" } else { "Binární soubory" };
+    // What is shown as text would look the same when the difference is behind it.
+    if let ([Some(left), Some(right)], true) = (&decoded, at < MAX_TEXT) {
         let shortened = if sizes.iter().any(|size| *size > MAX_TEXT) {
             format!(" (jen prvních {} souborů)", format_bytes(MAX_TEXT))
         } else {
@@ -102,15 +104,20 @@ fn compare(paths: &[PathBuf; 2], cancel: &AtomicBool) -> Result<Comparison, Stri
     }
     let from = at.saturating_sub(BEFORE) / 16 * 16;
     let parts = read(from, MAX_BINARY).map_err(failed)?;
-    Ok(Comparison::Different(compare_bytes(&parts, from, at, sizes)))
+    Ok(Comparison::Different(compare_bytes(what, &parts, from, at, sizes)))
 }
 
 fn compare_texts(left: &Decoded, right: &Decoded, shortened: &str, cancelled: &dyn Fn() -> bool) -> Result<Comparison, String> {
     let lines = [left, right].map(|decoded| filediff::split_lines(&decoded.text));
     let diff = filediff::diff_lines(&lines[0], &lines[1], cancelled).ok_or("Porovnání zrušeno")?;
     if diff.is_same() {
+        let same = if shortened.is_empty() {
+            "Text je stejný, soubory se liší jen způsobem uložení.".to_owned()
+        } else {
+            format!("Text v porovnané části je stejný{shortened}, liší se jen způsob uložení. Zbytek se neporovnával.")
+        };
         return Ok(Comparison::Same(format!(
-            "Text je stejný{shortened}, soubory se liší jen způsobem uložení.\n\nVlevo: {}\nVpravo: {}",
+            "{same}\n\nVlevo: {}\nVpravo: {}",
             describe_text(left),
             describe_text(right)
         )));
@@ -154,8 +161,9 @@ fn compare_texts(left: &Decoded, right: &Decoded, shortened: &str, cancelled: &d
     }))
 }
 
-/// Compares the bytes from the offset `from`, where the first difference is at `at`.
-fn compare_bytes(parts: &[Vec<u8>; 2], from: u64, at: u64, sizes: [u64; 2]) -> Difference {
+/// Compares the bytes from the offset `from`, where the first difference is at `at`. `what` are
+/// the files in the summary.
+fn compare_bytes(what: &str, parts: &[Vec<u8>; 2], from: u64, at: u64, sizes: [u64; 2]) -> Difference {
     let chunks = parts.each_ref().map(|part| part.chunks(16).collect::<Vec<_>>());
     let rows = chunks[0].len().max(chunks[1].len());
     let kinds: Vec<RowKind> = (0..rows)
@@ -180,7 +188,7 @@ fn compare_bytes(parts: &[Vec<u8>; 2], from: u64, at: u64, sizes: [u64; 2]) -> D
         blocks: (0..rows).filter(|row| kinds[*row] != RowKind::Same && (*row == 0 || kinds[row - 1] == RowKind::Same)).collect(),
         kinds,
         spans: Vec::new(),
-        summary: format!("Binární soubory se liší od bajtu {at} ({at:#x}), {size}"),
+        summary: format!("{what} se liší od bajtu {at} ({at:#x}), {size}"),
     }
 }
 
@@ -579,6 +587,22 @@ mod tests {
         // What ends a line only for the window does not break the pairs.
         let result = different("a\rb\nc".as_bytes(), "a\u{2029}b\nd".as_bytes());
         assert_eq!(result.sides.each_ref().map(|side| side.text.lines().count()), [2, 2]);
+    }
+
+    #[test]
+    fn difference_behind_the_shown_text() {
+        let text = "řádek\n".repeat(MAX_TEXT as usize / 8 + 100);
+        let result = different(format!("{text}a").as_bytes(), format!("{text}bc").as_bytes());
+        let at = text.len();
+        assert!(result.summary.starts_with(&format!("Textové soubory se liší od bajtu {at} ")), "{}", result.summary);
+        assert_eq!(result.blocks.len(), 1);
+        // The same characters have other codes in the two encodings.
+        let old = |ch: u8| [&b"\xf8\xe1dek\n".repeat(MAX_TEXT as usize / 6 + 100)[..], &[b'\n', ch, b'\n']].concat();
+        let (mut left, mut right) = (old(b'a'), old(b'b'));
+        left.splice(0..0, *b"\x9akola\n");
+        right.splice(0..0, *b"\xb9kola\n");
+        let Comparison::Same(text) = run(&left, &right) else { panic!() };
+        assert!(text.contains("Zbytek se neporovnával"), "{text}");
     }
 
     #[test]

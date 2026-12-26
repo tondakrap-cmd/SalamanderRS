@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::copied::{Copied, Stamp};
+use crate::copied::{Contents, Copied, Stamp};
 use crate::model::OpError;
 use crate::portable;
 
@@ -76,7 +76,8 @@ pub struct OpResult {
 pub struct Placed {
     pub from: PathBuf,
     pub to: PathBuf,
-    pub stamp: Stamp,
+    /// What a copy was like when it was made.
+    pub contents: Contents,
 }
 
 #[derive(Debug)]
@@ -182,6 +183,8 @@ struct TopState {
     cancelled: bool,
     /// Where the item is, if nothing had been there.
     placed: Option<PathBuf>,
+    /// Everything copied so far.
+    contents: Contents,
 }
 
 struct Engine<'a, E, R> {
@@ -402,9 +405,7 @@ where
             }
             let whole = !top.had_skip && !top.had_error && !top.cancelled;
             if let Some(to) = top.placed.filter(|_| whole) {
-                if let Ok(metadata) = fs::symlink_metadata(&to) {
-                    self.placed.push(Placed { from: item.source, to, stamp: Stamp::of(&metadata) });
-                }
+                self.placed.push(Placed { from: item.source, to, contents: top.contents });
             }
         }
         self.result()
@@ -775,6 +776,12 @@ where
         top.placed = (done && !merge && !overwrite).then(|| target.to_path_buf());
         if done && self.kind == OpKind::Move {
             self.copied.add(source, Stamp::of(&metadata));
+        }
+        if done && self.kind == OpKind::Copy {
+            // Right away: the user may work in the destination before the operation ends.
+            if let Ok(metadata) = fs::symlink_metadata(target) {
+                top.contents.add(target, Stamp::of(&metadata));
+            }
         }
         done
     }
@@ -1819,6 +1826,44 @@ mod tests {
             assert_eq!(fs::read_to_string(other.join("renamed/x")).unwrap(), "source/new/x");
             assert_eq!(fs::read_to_string(source.join("both")).unwrap(), "newer");
             assert_eq!(fs::read_to_string(source.join("both (2)")).unwrap(), "source/both");
+        }
+    }
+
+    #[test]
+    fn work_in_a_copied_directory_is_noticed() {
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 4] = [
+            ("nothing", |_| {}),
+            ("changed", |tree| fs::write(tree.join("sub/x"), "longer than before").unwrap()),
+            ("added", |tree| fs::write(tree.join("sub/new"), "").unwrap()),
+            ("removed", |tree| fs::remove_file(tree.join("y")).unwrap()),
+        ];
+        for (name, change) in changes {
+            // Before the operation ends and after it.
+            for during in [true, false] {
+                let temp = TempDir::new().unwrap();
+                let path = |name: &str| temp.path().join(name);
+                fs::create_dir_all(path("source/tree/sub/empty")).unwrap();
+                fs::create_dir(path("dest")).unwrap();
+                for file in ["source/tree/sub/x", "source/tree/y", "source/over", "dest/over"] {
+                    fs::write(path(file), file).unwrap();
+                }
+                portable::test_symlink("y", path("source/tree/link"));
+                let sources = vec![path("source/tree"), path("source/over")];
+                let result = run(Op { kind: OpKind::Copy, sources, dest_dir: path("dest") }, |_| {
+                    if during {
+                        change(&path("dest/tree"));
+                    }
+                    ConflictAction::Skip
+                });
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+                let [copy] = &result.placed[..] else { panic!("{:?}", result.placed) };
+                if !during {
+                    assert_eq!(Contents::of(&copy.to).unwrap(), copy.contents);
+                    change(&copy.to);
+                }
+                assert_eq!(Contents::of(&copy.to).unwrap() == copy.contents, name == "nothing", "{name} {during}");
+            }
         }
     }
 

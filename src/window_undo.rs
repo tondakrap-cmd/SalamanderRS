@@ -1,7 +1,7 @@
 //! Undoing the last operations (Ctrl+Z).
 
 use super::*;
-use crate::copied::Stamp;
+use crate::copied::Contents;
 use crate::model::count_items;
 use crate::trashed;
 
@@ -14,7 +14,7 @@ pub(super) enum Done {
     Renamed(BatchRename),
     /// Where the items had been and where they are.
     Moved(Vec<(PathBuf, PathBuf)>),
-    Copied(Vec<(PathBuf, Stamp)>),
+    Copied(Vec<(PathBuf, Contents)>),
     /// Paths as the trash remembers them and when it was.
     Trashed(Vec<PathBuf>, i64),
     /// A file, or directories from the deepest one.
@@ -49,7 +49,7 @@ impl History {
     /// Notes what an operation put to its destination.
     pub fn add_placed(&self, kind: OpKind, placed: Vec<ops::Placed>) {
         self.add(match kind {
-            OpKind::Copy => Done::Copied(placed.into_iter().map(|item| (item.to, item.stamp)).collect()),
+            OpKind::Copy => Done::Copied(placed.into_iter().map(|item| (item.to, item.contents)).collect()),
             OpKind::Move => Done::Moved(placed.into_iter().map(|item| (item.from, item.to)).collect()),
         });
     }
@@ -170,21 +170,23 @@ fn undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, done: Done) {
     });
 }
 
-/// Copies go to the trash, unless the user has worked with them.
-fn remove_copies(copies: Vec<(PathBuf, Stamp)>) -> Vec<OpError> {
+/// Copies go to the trash, unless the user has worked with them. A directory with anything
+/// changed or added stays whole.
+fn remove_copies(copies: Vec<(PathBuf, Contents)>) -> Vec<OpError> {
     let mut errors = Vec::new();
     let mut unchanged = Vec::new();
-    for (path, stamp) in copies {
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if Stamp::of(&metadata) == stamp => unchanged.push(path),
-            Ok(_) => errors.push(OpError {
-                source: path,
-                target: None,
-                error: "od kopírování se změnilo, proto zůstává".to_owned(),
-            }),
+    for (path, contents) in copies {
+        let error = match Contents::of(&path) {
+            Ok(now) if now == contents => {
+                unchanged.push(path);
+                continue;
+            }
+            Ok(_) => "od kopírování se změnilo, proto zůstává".to_owned(),
             // Already deleted by the user.
-            Err(_) => {}
-        }
+            Err(_) if fs::symlink_metadata(&path).is_err() => continue,
+            Err(error) => format!("nejde zjistit, jestli se od kopírování změnilo, proto zůstává: {error}"),
+        };
+        errors.push(OpError { source: path, target: None, error });
     }
     errors.extend(ops::trash_paths(unchanged));
     errors
@@ -267,10 +269,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("copy");
         fs::write(&path, "x").unwrap();
-        let stamp = Stamp::of(&fs::symlink_metadata(&path).unwrap());
+        let contents = Contents::of(&path).unwrap();
         fs::write(&path, "longer").unwrap();
-        let errors = remove_copies(vec![(path.clone(), stamp), (temp.path().join("gone"), stamp)]);
+        let errors = remove_copies(vec![(path.clone(), contents), (temp.path().join("gone"), contents)]);
         assert_eq!(errors.len(), 1);
         assert!(path.exists());
+
+        // A directory stays with everything in it.
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/a"), "a").unwrap();
+        let contents = Contents::of(&tree).unwrap();
+        fs::write(tree.join("sub/mine"), "work").unwrap();
+        assert_eq!(remove_copies(vec![(tree.clone(), contents)]).len(), 1);
+        assert!(tree.join("sub/a").exists() && tree.join("sub/mine").exists());
     }
 }

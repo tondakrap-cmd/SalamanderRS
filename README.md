@@ -195,15 +195,18 @@ složka, tím větší plocha
     Nové soubory nahradí starší zálohu až hotové a všechny najednou, jinak zůstane původní.
     Při přepsání starší zálohy celé databáze zmizí i její soubory, které už v databázi nic nemají;
     jejich seznam je na konci `_0_databaze.sql` a jiných souborů ve složce se to netýká
-  - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí
+  - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí. Text, který by
+    Excel spustil jako vzorec (začíná např. `=` nebo `@`), dostane na začátek apostrof
 - tabulky InnoDB jsou v záloze ze stejného okamžiku, jiná úložiště (MyISAM) za běhu databáze nemusí být
 - zálohu do SQL dělá `mariadb-dump` nebo `mysqldump`, který musí být na počítači (Ubuntu:
   `mariadb-client`); program ho najde, nebo se cesta zadá v Nastavení → Databáze
 - práva účtu: k procházení, exportu do CSV a záloze tabulek a pohledů stačí `SELECT` a `SHOW VIEW`,
   která nic změnit nedovolí. Triggery a události server ukáže jen účtu s právy `TRIGGER` a `EVENT`,
   ta je však dovolují i vytvářet a mazat. Procedury a funkce omezený účet většinou nevidí. Co účet
-  nevidí, v záloze chybí; `_0_databaze.sql` uvádí, čeho se to může týkat
-- spojení se šifruje, když to server umí; jinak je v panelu *NEŠIFROVÁNO*. Totožnost serveru se
+  nevidí, v záloze chybí; `_0_databaze.sql` uvádí, čeho se to může týkat. Dřívější úplnější zálohu
+  takový účet nepřepíše
+- spojení se šifruje, když to server umí; jinak je v panelu *NEŠIFROVÁNO*. Starý server, který umí jen
+  zastaralé šifrování, potřebuje volbu *Nešifrovat*. Totožnost serveru se
   ověřuje jen při volbě *Vždy a ověřit certifikát serveru*
   (`mysqldump` ve Windows pak potřebuje i soubor s certifikátem autority)
 

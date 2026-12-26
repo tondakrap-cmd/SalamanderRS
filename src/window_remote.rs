@@ -254,6 +254,11 @@ impl Link {
         remote::conn::get(id).map(Link::Ssh).or_else(|| sql::conn::get(id).map(Link::Sql))
     }
 
+    /// Not a connection to a database made with other settings, e.g. without verifying the server.
+    fn get_for(server: &Server) -> Option<Link> {
+        remote::conn::get(&server.id).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
+    }
+
     fn all() -> Vec<Link> {
         let ssh = remote::conn::all().into_iter().map(Link::Ssh);
         ssh.chain(sql::conn::all().into_iter().map(Link::Sql)).collect()
@@ -335,6 +340,12 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                 if forget {
                     vault_forget(server);
                 }
+                // Neither browsing nor a backup may go on with the old settings.
+                if password.is_some() {
+                    sql::conn::forget(&server.id);
+                } else {
+                    sql::conn::get_for(server);
+                }
                 if let (Some(password), Some(state), Some(window)) = (password, saved_state.upgrade(), saved_window.upgrade()) {
                     vault_store(&window, &state, server, password);
                 }
@@ -351,7 +362,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
 }
 
 pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server: Server, which: WhichPanel) {
-    if let Some(connection) = Link::get(&server.id) {
+    if let Some(connection) = Link::get_for(&server) {
         open_remote_dir(state, which, &connection);
         return;
     }
@@ -374,6 +385,11 @@ fn open_remote_dir(state: &Rc<WindowState>, which: WhichPanel, link: &Link) {
     panel.navigate(&link.start());
     set_active_panel(state, which);
     panel.focus();
+}
+
+/// Only the last answer counts: the server has refused those before.
+fn remember(request: &RefCell<Option<Secret>>, secret: &Secret, save: bool) {
+    *request.borrow_mut() = save.then(|| secret.clone_secret());
 }
 
 fn start_connection(
@@ -451,9 +467,7 @@ fn start_connection(
                         let save_request = Rc::clone(&save_request);
                         remote_ui::ask_secret(&window, "Heslo k serveru", &message, Some(save_default), move |answer| {
                             let _ = reply.send(answer.map(|(secret, save)| {
-                                if save {
-                                    *save_request.borrow_mut() = Some(secret.clone_secret());
-                                }
+                                remember(&save_request, &secret, save);
                                 secret
                             }));
                         });
@@ -968,5 +982,21 @@ pub(super) fn show_remote_log(window: &gtk::ApplicationWindow) {
         viewer::open(window, &path);
     } else {
         dialogs::info(window, "Log vzdálených operací", &format!("Log je zatím prázdný.\n{}", path.to_string_lossy()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_password_is_not_saved() {
+        let request = RefCell::new(None);
+        let saved = |request: &RefCell<Option<Secret>>| request.borrow().as_ref().map(|secret| secret.as_bytes().to_vec());
+        remember(&request, &Secret::from_str("wrong"), true);
+        remember(&request, &Secret::from_str("right"), false);
+        assert_eq!(saved(&request), None);
+        remember(&request, &Secret::from_str("right"), true);
+        assert_eq!(saved(&request), Some(b"right".to_vec()));
     }
 }

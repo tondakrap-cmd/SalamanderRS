@@ -87,6 +87,39 @@ fn listed(path: &Path) -> Vec<String> {
     names.filter(|name| name.ends_with(".sql") && !name.contains(['/', '\\', ':'])).map(str::to_owned).collect()
 }
 
+/// Whether the pattern of a grant, where `_` and `%` can be escaped, fits the name of a database.
+fn is_like(name: &[u8], pattern: &[u8]) -> bool {
+    match pattern {
+        [] => name.is_empty(),
+        [b'%', rest @ ..] => (0..=name.len()).any(|skipped| is_like(&name[skipped..], rest)),
+        [b'\\', literal, rest @ ..] => name.first() == Some(literal) && is_like(&name[1..], rest),
+        [b'_', rest @ ..] => !name.is_empty() && is_like(&name[1..], rest),
+        [literal, rest @ ..] => name.first() == Some(literal) && is_like(&name[1..], rest),
+    }
+}
+
+/// Whether the account has one of the rights to the whole database, by its `SHOW GRANTS`. What is
+/// not understood is not a proof.
+fn is_granted(grants: &[String], database: &str, rights: &[&str], global: &[&str]) -> bool {
+    let parse = |line: &str, verb: &str| -> Option<(Vec<String>, bool)> {
+        let (list, rest) = line.strip_prefix(verb)?.split_once(" ON ")?;
+        let is_global = rest.starts_with("*.* ");
+        if !is_global {
+            let (pattern, _) = rest.strip_prefix('`')?.split_once("`.* ")?;
+            if !is_like(database.as_bytes(), pattern.replace("``", "`").as_bytes()) {
+                return None;
+            }
+        }
+        Some((list.split(',').map(|right| right.trim().to_uppercase()).collect(), is_global))
+    };
+    let fits = |(list, is_global): &(Vec<String>, bool)| {
+        list.iter().any(|right| right.starts_with("ALL PRIVILEGES") || rights.contains(&&**right) || *is_global && global.contains(&&**right))
+    };
+    // MySQL can take a right to one database from a global one.
+    let has = |verb: &str| grants.iter().filter_map(|line| parse(line, verb)).any(|grant| fits(&grant));
+    has("GRANT ") && !has("REVOKE ")
+}
+
 /// Names of files that do not collide even where the case of letters does not matter.
 #[derive(Default)]
 struct Names(Vec<String>);
@@ -276,9 +309,11 @@ impl Job<'_> {
         let staging = self.staging()?;
         let mut names = Names([DATABASE, ROUTINES, VIEWS, TRIGGERS, EVENTS].map(str::to_owned).to_vec());
         let (mut files, mut obsolete) = (Vec::new(), Vec::new());
+        let earlier = if self.options.overwrite { listed(&directory.join(DATABASE)) } else { Vec::new() };
         if self.options.format == Format::Csv {
             self.export(database, &tables, &staging, &mut names, &mut files)?;
         } else {
+            self.check_rights(database, &earlier)?;
             let counts = self.counts(database)?;
             let mut statement = self.create_statement(database)?;
             for (what, _) in ["Procedury a funkce", "Triggery", "Události"].into_iter().zip(counts).filter(|(_, count)| *count == 0) {
@@ -315,7 +350,6 @@ impl Job<'_> {
             }
             // What the database does not have any more must not be restored with the rest. Only
             // what could not be read now, stays from the earlier backup.
-            let earlier = if self.options.overwrite { listed(&directory.join(DATABASE)) } else { Vec::new() };
             let (kept, gone): (Vec<_>, Vec<_>) = earlier.into_iter().filter(|file| !files.contains(file)).partition(|file| failed.contains(file));
             obsolete = gone;
             statement += FILES;
@@ -392,6 +426,34 @@ impl Job<'_> {
             crate::remote::path_text(Path::new(&database.replace(char::is_control, " "))),
             quote(database)
         ))
+    }
+
+    /// The server is silent about what the account must not see, and it would look like deleted.
+    /// So an earlier backup that has such things is replaced only when the account sees all.
+    fn check_rights(&self, database: &str, earlier: &[String]) -> Result<(), String> {
+        if earlier.is_empty() {
+            return Ok(());
+        }
+        let grants: Vec<String> = self.connection.browse(|session| rows(session, "SHOW GRANTS"))?.into_iter().flatten().flatten().collect();
+        let special = [ROUTINES, TRIGGERS, EVENTS];
+        let has = |file: &str| earlier.iter().any(|name| name == file);
+        let has_data = earlier.iter().any(|name| !special.contains(&name.as_str()) && name != DATABASE);
+        let routines = ["EXECUTE", "ALTER ROUTINE", "CREATE ROUTINE"];
+        for (is_there, what, rights, global) in [
+            (has_data, "tabulky", &["SELECT"][..], &[][..]),
+            (has(ROUTINES), "procedury a funkce", &routines, &["SELECT", "SHOW_ROUTINE", "SHOW CREATE ROUTINE"]),
+            (has(TRIGGERS), "triggery", &["TRIGGER"], &[]),
+            (has(EVENTS), "události", &["EVENT"], &[]),
+        ] {
+            if is_there && !is_granted(&grants, database, rights, global) {
+                return Err(format!(
+                    "dřívější záloha má {what}, ale tento účet je nemusí vidět všechny (chybí mu právo {} k celé databázi), \
+                     takže by z ní mohly zmizet; zvolte jinou složku nebo jiný účet",
+                    rights[0]
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Numbers of routines, triggers and events.
@@ -509,6 +571,34 @@ mod tests {
         let mut found: Vec<_> = entries.map(|entry| (entry.file_name().into_string().unwrap(), fs::read(entry.path()).unwrap_or_default())).collect();
         found.sort();
         found
+    }
+
+    #[test]
+    fn rights_to_the_whole_database() {
+        let is_granted = |grants: &[&str], rights: &[&str], global: &[&str]| {
+            is_granted(&grants.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>(), "sal_firma", rights, global)
+        };
+        for grant in [
+            "GRANT ALL PRIVILEGES ON *.* TO `a`@`%` WITH GRANT OPTION",
+            "GRANT SELECT, TRIGGER ON *.* TO `a`@`%`",
+            "GRANT SELECT, TRIGGER ON `sal\\_firma`.* TO `a`@`%`",
+            "GRANT TRIGGER ON `sal%`.* TO `a`@`%`",
+            "GRANT ALL PRIVILEGES ON `sal_firma`.* TO `a`@`%`",
+        ] {
+            assert!(is_granted(&["GRANT USAGE ON *.* TO `a`@`%`", grant], &["TRIGGER"], &[]), "{grant}");
+            assert!(!is_granted(&[grant, "REVOKE TRIGGER ON `sal_firma`.* FROM `a`@`%`"], &["TRIGGER"], &[]));
+        }
+        for grant in [
+            "GRANT USAGE ON *.* TO `a`@`%`",
+            "GRANT SELECT, SHOW VIEW ON `sal_firma`.* TO `a`@`%`",
+            "GRANT TRIGGER ON `sal_firma`.`t` TO `a`@`%`",
+            "GRANT TRIGGER ON `sal\\_kopie`.* TO `a`@`%`",
+            "GRANT TRIGGER ON `sal`.* TO `a`@`%`",
+            "GRANT `TRIGGER`@`%` TO `a`@`%`",
+        ] {
+            assert!(!is_granted(&[grant], &["TRIGGER"], &["SELECT"]), "{grant}");
+        }
+        assert!(is_granted(&["GRANT SELECT ON *.* TO `a`@`%`"], &["EXECUTE"], &["SELECT"]));
     }
 
     #[test]

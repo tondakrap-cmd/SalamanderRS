@@ -131,7 +131,7 @@ impl Database {
 
     /// Restores files of a backup into `sal_kopie` like a person would.
     fn restore(&self, program: &Path, files: &[PathBuf]) {
-        let client = ["mariadb", "mysql"].map(|name| program.with_file_name(name)).into_iter().find(|path| path.is_file()).unwrap();
+        let client = client(program);
         for file in files {
             let mut command = Command::new(&client);
             command.args(["--no-defaults", "--comments", "--protocol=tcp", "--default-character-set=utf8mb4", "-h", &self.server.host, "-u", &self.server.user]);
@@ -139,6 +139,82 @@ impl Database {
             let output = command.stdin(fs::File::open(file).unwrap()).output().unwrap();
             assert!(output.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&output.stderr));
         }
+    }
+}
+
+/// The client next to the program for backups.
+fn client(program: &Path) -> PathBuf {
+    let paths = ["mariadb", "mysql"].map(|name| program.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX)));
+    paths.iter().find(|path| path.is_file()).unwrap_or_else(|| panic!("no client: {paths:?}")).clone()
+}
+
+#[test]
+fn client_is_found_next_to_the_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name: &str| temp.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::write(path("mysql"), "").unwrap();
+    assert_eq!(client(&path("mysqldump")), path("mysql"));
+    fs::write(path("mariadb"), "").unwrap();
+    assert_eq!(client(&path("mariadb-dump")), path("mariadb"));
+}
+
+/// A way to the server that can fail on the way.
+struct Relay {
+    port: u16,
+    fault: std::sync::Arc<std::sync::Mutex<Fault>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The server does not understand the request for a read-only session.
+    ReadOnly,
+    /// The next connection ends after the first answer of the client.
+    CutOnce,
+}
+
+impl Relay {
+    fn to(server: &Server) -> Relay {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)) };
+        let (address, fault) = ((server.host.clone(), server.port), std::sync::Arc::clone(&relay.fault));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (mut client, mut server) = (client.unwrap(), std::net::TcpStream::connect((address.0.as_str(), address.1)).unwrap());
+                let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+                let fault = std::sync::Arc::clone(&fault);
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    while let Ok(size @ 1..) = client.read(&mut buffer) {
+                        let mut fault = fault.lock().unwrap();
+                        if *fault == Fault::CutOnce {
+                            *fault = Fault::None;
+                            break;
+                        }
+                        let text = b"TRANSACTION READ ONLY";
+                        if let Some(start) = buffer[..size].windows(text.len()).position(|part| part == text).filter(|_| *fault == Fault::ReadOnly) {
+                            buffer[start + text.len() - 1] = b'X';
+                        }
+                        drop(fault);
+                        if server.write_all(&buffer[..size]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        relay
+    }
+
+    fn set(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = fault;
     }
 }
 
@@ -247,6 +323,10 @@ fn check(database: &Database) {
     assert!(read_table(&firma.join("neni"), limit).is_err());
     assert!(describe(&firma.join("zakaznici")).unwrap().contains("Zákazníci firmy"));
     assert!(describe(&firma).unwrap().contains("Tabulek: 5, pohledů: 2"));
+    // Spaces count, too, so the text is cut before all the rows that were read.
+    let table = read_table(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
+    let shown = table.text.matches('\n').count() - 2;
+    assert!(table.truncated && shown < 3 && table.status.starts_with(&format!("prvních {shown} řádků")), "{}\n{}", table.status, table.text);
     // The server itself refuses changes.
     assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
 
@@ -348,9 +428,27 @@ fn check(database: &Database) {
         "\u{feff}id;jmeno;poznamka;sleva;od;logo;aktivni;misto\r\n\
          1;Žluťoučký kůň;\"první\nřádek; \"\"uvozovky\"\"\";12,50;2024-01-31;0x00ff10;1;POINT(1 2)\r\n\
          2;\"\";;;;;0;\r\n\
-         3;x;\"\n--\n-- Table structure for table `objednavky`\n--\n\";-3,00;2000-01-01;0x74657874;;\r\n"
+         3;x;\"'\n--\n-- Table structure for table `objednavky`\n--\n\";-3,00;2000-01-01;0x74657874;;\r\n"
     );
     assert_eq!(fs::read_dir(temp.join("c/sal_firma")).unwrap().count(), 5);
+
+    // A failure of the disk at the very beginning does not even start the reading.
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut session = connection.job_session().unwrap();
+    let selects = |session: &mut mysql::Conn| super::rows(session, "SHOW SESSION STATUS LIKE 'Com_select'").unwrap()[0][1].clone().unwrap().parse::<u32>().unwrap();
+    let before = selects(&mut session);
+    let result = csv::write(&mut session, ("sal_firma", "zakaznici"), &mut Full, &AtomicBool::new(false), &mut |_| {});
+    assert!(matches!(result, Err(csv::Failure::Disk(error)) if error.kind() == std::io::ErrorKind::StorageFull));
+    // Only the one for the names of columns.
+    assert_eq!(selects(&mut session), before + 1);
 
     // A session that the server has closed meanwhile is replaced; others are none of our business.
     let mut other = database.admin();
@@ -380,20 +478,69 @@ fn check(database: &Database) {
     let account = Account::with(database, "SELECT, SHOW VIEW");
     let reader = account.connect();
     let place = Place::root(&reader.server.id).join("sal_firma");
-    let result = backup::run(&reader, &[place], &options(&temp.join("g"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
+    let result = backup::run(&reader, std::slice::from_ref(&place), &options(&temp.join("g"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let found = files(&temp.join("g/sal_firma"));
     assert_eq!(found.len(), TABLES.len() + 2);
     assert_eq!(found["_0_databaze.sql"].matches("účet nesmí vidět").count(), 3);
+    // What it does not see, must not disappear from a backup of somebody else.
+    let whole = files(&temp.join("a/sal_firma"));
+    let result = backup::run(&reader, std::slice::from_ref(&place), &options(&temp.join("a"), Format::Sql, true), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.done == 0 && result.errors.len() == 1 && result.errors[0].error.contains("nemusí vidět"), "{result:?}");
+    assert!(files(&temp.join("a/sal_firma")) == whole);
+    // Its own can be replaced.
+    let result = backup::run(&reader, &[place], &options(&temp.join("g"), Format::Sql, true), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty() && files(&temp.join("g/sal_firma")) == found, "{result:?}");
     reader.disconnect();
     drop(account);
 
+    settings(database);
     cancel(database, &connection, &mut admin);
     for name in ["sal_firma", "sal_kopie"] {
         admin.query_drop(format!("DROP DATABASE {name}")).unwrap();
     }
     connection.disconnect();
     assert!(read_directory(&root).is_err());
+}
+
+/// The session is always as the settings of the server and the panel say.
+fn settings(database: &Database) {
+    let relay = Relay::to(&database.server);
+    let through = Database { process: None, server: Server { port: relay.port, ..database.server.clone() }, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
+
+    // A failure on the way is not a reason to log in without encryption.
+    let encryption = database.connect(Tls::Auto, None).map(|connection| {
+        connection.disconnect();
+        connection.encryption
+    });
+    relay.set(Fault::CutOnce);
+    let result = through.connect(Tls::Auto, None);
+    assert!(encryption != Ok(Encryption::Unverified) || result.is_err());
+    relay.set(Fault::None);
+
+    // Without a read-only session there is none, neither the first nor a later one.
+    let off = through.connect(Tls::Off, None).unwrap();
+    relay.set(Fault::ReadOnly);
+    assert!(off.job_session().err().unwrap().contains("jen pro čtení"));
+    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
+    database.admin().query_drop(format!("KILL {number}")).unwrap();
+    assert!(off.browse(|session| session.query_drop("SELECT 1")).unwrap_err().contains("jen pro čtení"));
+    assert!(through.connect(Tls::Off, None).err().unwrap().contains("jen pro čtení"));
+    relay.set(Fault::None);
+
+    // Other settings need another connection.
+    let renamed = Server { name: "jiné jméno".into(), save_password: !off.server.save_password, ..off.server.clone() };
+    assert!(conn::get_for(&renamed).is_some());
+    let verified = Server { tls: Tls::Verify, ..off.server.clone() };
+    assert!(conn::get_for(&verified).is_none() && conn::get(&off.server.id).is_none());
+    let password = database.password.clone();
+    let handler = move |_, _: &str| Some(Secret::from_str(&password));
+    assert!(Connection::connect(verified, Box::new(handler.clone())).is_err());
+    // The old one does not take the new one with it.
+    let new = Connection::connect(off.server.clone(), Box::new(handler)).unwrap();
+    off.disconnect();
+    assert!(conn::get(&new.server.id).is_some());
+    new.disconnect();
 }
 
 /// Cancelling ends soon and leaves nothing behind.

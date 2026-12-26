@@ -101,7 +101,8 @@ pub fn find(configured: Option<&Path>, is_mariadb: bool) -> Result<Program, Stri
 /// A value in the file with options.
 fn option(name: &str, value: &str) -> Result<String, String> {
     if value.contains(char::is_control) {
-        return Err(format!("„{}“ obsahuje znaky, které záloha nepodporuje", value.escape_debug()));
+        // Without the value: it can be a password and errors are logged.
+        return Err(format!("nastavení „{name}“ obsahuje řídicí znak, např. tabulátor, a ten záloha nepodporuje"));
     }
     Ok(format!("{name}=\"{}\"\n", value.replace('\\', "\\\\").replace('"', "\\\"")))
 }
@@ -328,12 +329,21 @@ pub fn write_whole(input: &mut dyn BufRead, path: &Path) -> io::Result<()> {
     if complete { Ok(()) } else { Err(incomplete()) }
 }
 
-/// The table whose part of the output begins with this line.
-fn heading(line: &[u8]) -> Option<String> {
+/// The table whose part of the output begins with this line, or a view, which is never expected.
+fn heading(line: &[u8]) -> Option<(String, bool)> {
+    const TABLES: [&str; 2] = ["-- Table structure for table ", "-- Sequence structure for "];
+    const VIEWS: [&str; 3] =
+        ["-- Temporary table structure for view ", "-- Temporary view structure for view ", "-- Final view structure for view "];
     let line = std::str::from_utf8(line).ok()?.trim_end_matches(['\n', '\r']);
-    let name = line.strip_prefix("-- Table structure for table ").or_else(|| line.strip_prefix("-- Sequence structure for "))?;
+    let after = |prefixes: &[&str]| prefixes.iter().find_map(|prefix| line.strip_prefix(prefix));
+    let (name, is_view) = after(&TABLES).map(|name| (name, false)).or_else(|| after(&VIEWS).map(|name| (name, true)))?;
     let name = name.strip_prefix('`')?.strip_suffix('`')?;
-    Some(name.replace("``", "`"))
+    Some((name.replace("``", "`"), is_view))
+}
+
+/// A table created since the list was read would get into the file of another one.
+fn unexpected(name: &str) -> io::Error {
+    io::Error::other(format!("„{name}“ se v databázi objevila až během zálohy; spusťte zálohu znovu"))
 }
 
 /// Divides the output into a file for each of `tables`, which are pairs of a name and a path.
@@ -359,8 +369,9 @@ pub fn split(input: &mut dyn BufRead, tables: &[(&str, PathBuf)], progress: &mut
                 held.extend_from_slice(line);
                 return Ok(());
             }
-            let table = heading(line).and_then(|name| tables.iter().find(|(table, _)| *table == name));
-            if let Some((table, path)) = table.filter(|(table, _)| !found.contains(table)) {
+            if let Some((name, is_view)) = heading(line) {
+                let expected = tables.iter().find(|(table, _)| *table == name && !is_view && !found.contains(table));
+                let (table, path) = expected.ok_or_else(|| unexpected(&name))?;
                 close(&mut current)?;
                 let mut output = io::BufWriter::new(fs::File::create_new(path)?);
                 output.write_all(&before)?;
@@ -406,7 +417,7 @@ mod tests {
 
     const OUTPUT: &str = "-- MariaDB dump\n\nSET a;\n\n--\n-- Table structure for table `a``b`\n--\n\nCREATE 1;\n\
         INSERT INTO x VALUES ('-- Table structure for table `c`');\n\n--\n-- Table structure for table `c`\n--\n\n\
-        -- Table structure for table `other`\nCREATE 2;\n/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n\nRESTORE;\n\n-- Dump completed on 2026\n";
+        CREATE 2;\n/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n\nRESTORE;\n\n-- Dump completed on 2026\n";
 
     #[test]
     fn output_is_divided_into_tables() {
@@ -422,7 +433,30 @@ mod tests {
                  INSERT INTO x VALUES ('-- Table structure for table `c`');\n{end}"
             )
         );
-        assert!(read("2").contains("`other`\nCREATE 2;\n") && read("2").ends_with(end) && read("2").starts_with("-- MariaDB dump\n\nSET a;\n"));
+        assert!(read("2").contains("`c`\n--\n\nCREATE 2;\n") && read("2").ends_with(end) && read("2").starts_with("-- MariaDB dump\n\nSET a;\n"));
+    }
+
+    #[test]
+    fn table_created_meanwhile_is_an_error() {
+        let one = |name: &str| format!("--\n-- Table structure for table `{name}`\n--\n\nDROP {name};\n\n");
+        let view = "--\n-- Temporary table structure for view `b`\n--\n\nDROP v;\n\n".to_owned();
+        let end = "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n\n-- Dump completed\n".to_owned();
+        for (parts, unexpected) in [
+            (vec![one("b"), one("c")], None),
+            (vec![one("a"), one("b"), one("c")], Some("„a“")),
+            (vec![one("b"), one("bb"), one("c")], Some("„bb“")),
+            (vec![one("b"), one("c"), one("d")], Some("„d“")),
+            (vec![view, one("c")], Some("„b“")),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let tables = ["b", "c"].map(|name| (name, temp.path().join(name)));
+            let output = parts.concat() + &end;
+            let result = split(&mut output.as_bytes(), &tables, &mut |_, _| {});
+            match unexpected {
+                Some(name) => assert!(result.unwrap_err().to_string().contains(name)),
+                None => result.unwrap(),
+            }
+        }
     }
 
     #[test]
@@ -443,6 +477,12 @@ mod tests {
         let tables = [("a`b", temp.path().join("1")), ("c", temp.path().join("2"))];
         split(&mut output.as_bytes(), &tables, &mut |_, _| {}).unwrap();
         assert!(fs::read_to_string(temp.path().join("1")).unwrap().contains(&format!("\n{long}\nINSERT")));
+    }
+
+    #[test]
+    fn errors_do_not_have_the_password() {
+        let error = option("password", "tajné\theslo").unwrap_err();
+        assert!(error.contains("password") && !error.contains("tajn") && !error.contains("heslo"), "{error}");
     }
 
     #[test]

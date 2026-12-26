@@ -54,6 +54,27 @@ pub fn get(id: &str) -> Option<Arc<Connection>> {
     registry().lock().unwrap().get(id).cloned()
 }
 
+/// The connection when it was made with these settings. One with other settings must not be used
+/// any more, so it is closed.
+pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
+    let connection = get(&server.id)?;
+    let used = Server { name: server.name.clone(), save_password: server.save_password, ..connection.server.clone() };
+    if used == *server {
+        return Some(connection);
+    }
+    forget(&server.id);
+    None
+}
+
+/// Disconnects without waiting for the server.
+pub fn forget(id: &str) {
+    let removed = registry().lock().unwrap().remove(id);
+    if let Some(connection) = removed {
+        log::log(&connection.label(), "DISCONNECT", "změna nastavení");
+        std::thread::spawn(move || connection.disconnect());
+    }
+}
+
 pub fn all() -> Vec<Arc<Connection>> {
     registry().lock().unwrap().values().cloned().collect()
 }
@@ -108,11 +129,16 @@ fn open(server: &Server, password: &Secret, encryption: Encryption, read_limit: 
     Conn::new(options)
 }
 
-/// Settings of the session. Each is only for some servers, so none of them has to succeed.
-fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), Error> {
+/// Settings of the session.
+fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
+    // Also reading can change data, e.g. a view that calls a function.
+    session.query_drop("SET SESSION TRANSACTION READ ONLY").map_err(|error| match is_lost(&error) {
+        true => describe(&error),
+        false => format!("server nepovolil spojení jen pro čtení: {}", describe(&error)),
+    })?;
     let seconds = limit.map_or(0, |limit| limit.as_secs());
+    // Each is only for some servers, so none of them has to succeed.
     for statement in [
-        "SET SESSION TRANSACTION READ ONLY".to_owned(),
         // MariaDB counts in seconds, MySQL in milliseconds.
         format!("SET SESSION max_statement_time = {seconds}"),
         format!("SET SESSION max_execution_time = {}", seconds * 1000),
@@ -122,7 +148,7 @@ fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), Error> {
         "SET SESSION net_write_timeout = 3600".to_owned(),
     ] {
         match session.query_drop(statement) {
-            Err(error) if is_lost(&error) => return Err(error),
+            Err(error) if is_lost(&error) => return Err(describe(&error)),
             _ => {}
         }
     }
@@ -136,9 +162,9 @@ fn first_session(server: &Server, password: &Secret) -> Result<(Conn, Encryption
         Tls::Off => open(Encryption::None),
         Tls::Verify => open(Encryption::Verified),
         Tls::Auto => match open(Encryption::Unverified) {
-            // Old servers offer only what is considered broken today.
-            Err(error) if !matches!(error, Error::MySqlError(_)) && !is_unreachable(&error) => {
-                log::log(&server.label(), "TLS", &format!("bez šifrování: {}", describe(&error)));
+            // After any other failure the server may well be able to encrypt.
+            Err(Error::DriverError(DriverError::TlsNotSupported)) => {
+                log::log(&server.label(), "TLS", "bez šifrování: server ho neumí");
                 open(Encryption::None)
             }
             result => result,
@@ -185,12 +211,17 @@ impl Connection {
                 Ok((mut session, encryption)) => {
                     let version = session.query_first::<String, _>("SELECT VERSION()").map_err(|error| describe(&error))?;
                     let (version, is_mariadb) = version_text(&version.unwrap_or_default());
-                    prepare(&mut session, Some(BROWSE_LIMIT)).map_err(|error| describe(&error))?;
+                    prepare(&mut session, Some(BROWSE_LIMIT))?;
                     let idle = Mutex::new(vec![session]);
                     return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle }));
                 }
                 Err(Error::MySqlError(error)) if error.code == ACCESS_DENIED && attempt < PASSWORD_ATTEMPTS => {
                     message = format!("Server přihlášení odmítl: {}\n\n{question}", error.message);
+                }
+                // Old servers offer only what is considered broken today.
+                Err(error) if server.tls == Tls::Auto && !matches!(error, Error::MySqlError(_)) && !is_unreachable(&error) => {
+                    let hint = "Jestli server umí jen zastaralé šifrování, zvolte v jeho nastavení „Nešifrovat“.";
+                    return Err(format!("{}\n\n{hint}", describe(&error)));
                 }
                 Err(error) => return Err(describe(&error)),
             }
@@ -206,18 +237,18 @@ impl Connection {
         &self.password
     }
 
-    fn session(&self, limit: Option<Duration>) -> Result<Conn, Error> {
+    fn session(&self, limit: Option<Duration>) -> Result<Conn, String> {
         // The server ends a long statement by itself. A session for a copy waits longer, but not
         // forever for a server that is gone.
         let read_limit = limit.map_or(Duration::from_secs(3600), |limit| limit + CONNECT_LIMIT);
-        let mut session = open(&self.server, &self.password, self.encryption, read_limit)?;
+        let mut session = open(&self.server, &self.password, self.encryption, read_limit).map_err(|error| describe(&error))?;
         prepare(&mut session, limit)?;
         Ok(session)
     }
 
     /// A session for a long operation.
     pub fn job_session(&self) -> Result<Conn, String> {
-        self.session(None).map_err(|error| describe(&error))
+        self.session(None)
     }
 
     /// Runs a short operation, again in a new session when the kept one has died meanwhile.
@@ -228,7 +259,7 @@ impl Connection {
             let was_kept = kept.is_some();
             let mut session = match kept {
                 Some(session) => session,
-                None => self.session(Some(BROWSE_LIMIT)).map_err(|error| describe(&error))?,
+                None => self.session(Some(BROWSE_LIMIT))?,
             };
             let result = operation(&mut session);
             match &result {
@@ -272,8 +303,14 @@ impl Connection {
     }
 
     pub fn disconnect(&self) {
-        let removed = registry().lock().unwrap().remove(&self.server.id);
-        if removed.is_some() {
+        let mut registry = registry().lock().unwrap();
+        // There may already be a newer connection to the same server.
+        let is_registered = registry.get(&self.server.id).is_some_and(|current| std::ptr::eq(&**current, self));
+        if is_registered {
+            registry.remove(&self.server.id);
+        }
+        drop(registry);
+        if is_registered {
             log::log(&self.label(), "DISCONNECT", "");
         }
         self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();

@@ -439,12 +439,15 @@ pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Tex
         Ok((names, rows, truncated))
     });
     let (names, rows, truncated) = result.inspect_err(|error| log::log(&label, "ERROR", error))?;
-    let status = match (rows.len(), truncated) {
+    let names = names.into_iter().map(|(name, _)| document::one_line(&name)).collect();
+    let count_read = rows.len();
+    let (text, cut) = document::table(names, rows, limit.text);
+    // With its spaces the text can be cut earlier. Two of its whole lines are the heading.
+    let number = if cut { text.matches('\n').count().saturating_sub(2) } else { count_read };
+    let status = match (number, truncated || cut) {
         (number, true) => format!("prvních {} řádků, tabulka pokračuje", format_bytes_exact(number as u64)),
         (number, false) => format!("celá tabulka: {}", count(number, "řádek", "řádky", "řádků")),
     };
-    let names = names.into_iter().map(|(name, _)| document::one_line(&name)).collect();
-    let (text, cut) = document::table(names, rows, limit.text);
     Ok(document::Text { text, status, wrap: false, truncated: cut })
 }
 

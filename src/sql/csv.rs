@@ -25,6 +25,18 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// Excel would run a text like `=1+1` as a formula, so it gets an apostrophe. A sign followed only
+/// by digits, e.g. of a phone number, is harmless.
+fn without_formula(text: String) -> String {
+    let is_number = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, ' ' | ',' | '.'));
+    let is_risky = match text.chars().next() {
+        Some('+' | '-') => !is_number(&text[1..]),
+        Some(first) => matches!(first, '=' | '@' | '\t' | '\r' | '\n' | '＝' | '＋' | '－' | '＠'),
+        None => false,
+    };
+    if is_risky { format!("'{text}") } else { text }
+}
+
 /// `NULL` is an empty field, an empty text has quotes.
 fn field(value: Option<&str>) -> String {
     match value {
@@ -45,6 +57,7 @@ fn value_text(value: Value, kind: ColumnKind) -> Option<String> {
             Some(output)
         }
         (ColumnKind::Decimal, value) => text(value).map(|text| text.replace('.', ",")),
+        (ColumnKind::Text, value) => text(value).map(without_formula),
         (_, value) => text(value),
     }
 }
@@ -69,10 +82,11 @@ pub fn write(
         return Err(io::Error::new(io::ErrorKind::NotFound, "tabulka neexistuje nebo ji uživatel nesmí číst").into());
     }
     let list: Vec<String> = columns.iter().map(|column| expression(column, false)).collect();
-    let mut result = session.query_iter(format!("SELECT {} FROM {}.{}", list.join(", "), quote(database), quote(table)))?;
-    let names: Vec<String> = columns.iter().map(|column| field(Some(&column.name))).collect();
+    let names: Vec<String> = columns.iter().map(|column| field(Some(&without_formula(column.name.clone())))).collect();
     let heading = format!("\u{feff}{}\r\n", names.join(";"));
+    // Before the server begins to send, so that nobody waits for the table after a failure.
     output.write_all(heading.as_bytes())?;
+    let mut result = session.query_iter(format!("SELECT {} FROM {}.{}", list.join(", "), quote(database), quote(table)))?;
     let mut size = heading.len() as u64;
     for row in result.by_ref() {
         let values = row?.unwrap_raw().into_iter().zip(&columns);
@@ -100,5 +114,19 @@ mod tests {
         assert_eq!(value_text(bytes("1.5"), ColumnKind::Text).unwrap(), "1.5");
         assert_eq!(value_text(bytes("\u{1}z"), ColumnKind::Binary).unwrap(), "0x017a");
         assert_eq!(value_text(Value::NULL, ColumnKind::Binary), None);
+    }
+
+    #[test]
+    fn texts_are_not_formulas() {
+        let shown = |text: &str, kind| value_text(Value::Bytes(text.into()), kind).unwrap();
+        for text in ["=1+1", "+1+1", "-2+3", "@SUM(A1)", "\t=1", "\r=1", "\n=1", "-A1", "＝1"] {
+            assert_eq!(shown(text, ColumnKind::Text), format!("'{text}"));
+        }
+        for text in ["", "-", "-5", "+420 123 456 789", "-1,5", "1=1", "'=1", "a"] {
+            assert_eq!(shown(text, ColumnKind::Text), text);
+        }
+        assert_eq!(shown("-3.5", ColumnKind::Decimal), "-3,5");
+        assert_eq!(shown("-3", ColumnKind::Integer), "-3");
+        assert_eq!(shown("-01:00:00", ColumnKind::Other), "-01:00:00");
     }
 }

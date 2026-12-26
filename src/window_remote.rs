@@ -148,7 +148,14 @@ fn vault_has(id: &str) -> bool {
         .is_some_and(|vault| vault.contains(id))
 }
 
-fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server: &Server, secret: Secret) {
+/// Stores a password, perhaps only after the vault is unlocked, and then runs `stored`.
+fn vault_store(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    server: &Server,
+    secret: Secret,
+    stored: impl FnOnce() + 'static,
+) {
     let id = server.id.clone();
     let label = server.label();
     ensure_vault(
@@ -164,6 +171,7 @@ fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server:
             match result {
                 Ok(()) => {
                     log::log(&label, "VAULT", "heslo uloženo do trezoru");
+                    stored();
                     state.flash("Heslo uloženo do šifrovaného trezoru");
                 }
                 Err(error) => show_error(window, &error),
@@ -172,12 +180,11 @@ fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server:
     );
 }
 
-fn vault_forget(server: &Server) {
-    if let Ok(Some(mut vault)) = Vault::load(&vault::default_path()) {
-        if vault.contains(&server.id) && vault.remove(&server.id).is_ok() {
-            log::log(&server.label(), "VAULT", "uložené heslo smazáno");
-        }
+fn vault_forget(server: &Server) -> Result<(), String> {
+    if vault::forget(&vault::default_path(), &server.id)? {
+        log::log(&server.label(), "VAULT", "uložené heslo smazáno");
     }
+    Ok(())
 }
 
 pub(super) fn lock_vault(state: &Rc<WindowState>) {
@@ -254,9 +261,10 @@ impl Link {
         remote::conn::get(id).map(Link::Ssh).or_else(|| sql::conn::get(id).map(Link::Sql))
     }
 
-    /// Not a connection to a database made with other settings, e.g. without verifying the server.
+    /// Not a connection made with other settings, e.g. to another address or to a database without
+    /// verifying the server.
     fn get_for(server: &Server) -> Option<Link> {
-        remote::conn::get(&server.id).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
+        remote::conn::get_for(server).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
     }
 
     fn all() -> Vec<Link> {
@@ -282,6 +290,14 @@ impl Link {
         match self {
             Link::Ssh(connection) => connection.disconnect(),
             Link::Sql(connection) => connection.disconnect(),
+        }
+    }
+
+    /// Disconnects without waiting for the server; from now on nobody can use it.
+    fn forget(self) {
+        match self {
+            Link::Ssh(connection) => remote::conn::forget(&connection.server.id),
+            Link::Sql(connection) => drop(std::thread::spawn(move || connection.disconnect())),
         }
     }
 
@@ -336,10 +352,8 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     connect_server(&window, &state, server, which);
                 }
             }),
-            saved: Box::new(move |server, password, forget| {
-                if forget {
-                    vault_forget(server);
-                }
+            forget_password: Box::new(vault_forget),
+            saved: Box::new(move |server, password| {
                 // Neither browsing nor a backup may go on with the old settings.
                 if password.is_some() {
                     sql::conn::forget(&server.id);
@@ -347,13 +361,18 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     sql::conn::get_for(server);
                 }
                 if let (Some(password), Some(state), Some(window)) = (password, saved_state.upgrade(), saved_window.upgrade()) {
-                    vault_store(&window, &state, server, password);
+                    let id = server.id.clone();
+                    vault_store(&window, &state, server, password, move || {
+                        if let Some(connection) = remote::conn::get(&id) {
+                            connection.password_changed();
+                        }
+                    });
                 }
             }),
             deleted: Box::new(|server| {
-                vault_forget(server);
+                let _ = vault_forget(server);
                 if let Some(connection) = Link::get(&server.id) {
-                    std::thread::spawn(move || connection.disconnect());
+                    connection.forget();
                 }
             }),
             has_password: Box::new(vault_has),
@@ -365,6 +384,22 @@ pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     if let Some(connection) = Link::get_for(&server) {
         open_remote_dir(state, which, &connection);
         return;
+    }
+    // Still connected with the old settings.
+    if remote::conn::get(&server.id).is_some() {
+        let message = "Nastavení serveru se změnilo, takže je potřeba se připojit znovu. Na pozadí ještě běží jiná \
+                       operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit a připojit znovu?";
+        return confirm_interruption(window, state, "Připojit znovu", message, move |window, state| {
+            // Connecting would be refused.
+            if state.busy.get() {
+                return;
+            }
+            remote::conn::forget(&server.id);
+            for panel in [&state.left, &state.right] {
+                panel.leave_server(&server.id);
+            }
+            connect_server(window, state, server, which);
+        });
     }
     // A stored password needs the vault unlocked first; then try again.
     if server.save_password && vault_has(&server.id) && state.vault_key.borrow().is_none() {
@@ -513,7 +548,7 @@ fn start_connection(
                             let _ = servers::save(&file, &list);
                         }
                     }
-                    vault_store(&window, &state, &saved, password);
+                    vault_store(&window, &state, &saved, password, || {});
                 }
             }
             Err(_) if cancel.load(Ordering::Relaxed) => state.flash("Připojení zrušeno"),
@@ -528,14 +563,27 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
         show_error(window, "Aktivní panel není připojen k serveru");
         return;
     };
-    if state.background.is_empty() {
-        return disconnect(state, &id);
-    }
-    let weak = Rc::downgrade(state);
     let message = "Na pozadí ještě běží jiná operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit?";
-    dialogs::confirm(window, "Odpojit", message, "Odpojit", move || {
-        if let Some(state) = weak.upgrade() {
-            disconnect(&state, &id);
+    confirm_interruption(window, state, "Odpojit", message, move |_, state| disconnect(state, &id));
+}
+
+/// Runs `then`, which disconnects a server; asks first when it could interrupt an operation in the
+/// background.
+fn confirm_interruption(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    action: &str,
+    message: &str,
+    then: impl FnOnce(&gtk::ApplicationWindow, &Rc<WindowState>) + 'static,
+) {
+    if state.background.is_empty() {
+        return then(window, state);
+    }
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    dialogs::confirm(window, action, message, action, move || {
+        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+            then(&window, &state);
         }
     });
 }
@@ -543,11 +591,9 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
 fn disconnect(state: &Rc<WindowState>, id: &str) {
     let Some(connection) = Link::get(id) else { return };
     let label = connection.server().label();
-    std::thread::spawn(move || connection.disconnect());
+    connection.forget();
     for panel in [&state.left, &state.right] {
-        if panel.remote().is_some_and(|(panel_id, _)| panel_id == id) || panel.sql().is_some_and(|place| place.id == id) {
-            panel.navigate_home();
-        }
+        panel.leave_server(id);
     }
     state.flash(&format!("Odpojeno: {label}"));
 }
@@ -649,7 +695,10 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
             return show_error(window, "Nelze sledovat změny upravovaného souboru");
         };
         let pending = Rc::new(std::cell::Cell::new(false));
+        // An editor may save by itself, so only the first failure in a row opens a window.
+        let failed = Rc::new(std::cell::Cell::new(false));
         let weak_state = Rc::downgrade(&state);
+        let weak_window = window.downgrade();
         let remote_dir = remote_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
         let local_path = local.clone();
         monitor.connect_changed(move |_, _, _, event| {
@@ -658,13 +707,17 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
             }
             // Editors save in bursts; upload once things settle.
             let pending = Rc::clone(&pending);
+            let failed = Rc::clone(&failed);
             let weak_state = weak_state.clone();
+            let weak_window = weak_window.clone();
             let connection = Arc::clone(&upload_connection);
             let local_path = local_path.clone();
             let remote_dir = remote_dir.clone();
             glib::timeout_add_local_once(Duration::from_millis(500), move || {
                 pending.set(false);
                 let (sender, receiver) = async_channel::bounded(1);
+                let connection = connection.current();
+                let (label, copy) = (connection.label(), local_path.clone());
                 std::thread::spawn(move || {
                     let result = transfer::upload(&connection, &[local_path], &remote_dir, true, &AtomicBool::new(false), &mut |_| {});
                     let _ = sender.send_blocking(result);
@@ -673,11 +726,21 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
                     let (Ok(result), Some(state)) = (receiver.recv().await, weak_state.upgrade()) else { return };
                     match result.errors.first() {
                         None => {
+                            failed.set(false);
                             state.flash("Změny nahrány na server");
                             state.left.reload();
                             state.right.reload();
                         }
-                        Some(error) => state.flash(&format!("Nahrání na server selhalo: {}", error.error)),
+                        Some(error) => {
+                            state.flash(&format!("Nahrání na server selhalo: {}", error.error));
+                            if let Some(window) = weak_window.upgrade().filter(|_| !failed.replace(true)) {
+                                show_error(&window, &format!(
+                                    "Změny souboru {} se nenahrály na server {label}: {}\n\nUpravená kopie zůstala v {}, \
+                                     ale nejdéle do příštího spuštění programu. Uložte si ji jinam.",
+                                    wait::name(&copy), error.error, copy.to_string_lossy(),
+                                ));
+                            }
+                        }
                     }
                 });
             });
@@ -866,13 +929,13 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
         if new == old {
             return;
         }
-        let id = connection.server.id.clone();
-        let focus = remote::virtual_path(&id, &new);
-        let (pair, history) = ((remote::virtual_path(&id, &old), focus.clone()), state.history.clone());
+        let server = connection.server.clone();
+        let focus = remote::virtual_path(&server.id, &new);
+        let (pair, history) = ((remote::virtual_path(&server.id, &old), focus.clone()), state.history.clone());
         run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
                 .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))?;
-            history.add(Done::renamed(BatchRename { server: Some(id), pairs: vec![pair] }, crate::overwritten::now()));
+            history.add(Done::renamed(BatchRename { server: Some(server), pairs: vec![pair] }, crate::overwritten::now()));
             Ok(())
         }, |_| {});
     });

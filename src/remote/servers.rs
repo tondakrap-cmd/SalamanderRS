@@ -191,6 +191,24 @@ impl Server {
         }
     }
 
+    #[cfg(feature = "gui")]
+    /// Whether a connection made with the settings of `other` is what these settings ask for, too.
+    pub fn connects_like(&self, other: &Server) -> bool {
+        *self == Server { name: self.name.clone(), save_password: self.save_password, ..other.clone() }
+    }
+
+    #[cfg(feature = "gui")]
+    /// Whether both lead to the same account on the same server. What belongs to one, e.g. its
+    /// password or paths, must not be used for the other, although the id stays when a server is
+    /// edited. Options of ssh can change the address, too.
+    pub fn same_target(&self, other: &Server) -> bool {
+        let target = |server: &Server| {
+            let Server { protocol, host, port, user, options, share, domain, .. } = server.clone();
+            (protocol, host.to_lowercase(), port, user, options, share, domain)
+        };
+        target(self) == target(other)
+    }
+
     /// Rejects values that could be taken as ssh options or break the file format.
     pub fn validate(&self) -> Result<(), String> {
         let plain = |value: &str, what: &str| -> Result<(), String> {
@@ -380,6 +398,22 @@ mod tests {
         assert!(none.is_empty());
         save(&file, &servers).unwrap();
         assert_eq!(load(&path), servers);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn same_target_is_the_same_account_on_the_same_server() {
+        let server = Server { host: "a.example".to_owned(), user: "me".to_owned(), ..Server::new() };
+        let renamed = Server { name: "Jiný název".to_owned(), initial_dir: "/srv".to_owned(), auth: AuthMethod::Password, save_password: true, ..server.clone() };
+        assert!(server.same_target(&renamed));
+        for changed in [
+            Server { host: "b.example".to_owned(), ..server.clone() },
+            Server { port: 2222, ..server.clone() },
+            Server { user: "you".to_owned(), ..server.clone() },
+            Server { options: "-o HostName=b.example".to_owned(), ..server.clone() },
+        ] {
+            assert!(!server.same_target(&changed), "{changed:?}");
+        }
     }
 
     #[test]

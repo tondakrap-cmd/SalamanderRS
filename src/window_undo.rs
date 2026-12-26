@@ -74,10 +74,17 @@ impl History {
     /// Forgets what a later operation, perhaps one that still runs, has replaced: undoing it
     /// would return something else than was put there. That holds for whole directories as well
     /// when only a part of them was replaced, except that a new name of a directory changes
-    /// nothing about what is in it.
+    /// nothing about what is in it. Neither can be undone what was done on a server whose settings
+    /// lead to another one now.
     fn valid(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Done>>> {
         let stays = |item: &Placed| !overwritten::since(&item.to, item.since);
         let mut list = self.list();
+        list.retain(|done| match &**done {
+            Done::Renamed(BatchRename { server: Some(server), .. }, _) => {
+                crate::remote::conn::get(&server.id).is_none_or(|connection| connection.server.same_target(server))
+            }
+            _ => true,
+        });
         for done in list.iter_mut() {
             let left = match &**done {
                 Done::Renamed(BatchRename { server: None, pairs }, since) => {
@@ -286,6 +293,46 @@ mod tests {
         drop(same);
         assert!(history.take(history.last().unwrap()).is_some());
         assert_eq!(history.list().len(), KEPT - 2);
+    }
+
+    /// Both servers show the same directory, so the same paths are on both of them.
+    #[test]
+    fn renaming_is_not_undone_on_another_server() {
+        use crate::remote::{conn, servers::Server, sftp::tests::local_session, virtual_path};
+        let (Some(first), Some(second), Some(third)) = (local_session(), local_session(), local_session()) else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let [old, new] = ["a", "b"].map(|name| temp.path().join(name));
+        fs::write(&old, "x").unwrap();
+        let server = Server { host: "a.invalid".to_owned(), ..Server::new() };
+        let moved = Server { host: "b.invalid".to_owned(), ..server.clone() };
+        let history = History::default();
+        let there = vec![(virtual_path(&server.id, &old), virtual_path(&server.id, &new))];
+        let back: Vec<_> = there.iter().cloned().map(|(old, new)| (new, old)).collect();
+        let rename = |pairs: &Vec<_>, undone| {
+            let batch = BatchRename { server: Some(server.clone()), pairs: pairs.clone() };
+            rename_batch(batch, undone, &history, &AtomicBool::new(false), &mut |_| {}).errors.len()
+        };
+
+        let connection = conn::tests::registered(&server, Some(first));
+        assert_eq!(rename(&there, None), 0);
+        assert!(new.exists() && history.last().is_some());
+        connection.disconnect();
+        // It can still be connected again.
+        let shown = history.last().unwrap();
+
+        // The question was shown before the address has changed.
+        let connection = conn::tests::registered(&moved, Some(second));
+        assert!(history.take(shown).is_none() && history.last().is_none());
+        assert_eq!(rename(&back, Some(overwritten::now())), 1);
+        assert!(new.exists() && !old.exists());
+        connection.disconnect();
+
+        // Another name of the server does not matter.
+        let connection = conn::tests::registered(&Server { name: "jiný název".to_owned(), ..server.clone() }, Some(third));
+        assert!(history.last().is_some());
+        assert_eq!(rename(&back, Some(overwritten::now())), 0);
+        assert!(old.exists() && !new.exists());
+        connection.disconnect();
     }
 
     #[test]

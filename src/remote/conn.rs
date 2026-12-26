@@ -7,13 +7,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::askpass::{self, AskpassServer, PromptKind};
 use super::log;
 use super::servers::{AuthMethod, Server};
-use super::sftp::{Sftp, SftpError};
+use super::sftp::{Killer, Sftp, SftpError};
 use crate::sodium::Secret;
 
 pub type PromptHandler = Box<dyn Fn(PromptKind, &str) -> Option<Secret> + Send + Sync>;
@@ -24,7 +24,21 @@ pub struct Connection {
     control_path: PathBuf,
     askpass: AskpassServer,
     browse: Mutex<Option<Sftp>>,
+    sessions: Mutex<Sessions>,
+    remembered: Arc<RememberedAnswers>,
+    /// The user has stored a new password since.
+    has_old_password: AtomicBool,
 }
+
+/// Sessions of a connection, also those that belong to running operations.
+#[derive(Default)]
+struct Sessions {
+    open: Vec<Killer>,
+    /// Nobody may open another one, not even who has got the connection before.
+    closed: bool,
+}
+
+const CLOSED: &str = "server byl odpojen";
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Connection>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Connection>>>> = OnceLock::new();
@@ -33,6 +47,23 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<Connection>>> {
 
 pub fn get(id: &str) -> Option<Arc<Connection>> {
     registry().lock().unwrap().get(id).cloned()
+}
+
+/// The connection when it was made with these settings. One with other settings stays connected:
+/// closing it interrupts running operations, so the user has to agree first (see [`forget`]).
+pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
+    get(&server.id).filter(|connection| {
+        server.connects_like(&connection.server) && !connection.has_old_password.load(Ordering::Relaxed)
+    })
+}
+
+/// Disconnects without waiting for the server.
+pub fn forget(id: &str) {
+    if let Some(connection) = get(id) {
+        connection.unregister();
+        connection.interrupt();
+        std::thread::spawn(move || connection.disconnect());
+    }
 }
 
 pub fn all() -> Vec<Arc<Connection>> {
@@ -71,6 +102,10 @@ struct RememberedAnswers {
 }
 
 impl RememberedAnswers {
+    fn new(handler: PromptHandler, enabled: bool) -> Arc<RememberedAnswers> {
+        Arc::new(RememberedAnswers { handler, answers: Mutex::default(), connected: AtomicBool::new(false), enabled })
+    }
+
     fn answer(&self, kind: PromptKind, prompt: &str) -> Option<Secret> {
         if !self.enabled || !matches!(kind, PromptKind::Password | PromptKind::Passphrase) {
             return (self.handler)(kind, prompt);
@@ -192,15 +227,12 @@ impl Connection {
         server.validate()?;
         let label = server.label();
         let dir = askpass::runtime_dir().map_err(|error| format!("Nelze vytvořit runtime adresář: {error}"))?;
-        let remembered = Arc::new(RememberedAnswers {
-            handler,
-            answers: Mutex::default(),
-            connected: AtomicBool::new(false),
-            enabled: cfg!(windows),
-        });
+        let remembered = RememberedAnswers::new(handler, cfg!(windows));
         let answering = Arc::clone(&remembered);
         let askpass = AskpassServer::start(Box::new(move |kind, prompt| answering.answer(kind, prompt))).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
-        let control_path = dir.join(format!("cm-{}", server.id));
+        // Never shared with an older connection to a server with the same id: ssh would go on
+        // through it to the old address, and its end would take this one with it.
+        let control_path = dir.join(format!("cm-{}", crate::sodium::random_hex(8)));
         log::log(&label, "CONNECT", &format!("ověření: {}", server.auth.label()));
         let result = spawn_sftp(&server, &control_path, &askpass).and_then(|mut sftp| {
             let home = sftp
@@ -218,12 +250,16 @@ impl Connection {
         };
         remembered.connected.store(true, Ordering::Relaxed);
         log::log(&label, "CONNECTED", &format!("SFTP v{}, domov {}", sftp.version, super::path_text(&home)));
+        let sessions = Mutex::new(Sessions { open: vec![sftp.killer()], closed: false });
         let connection = Arc::new(Connection {
             server,
             home,
             control_path,
             askpass,
             browse: Mutex::new(Some(sftp)),
+            sessions,
+            remembered,
+            has_old_password: AtomicBool::new(false),
         });
         registry()
             .lock()
@@ -232,13 +268,52 @@ impl Connection {
         Ok(connection)
     }
 
+    /// The user has stored a new password: the next choice of the server logs in anew, and until
+    /// then a transfer asks rather than offers the old one again and again.
+    pub fn password_changed(&self) {
+        self.has_old_password.store(true, Ordering::Relaxed);
+        self.remembered.answers.lock().unwrap().clear();
+    }
+
     pub fn label(&self) -> String {
         self.server.label()
     }
 
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// This connection, or the current one when the user has connected to the same server again.
+    pub fn current(self: &Arc<Self>) -> Arc<Connection> {
+        get(&self.server.id).filter(|current| current.server.same_target(&self.server)).unwrap_or_else(|| Arc::clone(self))
+    }
+
     /// A separate SFTP session for a long transfer, multiplexed over the ControlMaster.
     pub fn session(&self) -> Result<Sftp, String> {
-        spawn_sftp(&self.server, &self.control_path, &self.askpass)
+        if self.sessions().closed {
+            return Err(CLOSED.to_owned());
+        }
+        self.track(spawn_sftp(&self.server, &self.control_path, &self.askpass)?)
+    }
+
+    /// Notes a session, unless the connection was closed while it was being opened.
+    fn track(&self, session: Sftp) -> Result<Sftp, String> {
+        let mut sessions = self.sessions();
+        if sessions.closed {
+            session.killer().kill();
+            return Err(CLOSED.to_owned());
+        }
+        sessions.open.retain(Killer::is_needed);
+        sessions.open.push(session.killer());
+        Ok(session)
+    }
+
+    /// Ends what runs over this connection. Without a ControlMaster (Windows) each session has a
+    /// connection of its own and would go on, e.g. delete what it has moved.
+    fn interrupt(&self) {
+        let mut sessions = self.sessions();
+        sessions.closed = true;
+        sessions.open.drain(..).for_each(|session| session.kill());
     }
 
     /// Runs `operation` on the shared browsing session, reconnecting once if it died.
@@ -271,12 +346,23 @@ impl Connection {
         command
     }
 
+    /// Leaves a newer connection to the same server registered.
+    fn unregister(&self) {
+        let mut registry = registry().lock().unwrap();
+        if registry.get(&self.server.id).is_some_and(|current| std::ptr::eq(&**current, self)) {
+            registry.remove(&self.server.id);
+            drop(registry);
+            log::log(&self.label(), "DISCONNECT", "");
+        }
+    }
+
     /// Closes the sessions and the ControlMaster.
     pub fn disconnect(&self) {
+        self.unregister();
+        // First, because browsing may be waiting for the server.
+        self.interrupt();
         *self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if cfg!(windows) {
-            registry().lock().unwrap().remove(&self.server.id);
-            log::log(&self.label(), "DISCONNECT", "");
             return;
         }
         let _ = ssh_command()
@@ -295,8 +381,6 @@ impl Connection {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        registry().lock().unwrap().remove(&self.server.id);
-        log::log(&self.label(), "DISCONNECT", "");
     }
 }
 
@@ -332,6 +416,143 @@ pub mod tests {
         assert_eq!(args.contains(&"ControlPath=/run/x/cm-1".to_owned()), cfg!(unix));
         assert!(args.contains(&"PubkeyAuthentication=no".to_owned()));
         assert!(!args.contains(&"example.com".to_owned()));
+    }
+
+    /// Registered like a real connection, but without ssh.
+    pub fn registered(server: &Server, session: Option<Sftp>) -> Arc<Connection> {
+        with_answers(server, session, RememberedAnswers::new(Box::new(|_, _| None), true))
+    }
+
+    fn with_answers(server: &Server, session: Option<Sftp>, remembered: Arc<RememberedAnswers>) -> Arc<Connection> {
+        let sessions = Mutex::new(Sessions { open: session.iter().map(Sftp::killer).collect(), closed: false });
+        let connection = Arc::new(Connection {
+            server: server.clone(),
+            home: PathBuf::from("/"),
+            control_path: std::env::temp_dir().join(format!("cm-{}", crate::sodium::random_hex(8))),
+            askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
+            browse: Mutex::new(session),
+            sessions,
+            remembered,
+            has_old_password: AtomicBool::new(false),
+        });
+        registry().lock().unwrap().insert(server.id.clone(), Arc::clone(&connection));
+        connection
+    }
+
+    /// As if `session` was opened by [`Connection::session`].
+    pub fn with_session(connection: &Connection, session: Sftp) -> Sftp {
+        connection.track(session).unwrap()
+    }
+
+    /// The server does not answer to browsing until this is dropped.
+    pub fn delay(connection: &Connection) -> MutexGuard<'_, Option<Sftp>> {
+        connection.browse.lock().unwrap()
+    }
+
+    #[test]
+    fn disconnecting_ends_only_sessions_of_the_connection() {
+        let open = || crate::remote::sftp::tests::local_session();
+        let (Some(browsing), Some(job), Some(late), Some(other)) = (open(), open(), open(), open()) else { return };
+        let server = |host: &str| Server { host: host.to_owned(), ..Server::new() };
+        let (closed, kept) = (registered(&server("a.invalid"), Some(browsing)), registered(&server("b.invalid"), None));
+        let (mut job, mut other) = (with_session(&closed, job), with_session(&kept, other));
+        assert!(job.stat(Path::new("/")).is_ok() && closed.browse(|sftp| sftp.stat(Path::new("/"))).is_ok());
+        closed.disconnect();
+        assert!(job.stat(Path::new("/")).is_err());
+        assert_eq!(closed.browse(|sftp| sftp.stat(Path::new("/"))).err().unwrap(), CLOSED);
+        // One that was only being opened.
+        assert_eq!(closed.track(late).err().unwrap(), CLOSED);
+        assert!(other.stat(Path::new("/")).is_ok());
+        kept.disconnect();
+    }
+
+    #[test]
+    fn new_password_needs_another_connection() {
+        let server = Server { host: "a.invalid".to_owned(), save_password: true, ..Server::new() };
+        let answers = Mutex::new(vec!["new", "old"]);
+        let handler = move |_, _: &str| answers.lock().unwrap().pop().map(Secret::from_str);
+        let remembered = RememberedAnswers::new(Box::new(handler), true);
+        let connection = with_answers(&server, None, remembered);
+        let answer = || connection.remembered.answer(PromptKind::Password, "password:").unwrap().as_bytes().to_vec();
+        assert_eq!(answer(), b"old");
+        connection.remembered.connected.store(true, Ordering::Relaxed);
+        assert_eq!(answer(), b"old");
+        assert!(get_for(&Server { save_password: false, ..server.clone() }).is_some());
+
+        connection.password_changed();
+        assert_eq!(answer(), b"new");
+        assert!(get_for(&server).is_none() && get(&server.id).is_some());
+        connection.disconnect();
+    }
+
+    #[test]
+    fn other_settings_need_another_connection() {
+        let server = Server { host: "old.invalid".to_owned(), user: "me".to_owned(), ..Server::new() };
+        let old = registered(&server, None);
+        let is_old = |server: &Server| get_for(server).is_some_and(|connection| Arc::ptr_eq(&connection, &old));
+
+        assert!(is_old(&server));
+        assert!(is_old(&Server { name: "jiné jméno".to_owned(), save_password: !server.save_password, ..server.clone() }));
+        let moved = Server { host: "new.invalid".to_owned(), ..server.clone() };
+        for changed in [
+            moved.clone(),
+            Server { port: 2222, ..server.clone() },
+            Server { user: "you".to_owned(), ..server.clone() },
+            Server { auth: AuthMethod::Password, ..server.clone() },
+            Server { identity: Some("/key".into()), ..server.clone() },
+            Server { options: "-o ProxyJump=bastion".to_owned(), ..server.clone() },
+        ] {
+            assert!(get_for(&changed).is_none(), "{changed:?}");
+        }
+        // Only the user may decide to interrupt what runs over it.
+        assert!(is_old(&server));
+
+        // Nobody gets it from now on, however long its end takes, and who has got it before, e.g.
+        // a file opened by F4, does not connect again.
+        assert!(Arc::ptr_eq(&old.current(), &old));
+        forget(&server.id);
+        assert!(get(&server.id).is_none());
+        assert_eq!(old.session().err().unwrap(), CLOSED);
+        // The old one does not take the new one with it.
+        let new = registered(&moved, None);
+        old.disconnect();
+        assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
+        // Nor does it go to another server.
+        assert!(Arc::ptr_eq(&old.current(), &old));
+        new.disconnect();
+        assert!(get(&server.id).is_none());
+        let again = registered(&Server { name: "jiné jméno".to_owned(), ..server }, None);
+        assert!(Arc::ptr_eq(&old.current(), &again));
+        again.disconnect();
+    }
+
+    #[test]
+    fn new_settings_do_not_go_through_the_old_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let known_hosts = temp.path().join("known_hosts");
+        let Some(server) = test_server(&known_hosts) else { return };
+        let keys = Command::new("ssh-keyscan")
+            .args(["-p", "2222", "-t", "ed25519", "127.0.0.1", "localhost"])
+            .output()
+            .unwrap();
+        std::fs::write(&known_hosts, &keys.stdout).unwrap();
+        let connect = |server: &Server| Connection::connect(server.clone(), Box::new(|_, _| None));
+        let old = connect(&server).unwrap();
+        // Nobody listens there, so only the old connection could answer.
+        assert!(connect(&Server { port: 1, ..server.clone() }).is_err());
+
+        let moved = Server { host: "localhost".to_owned(), ..server };
+        assert!(get_for(&moved).is_none());
+        let new = connect(&moved).unwrap();
+        old.disconnect();
+        assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
+        // The session that was open and another one over the same ssh.
+        let mut browse = new.browse.lock().unwrap();
+        assert!(browse.as_mut().unwrap().stat(Path::new("/etc")).unwrap().is_dir());
+        drop(browse);
+        assert!(cfg!(windows) || new.control_path.exists() && !old.control_path.exists());
+        assert!(new.session().unwrap().stat(Path::new("/etc")).unwrap().is_dir());
+        new.disconnect();
     }
 
     #[test]

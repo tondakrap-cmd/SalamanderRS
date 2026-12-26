@@ -1027,6 +1027,32 @@ impl Panel {
         }
     }
 
+    /// Leaves the server at once, whatever becomes of opening the home directory. Its entries must
+    /// not stay: with the same id another server may be connected, and operations on them would go
+    /// there. The same holds for a directory that is only being opened.
+    pub fn leave_server(&self, id: &str) {
+        let is_there = |location: &Location| match location {
+            Location::Remote { id: shown, .. } => shown == id,
+            Location::Sql(place) => place.id == id,
+            _ => false,
+        };
+        let loading = self.state.borrow().loading.clone();
+        if loading.as_ref().is_some_and(is_there) {
+            self.stop_loading();
+        }
+        if !is_there(&self.location()) {
+            return;
+        }
+        let home = Location::Dir(portable::home_dir().unwrap_or_else(portable::root_dir));
+        let empty = DirectoryListing { entries: Vec::new(), warnings: Vec::new(), disk_space: None, note: None };
+        self.apply_listing(home, empty, None, true);
+        match loading.filter(|target| !is_there(target)) {
+            // The user is already on the way elsewhere.
+            Some(target) => self.path_entry.set_text(&target.entry_text()),
+            None => self.navigate_home(),
+        }
+    }
+
     pub fn history_back(&self) {
         self.history_step(-1);
     }

@@ -224,6 +224,8 @@ složka, tím větší plocha
 - hesla jsou v trezoru `~/.config/salamander-rs/vault` (práva 0600), každé zvlášť zašifrované
   XChaCha20-Poly1305 a svázané s id serveru; klíč se odvozuje z hlavního hesla pomocí
   Argon2id (libsodium, profil „moderate“, 256 MiB), hlavní heslo se nikam neukládá
+- po změně adresy, portu, uživatele nebo voleb ssh se uložené heslo serveru smaže, aby se
+  neposlalo jinam; přejmenování serveru ho zachová
 - odemčený klíč je jen v paměti (uzamčené stránky, při zamčení se přepíše nulami);
   trezor se zamkne po 15 minutách nečinnosti, při ukončení nebo ručně (Vzdálené → Zamknout)
 - heslo se do `ssh` předává přes SSH_ASKPASS a soukromý Unix socket s jednorázovým tokenem —

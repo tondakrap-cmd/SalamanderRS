@@ -316,6 +316,50 @@ pub struct EditedServer {
     pub forget_password: bool,
 }
 
+/// Whether the password stored for `before` must go when the server is saved as `after`. That of
+/// another server or user would be sent to the new one without asking. It goes also when a new one
+/// was typed, because the user may then leave the vault locked, and when none is known of, because
+/// the vault may only have been unreadable for a while.
+fn must_forget(before: &Server, after: &Server) -> bool {
+    let is_new = before.host.is_empty();
+    !is_new && (!after.same_target(before) || before.save_password && !after.save_password)
+}
+
+/// Saves the changed list and only then uses it.
+fn change_list(
+    servers: &RefCell<Vec<Server>>,
+    change: impl FnOnce(&mut Vec<Server>),
+    save: impl FnOnce(&[Server]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut list = servers.borrow().clone();
+    change(&mut list);
+    save(&list)?;
+    servers.replace(list);
+    Ok(())
+}
+
+/// Saves an edited server. The password goes first, so that the new address is never saved
+/// together with the old one. After a failure a new password must not be stored, either.
+fn save_edited(
+    servers: &RefCell<Vec<Server>>,
+    edited: &EditedServer,
+    forget: impl FnOnce(&Server) -> Result<(), String>,
+    save: impl FnOnce(&[Server]) -> Result<(), String>,
+) -> Result<(), String> {
+    if edited.forget_password {
+        forget(&edited.server).map_err(|error| format!("Změny serveru se neuložily, protože nejde smazat jeho heslo: {error}"))?;
+    }
+    let server = edited.server.clone();
+    let change = |list: &mut Vec<Server>| {
+        match list.iter_mut().find(|known| known.id == server.id) {
+            Some(existing) => *existing = server,
+            None => list.push(server),
+        }
+        list.sort_by_key(|server| server.display_name().to_lowercase());
+    };
+    change_list(servers, change, save)
+}
+
 pub fn edit_server(
     parent: &impl IsA<gtk::Window>,
     server: Server,
@@ -393,7 +437,7 @@ pub fn edit_server(
     content.append(&save);
     let password = password_entry();
     password.set_placeholder_text(Some(if has_stored_password {
-        "heslo je uloženo — vyplňte jen pro změnu"
+        "uloženo; vyplňte pro změnu, nebo když měníte server či uživatele"
     } else {
         "nepovinné; jinak se zeptá při připojení"
     }));
@@ -483,7 +527,9 @@ pub fn edit_server(
         let typed = take_secret(&password);
         let result = EditedServer {
             password: (edited.save_password && !typed.is_empty()).then_some(typed),
-            forget_password: forget.is_active() || (!edited.save_password && has_stored_password),
+            forget_password: forget.is_active()
+                || has_stored_password && !edited.save_password
+                || must_forget(&server, &edited),
             server: edited,
         };
         if let Some(window) = weak.upgrade() {
@@ -500,7 +546,8 @@ pub fn edit_server(
 /// Callbacks of the server manager, implemented by the main window.
 pub struct ManagerActions {
     pub connect: Box<dyn Fn(Server)>,
-    pub saved: Box<dyn Fn(&Server, Option<Secret>, bool)>,
+    pub saved: Box<dyn Fn(&Server, Option<Secret>)>,
+    pub forget_password: Box<dyn Fn(&Server) -> Result<(), String>>,
     pub deleted: Box<dyn Fn(&Server)>,
     pub has_password: Box<dyn Fn(&str) -> bool>,
 }
@@ -606,14 +653,12 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
             servers.borrow().iter().find(|server| server.id == id).cloned()
         })
     };
-    let persist = {
-        let servers = Rc::clone(&servers);
+    let save = Rc::new(move |list: &[Server]| servers::save(&file, list));
+    let report = {
         let window = window.downgrade();
-        Rc::new(move || {
-            if let Err(error) = servers::save(&file, &servers.borrow()) {
-                if let Some(window) = window.upgrade() {
-                    gtk::AlertDialog::builder().modal(true).message(error).build().show(Some(&window));
-                }
+        Rc::new(move |error: String| {
+            if let Some(window) = window.upgrade() {
+                gtk::AlertDialog::builder().modal(true).message(error).build().show(Some(&window));
             }
         })
     };
@@ -621,26 +666,20 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let window = window.downgrade();
         let servers = Rc::clone(&servers);
         let refresh = Rc::clone(&refresh);
-        let persist = Rc::clone(&persist);
+        let (save, report) = (Rc::clone(&save), Rc::clone(&report));
         let actions = Rc::clone(&actions);
         Rc::new(move |server: Server| {
             let Some(window) = window.upgrade() else { return };
             let has_password = (actions.has_password)(&server.id);
             let servers = Rc::clone(&servers);
             let refresh = Rc::clone(&refresh);
-            let persist = Rc::clone(&persist);
+            let (save, report) = (Rc::clone(&save), Rc::clone(&report));
             let actions = Rc::clone(&actions);
             edit_server(&window, server, has_password, move |edited| {
-                {
-                    let mut list = servers.borrow_mut();
-                    match list.iter_mut().find(|server| server.id == edited.server.id) {
-                        Some(existing) => *existing = edited.server.clone(),
-                        None => list.push(edited.server.clone()),
-                    }
-                    list.sort_by_key(|server| server.display_name().to_lowercase());
+                if let Err(error) = save_edited(&servers, &edited, |server| (actions.forget_password)(server), |list| save(list)) {
+                    return report(error);
                 }
-                persist();
-                (actions.saved)(&edited.server, edited.password, edited.forget_password);
+                (actions.saved)(&edited.server, edited.password);
                 refresh(Some(&edited.server.id));
             });
         })
@@ -698,14 +737,14 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let selected = Rc::clone(&selected);
         let servers = Rc::clone(&servers);
         let refresh = Rc::clone(&refresh);
-        let persist = Rc::clone(&persist);
+        let (save, report) = (Rc::clone(&save), Rc::clone(&report));
         let actions = Rc::clone(&actions);
         let weak = window.downgrade();
         delete.connect_clicked(move |_| {
             let (Some(server), Some(window)) = (selected(), weak.upgrade()) else { return };
             let servers = Rc::clone(&servers);
             let refresh = Rc::clone(&refresh);
-            let persist = Rc::clone(&persist);
+            let (save, report) = (Rc::clone(&save), Rc::clone(&report));
             let actions = Rc::clone(&actions);
             let alert = gtk::AlertDialog::builder()
                 .modal(true)
@@ -717,8 +756,9 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                 .build();
             alert.choose(Some(&window), gtk::gio::Cancellable::NONE, move |choice| {
                 if choice == Ok(1) {
-                    servers.borrow_mut().retain(|item| item.id != server.id);
-                    persist();
+                    if let Err(error) = change_list(&servers, |list| list.retain(|item| item.id != server.id), |list| save(list)) {
+                        return report(error);
+                    }
                     (actions.deleted)(&server);
                     refresh(None);
                 }
@@ -735,5 +775,51 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     list.grab_focus();
     if let Some(row) = list.selected_row() {
         row.grab_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_password_stays_only_with_its_server() {
+        let before = Server { host: "a.example".to_owned(), user: "me".to_owned(), save_password: true, ..Server::new() };
+        assert!(!must_forget(&before, &Server { name: "Jiný název".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { save_password: false, ..before.clone() }));
+        assert!(must_forget(&before, &Server { host: "b.example".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { port: 2222, ..before.clone() }));
+        assert!(must_forget(&before, &Server { user: "you".to_owned(), ..before.clone() }));
+        assert!(must_forget(&before, &Server { protocol: Protocol::MySql, host: "b.example".to_owned(), ..before.clone() }));
+        // Nothing can be stored for a new one, so not even a damaged vault prevents adding it.
+        assert!(!must_forget(&Server { host: String::new(), ..before.clone() }, &before));
+    }
+
+    #[test]
+    fn passwords_do_not_mix_when_a_file_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("servers");
+        let before = Server { host: "a.example".to_owned(), save_password: true, ..Server::new() };
+        let (file, _) = StoredFile::open(path.clone(), servers::read);
+        servers::save(&file, std::slice::from_ref(&before)).unwrap();
+        let list = RefCell::new(vec![before.clone()]);
+        let after = Server { host: "b.example".to_owned(), ..before.clone() };
+        let forget_password = must_forget(&before, &after);
+        let edited = EditedServer { server: after.clone(), password: Some(Secret::from_str("b")), forget_password };
+        let is_unchanged = || *list.borrow() == [before.clone()] && servers::load(&path) == [before.clone()];
+
+        // The vault cannot be read: a directory is there.
+        let unreadable = |server: &Server| vault::forget(temp.path(), &server.id).map(drop);
+        assert!(save_edited(&list, &edited, unreadable, |list| servers::save(&file, list)).is_err());
+        assert!(is_unchanged());
+
+        // The list cannot be written.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(save_edited(&list, &edited, |_| Ok(()), |list| servers::save(&file, list)).is_err());
+        assert!(is_unchanged());
+
+        std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+        save_edited(&list, &edited, |_| Ok(()), |list| servers::save(&file, list)).unwrap();
+        assert_eq!((list.borrow().clone(), servers::load(&path)), (vec![after.clone()], vec![after]));
     }
 }

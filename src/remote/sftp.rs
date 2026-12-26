@@ -8,7 +8,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::portable::{FileExt, OsStrExt, OsStringExt};
 
@@ -338,13 +338,32 @@ pub struct Space {
     pub total: u64,
 }
 
+/// Ends the process of a session from another thread.
+pub struct Killer(Weak<Mutex<Option<Child>>>);
+
+impl Killer {
+    pub fn kill(&self) {
+        if let Some(child) = self.0.upgrade() {
+            if let Some(child) = child.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    /// The session is still used.
+    pub fn is_needed(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 pub struct Sftp {
     reader: BufReader<Box<dyn Read + Send>>,
     writer: BufWriter<Box<dyn Write + Send>>,
     next_id: u32,
     pub version: u32,
     extensions: HashMap<String, Vec<u8>>,
-    child: Option<Child>,
+    /// Shared only with [`Killer`]; nobody waits for the process while it is locked.
+    child: Arc<Mutex<Option<Child>>>,
     stderr: Option<Arc<Mutex<String>>>,
 }
 
@@ -357,7 +376,7 @@ impl Sftp {
             next_id: 1,
             version: 0,
             extensions: HashMap::new(),
-            child: None,
+            child: Arc::default(),
             stderr: None,
         };
         sftp.send(Packet::new(FXP_INIT).u32(3))?;
@@ -381,7 +400,7 @@ impl Sftp {
         let stdout = child.stdout.take().ok_or_else(|| SftpError::Io("chybí stdout".to_owned()))?;
         match Sftp::new(Box::new(stdout), Box::new(stdin)) {
             Ok(mut sftp) => {
-                sftp.child = Some(child);
+                sftp.child = Arc::new(Mutex::new(Some(child)));
                 sftp.stderr = stderr;
                 Ok(sftp)
             }
@@ -392,6 +411,10 @@ impl Sftp {
                 Err(error)
             }
         }
+    }
+
+    pub fn killer(&self) -> Killer {
+        Killer(Arc::downgrade(&self.child))
     }
 
     pub fn has_extension(&self, name: &str) -> bool {
@@ -841,7 +864,8 @@ impl Sftp {
 
 impl Drop for Sftp {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        let child = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(mut child) = child {
             // stdin closes when the fields drop right after this; the transport then exits.
             std::thread::spawn(move || {
                 let _ = child.wait();

@@ -16,8 +16,9 @@ struct Code {
     date: bool,
     time: bool,
     seconds: bool,
-    /// Hours that go over a day.
-    elapsed: bool,
+    minutes: bool,
+    /// The unit that shows the whole duration, `h`, `m` or `s`: hours can go over a day.
+    elapsed: Option<char>,
     percent: bool,
     thousands: bool,
     /// Digits after the decimal point that are always shown, and the most of them.
@@ -50,8 +51,8 @@ impl Code {
                     let inside: String = characters.by_ref().take_while(|character| *character != ']').collect();
                     if let Some(currency) = inside.strip_prefix('$') {
                         literal.push_str(currency.split('-').next().unwrap_or_default());
-                    } else if inside.starts_with(['h', 'H', 'm', 'M', 's', 'S']) {
-                        (code.time, code.elapsed) = (true, true);
+                    } else if let Some(unit) = elapsed_unit(&inside) {
+                        (code.time, code.elapsed) = (true, Some(unit));
                     }
                 }
                 '0' | '#' | '?' => {
@@ -81,11 +82,19 @@ impl Code {
         code.unknown |= comma;
         // Minutes, when there are hours or seconds.
         code.date |= months && !code.time;
+        code.minutes = months && code.time;
         if digits {
             code.decimals = Some((shown, most));
         }
         code
     }
+}
+
+/// `[h]`, `[mm]` and the like; other brackets have colours, as `[Magenta]`, and conditions.
+fn elapsed_unit(inside: &str) -> Option<char> {
+    let unit = inside.chars().next()?.to_ascii_lowercase();
+    let same = inside.chars().all(|character| character.eq_ignore_ascii_case(&unit));
+    (same && matches!(unit, 'h' | 'm' | 's')).then_some(unit)
 }
 
 impl SheetNumber {
@@ -132,16 +141,22 @@ impl SheetNumber {
 
     fn show_time(&self, code: &Code) -> Option<String> {
         let seconds = (self.value * 86_400.0).round();
-        if code.elapsed {
+        if let Some(unit) = code.elapsed {
             let total = seconds.abs();
             if total > 1e12 {
                 return None;
             }
             let total = total as u64;
             let sign = if seconds < 0.0 { "-" } else { "" };
-            let (hours, minutes, rest) = (total / 3600, total / 60 % 60, total % 60);
-            let end = if code.seconds { format!(":{rest:02}") } else { String::new() };
-            return Some(format!("{sign}{hours}:{minutes:02}{end}"));
+            let (hours, minutes, rest) = (total / 3600, total / 60, total % 60);
+            return Some(match unit {
+                'h' if code.seconds => format!("{sign}{hours}:{:02}:{rest:02}", minutes % 60),
+                'h' if code.minutes => format!("{sign}{hours}:{:02}", minutes % 60),
+                'h' => format!("{sign}{hours}"),
+                'm' if code.seconds => format!("{sign}{minutes}:{rest:02}"),
+                'm' => format!("{sign}{minutes}"),
+                _ => format!("{sign}{total}"),
+            });
         }
         // The last day is in the year 9999.
         if !(0.0..2_958_466.0 * 86_400.0).contains(&seconds) {
@@ -219,6 +234,7 @@ mod tests {
             (5.0, "$#,##0", "$5"),
             (5.0, "_-* #,##0.00_-", "5,00"),
             (-0.001, "0.00", "0,00"),
+            (5.0, "[Magenta]0.00", "5,00"),
         ] {
             assert_eq!(show(value, format), expected, "{format}");
         }
@@ -234,6 +250,12 @@ mod tests {
             (0.604_166_666_7, "h:mm", "14:30"),
             (0.5, "h:mm:ss", "12:00:00"),
             (1.5, "[h]:mm", "36:00"),
+            (1.5, "[h]:mm:ss", "36:00:00"),
+            (1.52, "[h]", "36"),
+            (0.5, "[mm]:ss", "720:00"),
+            (0.5, "[m]", "720"),
+            (0.5, "[ss]", "43200"),
+            (-0.5, "[mm]:ss", "-720:00"),
             (1.0, "yyyy-mm-dd", "01.01.1900"),
             (61.0, "yyyy-mm-dd", "01.03.1900"),
             (-5.0, "yyyy-mm-dd", "-5"),

@@ -226,6 +226,10 @@ impl WordWriter<'_> {
                     // Without what was deleted with tracked changes.
                     output.push_str(&readable(&paragraph.final_text()));
                     output.push('\n');
+                    if cut(output, self.limit) {
+                        self.truncated = true;
+                        return;
+                    }
                     if paragraph.section.is_some() {
                         self.counters.section_break(&self.document.numbering);
                     }
@@ -260,6 +264,15 @@ impl WordWriter<'_> {
     }
 }
 
+/// Shortens the text to `limit` bytes. True when something was cut off.
+fn cut(text: &mut String, limit: usize) -> bool {
+    let long = text.len() > limit;
+    if long {
+        text.truncate(text.floor_char_boundary(limit));
+    }
+    long
+}
+
 /// Without characters that a text view shows as boxes; line and page breaks are kept as lines.
 fn readable(text: &str) -> String {
     text.chars()
@@ -290,8 +303,8 @@ struct CellText {
 type RowText = Vec<(usize, CellText)>;
 
 /// Writes the rows as columns of the same width. Long cells stay whole and only move the rest
-/// of their row. False when the output has reached the limit before the last row; in a table with
-/// few cells it is mostly space, which has to count too.
+/// of their row. False when the output was cut at the limit; in a table with few cells it is
+/// mostly space, which has to count too.
 fn write_table(rows: &[RowText], limit: usize, output: &mut String) -> bool {
     let mut widths = Vec::new();
     for (column, cell) in rows.iter().flatten() {
@@ -321,6 +334,9 @@ fn write_table(rows: &[RowText], limit: usize, output: &mut String) -> bool {
         }
         output.truncate(start + output[start..].trim_end().len());
         output.push('\n');
+        if cut(output, limit) {
+            return false;
+        }
     }
     true
 }
@@ -670,8 +686,7 @@ pub mod tests {
             .collect();
         let data = craft_xlsx::testing::workbook(&[("a", &rows), ("b", &rows)], &[]).unwrap();
         let text = files.text("a.xlsx", &data, Limit { rows: 100_000, text: 100_000 });
-        // One row more may be there.
-        assert!(text.truncated && text.text.len() < 110_000, "{}", text.text.len());
+        assert!(text.truncated && text.text.len() <= 100_000, "{}", text.text.len());
         assert!(!text.text.contains("List b"));
         assert!(text.text.lines().any(|line| line.ends_with(" 7")));
 
@@ -683,7 +698,29 @@ pub mod tests {
         let mut document = WordDocument::new();
         document.body = vec![Arc::new(Block::Table(table))];
         let text = files.text("a.docx", &craft_docx::write(&document).unwrap(), LIMIT);
-        assert!(text.truncated && text.text.len() < 11_000, "{}", text.text.len());
+        assert!(text.truncated && text.text.len() <= LIMIT.text, "{}", text.text.len());
+    }
+
+    #[test]
+    fn long_paragraphs_and_cells_are_cut() {
+        let files = Files::new();
+        let long = "ž".repeat(LIMIT.text);
+        let mut table = Table::new(1, 1, 400.0);
+        table.rows[0].cells[0].blocks = WordDocument::from_text(&long).body;
+        let mut with_table = WordDocument::new();
+        with_table.body = vec![Arc::new(Block::Table(table))];
+        // An odd limit is in the middle of a character.
+        for text in [LIMIT.text, LIMIT.text - 1] {
+            for document in [&WordDocument::from_text(&long), &with_table] {
+                let data = craft_docx::write(document).unwrap();
+                let text = files.text("a.docx", &data, Limit { text, ..LIMIT });
+                assert!(text.truncated && (9_990..=LIMIT.text).contains(&text.text.len()), "{}", text.text.len());
+            }
+            let rows = format!(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>{long}</t></is></c></row>"#);
+            let data = craft_xlsx::testing::workbook(&[("a", &rows)], &[]).unwrap();
+            let text = files.text("a.xlsx", &data, Limit { text, ..LIMIT });
+            assert!(text.truncated && (9_990..=LIMIT.text).contains(&text.text.len()), "{}", text.text.len());
+        }
     }
 
     #[test]

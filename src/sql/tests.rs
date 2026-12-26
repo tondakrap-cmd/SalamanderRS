@@ -250,8 +250,26 @@ fn check(database: &Database) {
     assert_eq!(found.keys().collect::<Vec<_>>(), ["%2E%2E.sql", "objednavky.sql", "objednavky.triggery.sql", "prehled.sql"]);
     assert_eq!(found["objednavky.sql"], first["objednavky.sql"]);
 
-    // A broken view does not spoil the rest.
+    // Overwriting a backup of the whole database leaves nothing obsolete there, only files of others.
     let mut admin = database.admin();
+    for statement in ["CREATE TABLE sal_kopie.zrusena (a INT)", "CREATE TRIGGER sal_kopie.zr BEFORE INSERT ON sal_kopie.zrusena FOR EACH ROW SET NEW.a = 1"] {
+        admin.query_drop(statement).unwrap();
+    }
+    let kopie = temp.join("f/sal_kopie");
+    let backup = || {
+        let result = run(&[root.join("sal_kopie")], &options(&temp.join("f"), Format::Sql, true));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        files(&kopie)
+    };
+    assert!(backup().contains_key("zrusena.sql"));
+    fs::write(kopie.join("moje.sql"), "-- MariaDB dump").unwrap();
+    admin.query_drop("DROP TABLE sal_kopie.zrusena").unwrap();
+    admin.query_drop("DROP TRIGGER sal_kopie.obj_bi").unwrap();
+    let found = backup();
+    assert!(!found.contains_key("zrusena.sql") && !found.contains_key("_3_triggery.sql"));
+    assert!(found.contains_key("moje.sql") && found.contains_key("zakaznici.sql"));
+
+    // A broken view does not spoil the rest.
     admin.query_drop("CREATE TABLE sal_kopie.docasna (a INT)").unwrap();
     admin.query_drop("CREATE VIEW sal_kopie.b_rozbity AS SELECT * FROM sal_kopie.docasna").unwrap();
     admin.query_drop("DROP TABLE sal_kopie.docasna").unwrap();
@@ -282,13 +300,13 @@ fn check(database: &Database) {
 
     // An account that can only read is enough.
     for statement in [
-        "DROP USER IF EXISTS 'sal_ctenar'@'%'",
-        "CREATE USER 'sal_ctenar'@'%' IDENTIFIED BY 'x'",
-        "GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON sal_firma.* TO 'sal_ctenar'@'%'",
+        "DROP USER IF EXISTS 'sal \"#\\\\'@'%'",
+        "CREATE USER 'sal \"#\\\\'@'%' IDENTIFIED BY 'x'",
+        "GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON sal_firma.* TO 'sal \"#\\\\'@'%'",
     ] {
         admin.query_drop(statement).unwrap();
     }
-    let server = Server { id: Server::new().id, user: "sal_ctenar".into(), ..database.server.clone() };
+    let server = Server { id: Server::new().id, user: "sal \"#\\".into(), ..database.server.clone() };
     let reader = Connection::connect(server, Box::new(|_, _| Some(Secret::from_str("x")))).unwrap();
     let place = Place::root(&reader.server.id).join("sal_firma");
     let result = backup::run(&reader, &[place], &options(&temp.join("e"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
@@ -300,7 +318,7 @@ fn check(database: &Database) {
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert!(!found.contains_key("_1_procedury.sql") && found["_0_databaze.sql"].contains("účet nesmí vidět"));
     reader.disconnect();
-    admin.query_drop("DROP USER 'sal_ctenar'@'%'").unwrap();
+    admin.query_drop("DROP USER 'sal \"#\\\\'@'%'").unwrap();
 
     cancel(database, &connection, &mut admin);
     for name in ["sal_firma", "sal_kopie"] {

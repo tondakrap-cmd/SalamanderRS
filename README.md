@@ -192,6 +192,8 @@ složka, tím větší plocha
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
     procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí
     `_0_`, tabulky, `_1_` až `_4_`, např. `mariadb --comments --default-character-set=utf8mb4 -u já -p firma < zakaznici.sql`
+    Při přepsání starší zálohy celé databáze zmizí i její soubory, které už v databázi nic nemají;
+    jejich seznam je na konci `_0_databaze.sql` a jiných souborů ve složce se to netýká
   - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí
 - tabulky InnoDB jsou v záloze ze stejného okamžiku, jiná úložiště (MyISAM) za běhu databáze nemusí být
 - zálohu do SQL dělá `mariadb-dump` nebo `mysqldump`, který musí být na počítači (Ubuntu:

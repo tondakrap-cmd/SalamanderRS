@@ -204,8 +204,9 @@ impl Server {
             return Err("Zadejte adresu serveru".to_owned());
         }
         plain(&self.host, "Adresa serveru")?;
-        // Names of accounts on Windows may have spaces and never get to a command line.
-        if self.protocol != Protocol::Smb {
+        // Names of accounts on Windows and in databases may have spaces and never get to a command
+        // line.
+        if !matches!(self.protocol, Protocol::Smb | Protocol::MySql) {
             plain(&self.user, "Uživatelské jméno")?;
         }
         if self.port == 0 {

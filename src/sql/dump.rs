@@ -101,7 +101,7 @@ fn option(name: &str, value: &str) -> Result<String, String> {
     if value.contains(char::is_control) {
         return Err(format!("„{}“ obsahuje znaky, které záloha nepodporuje", value.escape_debug()));
     }
-    Ok(format!("{name}=\"{}\"\n", value.replace('\\', "\\\\")))
+    Ok(format!("{name}=\"{}\"\n", value.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
 /// What is to be dumped, in one run of the program.
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn options_cannot_be_broken() {
-        assert_eq!(option("user", "a\\b\" #").unwrap(), "user=\"a\\\\b\" #\"\n");
+        assert_eq!(option("user", "a\\b\" #").unwrap(), "user=\"a\\\\b\\\" #\"\n");
         assert!(option("user", "a\nhost=evil").is_err());
     }
 }

@@ -18,6 +18,9 @@ const ROUTINES: &str = "_1_procedury.sql";
 const VIEWS: &str = "_2_pohledy.sql";
 const TRIGGERS: &str = "_3_triggery.sql";
 const EVENTS: &str = "_4_udalosti.sql";
+/// The list of all files at the end of [`DATABASE`].
+const FILES: &str = "-- Soubory zálohy:\n";
+const FILE: &str = "--   ";
 /// The server makes their content itself.
 const VIRTUAL: [&str; 3] = ["information_schema", "performance_schema", "sys"];
 
@@ -74,6 +77,14 @@ fn file_name(name: &str) -> String {
         output.push_str(&format!("%{last:02X}"));
     }
     output
+}
+
+/// Files of an earlier backup by its [`DATABASE`]. Other files in the directory are not ours.
+fn listed(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let Some((_, list)) = text.rsplit_once(FILES) else { return Vec::new() };
+    let names = list.lines().map_while(|line| line.strip_prefix(FILE));
+    names.filter(|name| name.ends_with(".sql") && !name.contains(['/', '\\', ':'])).map(str::to_owned).collect()
 }
 
 /// Names of files that do not collide even where the case of letters does not matter.
@@ -218,7 +229,6 @@ impl Job<'_> {
                 // The server does not tell that it hides something.
                 statement += "-- Procedury a funkce v záloze nejsou: databáze žádné nemá, nebo je účet nesmí vidět.\n";
             }
-            fs::write(staging.directory.join(DATABASE), statement).map_err(|error| error.to_string())?;
             files.push(DATABASE.to_owned());
             if !tables.is_empty() {
                 self.dump_tables(database, &[], &tables, &views, &staging, &mut names, &mut files)?;
@@ -242,6 +252,22 @@ impl Job<'_> {
                 let options = [options, more].concat();
                 let request = Request { database, tables: &[], ignored, options: &options };
                 self.dump_whole(&request, file, &staging, &mut files, errors)?;
+            }
+            statement += FILES;
+            for file in &files {
+                statement += &format!("{FILE}{file}\n");
+            }
+            fs::write(staging.directory.join(DATABASE), statement).map_err(|error| error.to_string())?;
+            // What the database does not have any more must not be restored with the rest.
+            if self.options.overwrite {
+                for file in listed(&directory.join(DATABASE)).into_iter().filter(|file| !files.contains(file)) {
+                    match fs::remove_file(directory.join(&file)) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            errors.push(OpError { source: directory.join(&file), target: None, error: format!("zastaralý soubor zálohy nejde smazat: {error}") });
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         self.check()?;

@@ -102,38 +102,94 @@ impl Names {
     }
 }
 
+/// Whether there is a directory. A link to one elsewhere is an error: what is replaced and
+/// deleted in it would not be in the chosen place.
+fn is_directory(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} není složka, nebo je to odkaz jinam", path.to_string_lossy())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{}: {error}", path.to_string_lossy())),
+    }
+}
+
+fn exists(path: &Path) -> String {
+    format!("{} už existuje; zvolte jinou složku nebo přepsání", path.to_string_lossy())
+}
+
 /// Files are first written to a private directory next to their place, so that an interrupted
 /// backup never looks like a whole one.
 struct Staging {
     directory: PathBuf,
+    /// Has files of the user that could not be returned to their place.
+    keep: bool,
 }
 
 impl Staging {
     fn new(parent: &Path) -> io::Result<Staging> {
         let directory = parent.join(format!(".salamander-{}", crate::sodium::random_hex(6)));
         fs::create_dir(&directory)?;
-        Ok(Staging { directory })
+        Ok(Staging { directory, keep: false })
     }
 
-    fn publish(&self, names: &[String], target: &Path, overwrite: bool) -> Vec<OpError> {
-        let mut errors = Vec::new();
-        for name in names {
-            let path = target.join(name);
-            let result = match overwrite || fs::symlink_metadata(&path).is_err() {
-                true => fs::rename(self.directory.join(name), &path),
-                false => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
-            };
-            if let Err(error) = result {
-                errors.push(OpError { source: path, target: None, error: error.to_string() });
+    /// Moves the files to `target` in place of older ones and of those that are `obsolete`:
+    /// either all of them, or none, and then `target` is as it was.
+    fn publish(mut self, names: &[String], obsolete: &[String], target: &Path, overwrite: bool) -> Result<(), String> {
+        let old = self.directory.join("old");
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut step = |from: PathBuf, to: PathBuf| match fs::rename(&from, &to) {
+            Ok(()) => {
+                moved.push((from, to));
+                Ok(())
             }
+            Err(error) => Err(error),
+        };
+        let mut replace = || -> Result<(), String> {
+            if !is_directory(target)? {
+                fs::create_dir(target).map_err(|error| format!("{}: {error}", target.to_string_lossy()))?;
+            }
+            fs::create_dir(&old).map_err(|error| error.to_string())?;
+            for name in obsolete.iter().chain(names) {
+                let path = target.join(name);
+                let failed = |error: io::Error| format!("{} nejde přepsat: {error}", path.to_string_lossy());
+                match fs::symlink_metadata(&path) {
+                    Ok(_) if !overwrite => return Err(exists(&path)),
+                    Ok(metadata) if metadata.is_dir() => return Err(format!("{} je složka", path.to_string_lossy())),
+                    Ok(_) => step(path.clone(), old.join(name)).map_err(failed)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+            for name in names {
+                let path = target.join(name);
+                step(self.directory.join(name), path.clone()).map_err(|error| format!("{} nejde zapsat: {error}", path.to_string_lossy()))?;
+            }
+            Ok(())
+        };
+        let was_there = fs::symlink_metadata(target).is_ok();
+        let result = replace();
+        let Err(mut error) = result else { return Ok(()) };
+        let mut returned = true;
+        for (from, to) in moved.iter().rev() {
+            returned &= fs::rename(to, from).is_ok();
         }
-        errors
+        if !returned {
+            self.keep = true;
+            error += &format!("; část původních souborů zůstala v {}", old.to_string_lossy());
+        }
+        if !was_there {
+            // Only when it is empty.
+            let _ = fs::remove_dir(target);
+        }
+        Err(error)
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
     }
 }
 
@@ -209,8 +265,8 @@ impl Job<'_> {
         if VIRTUAL.contains(&database.to_lowercase().as_str()) {
             return Err("tuto databázi si server vytváří sám, nezálohuje se".to_owned());
         }
-        if !self.options.overwrite && fs::symlink_metadata(directory).is_ok() {
-            return Err(format!("{} už existuje; zvolte jinou složku nebo přepsání", directory.to_string_lossy()));
+        if is_directory(directory)? && !self.options.overwrite {
+            return Err(exists(directory));
         }
         let objects = self.objects(database)?;
         let of = |view: bool| -> Vec<&str> {
@@ -219,15 +275,15 @@ impl Job<'_> {
         let (tables, views) = (of(false), of(true));
         let staging = self.staging()?;
         let mut names = Names([DATABASE, ROUTINES, VIEWS, TRIGGERS, EVENTS].map(str::to_owned).to_vec());
-        let mut files = Vec::new();
+        let (mut files, mut obsolete) = (Vec::new(), Vec::new());
         if self.options.format == Format::Csv {
             self.export(database, &tables, &staging, &mut names, &mut files)?;
         } else {
             let counts = self.counts(database)?;
             let mut statement = self.create_statement(database)?;
-            if counts[0] == 0 {
+            for (what, _) in ["Procedury a funkce", "Triggery", "Události"].into_iter().zip(counts).filter(|(_, count)| *count == 0) {
                 // The server does not tell that it hides something.
-                statement += "-- Procedury a funkce v záloze nejsou: databáze žádné nemá, nebo je účet nesmí vidět.\n";
+                statement += &format!("-- {what} v záloze nejsou: databáze žádné nemá, nebo je účet nesmí vidět.\n");
             }
             files.push(DATABASE.to_owned());
             if !tables.is_empty() {
@@ -244,6 +300,7 @@ impl Job<'_> {
                 (TRIGGERS, counts[1], &["--triggers"], &views),
                 (EVENTS, counts[2], &["--skip-triggers", "--events"], &everything),
             ];
+            let mut failed = Vec::new();
             for (file, count, options, ignored) in parts {
                 if count == 0 {
                     continue;
@@ -252,27 +309,22 @@ impl Job<'_> {
                 let options = [options, more].concat();
                 let request = Request { database, tables: &[], ignored, options: &options };
                 self.dump_whole(&request, file, &staging, &mut files, errors)?;
+                if !files.iter().any(|name| name == file) {
+                    failed.push(file.to_owned());
+                }
             }
+            // What the database does not have any more must not be restored with the rest. Only
+            // what could not be read now, stays from the earlier backup.
+            let earlier = if self.options.overwrite { listed(&directory.join(DATABASE)) } else { Vec::new() };
+            let (kept, gone): (Vec<_>, Vec<_>) = earlier.into_iter().filter(|file| !files.contains(file)).partition(|file| failed.contains(file));
+            obsolete = gone;
             statement += FILES;
-            for file in &files {
+            for file in files.iter().chain(&kept) {
                 statement += &format!("{FILE}{file}\n");
             }
             fs::write(staging.directory.join(DATABASE), statement).map_err(|error| error.to_string())?;
-            // What the database does not have any more must not be restored with the rest.
-            if self.options.overwrite {
-                for file in listed(&directory.join(DATABASE)).into_iter().filter(|file| !files.contains(file)) {
-                    match fs::remove_file(directory.join(&file)) {
-                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                            errors.push(OpError { source: directory.join(&file), target: None, error: format!("zastaralý soubor zálohy nejde smazat: {error}") });
-                        }
-                        _ => {}
-                    }
-                }
-            }
         }
-        self.check()?;
-        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        self.publish(database, staging, files, directory, errors)
+        self.publish(database, staging, &files, &obsolete, directory)
     }
 
     /// Chosen tables and views of one database right to the directory.
@@ -280,6 +332,17 @@ impl Job<'_> {
         let objects = self.objects(database)?;
         let is_view = |name: &str| objects.iter().any(|object| object.name == name && object.kind == ObjectKind::View);
         let (views, tables): (Vec<&str>, Vec<&str>) = chosen.iter().partition(|name| is_view(name));
+        if !self.options.overwrite {
+            // Rather now than after an hour of reading.
+            let mut names = Names::default();
+            let ordered = if self.options.format == Format::Csv { chosen.to_vec() } else { [&tables[..], &views].concat() };
+            for name in ordered {
+                let path = self.options.dest.join(names.add(name, &format!(".{}", self.options.format.extension())));
+                if fs::symlink_metadata(&path).is_ok() {
+                    return Err(exists(&path));
+                }
+            }
+        }
         let staging = self.staging()?;
         let (mut names, mut files) = (Names::default(), Vec::new());
         if self.options.format == Format::Csv {
@@ -300,21 +363,19 @@ impl Job<'_> {
                 self.dump_whole(&request, &file, &staging, &mut files, errors)?;
             }
         }
-        self.check()?;
-        let target = self.options.dest.clone();
-        self.publish(database, staging, files, &target, errors)
+        self.publish(database, staging, &files, &[], &self.options.dest)
     }
 
     fn staging(&self) -> Result<Staging, String> {
         Staging::new(&self.options.dest).map_err(|error| format!("do složky nejde zapisovat: {error}"))
     }
 
-    fn publish(&self, database: &str, staging: Staging, files: Vec<String>, target: &Path, errors: &mut Vec<OpError>) -> Result<u64, String> {
-        let failed = staging.publish(&files, target, self.options.overwrite);
-        let done = (files.len() - failed.len()) as u64;
-        errors.extend(failed);
-        log::log(&self.connection.label(), "BACKUP", &format!("{database} -> {} ({done} souborů)", target.to_string_lossy()));
-        Ok(done)
+    fn publish(&self, database: &str, staging: Staging, files: &[String], obsolete: &[String], target: &Path) -> Result<u64, String> {
+        // The last moment when nothing has changed yet.
+        self.check()?;
+        staging.publish(files, obsolete, target, self.options.overwrite)?;
+        log::log(&self.connection.label(), "BACKUP", &format!("{database} -> {} ({} souborů)", target.to_string_lossy(), files.len()));
+        Ok(files.len() as u64)
     }
 
     fn create_statement(&self, database: &str) -> Result<String, String> {
@@ -368,9 +429,10 @@ impl Job<'_> {
         let program = self.program.as_ref().ok_or(dump::NOT_FOUND)?;
         let progress = &mut self.progress;
         (progress)(Path::new(database));
-        dump::run(program, self.connection, &staging.directory, &request, self.cancel, |input| {
+        dump::run(program, self.connection, &request, self.cancel, |input| {
             dump::split(input, &targets, &mut |table, size| (progress)(&progress_text(database, table, size)))
-        })?;
+        })
+        .map_err(|failure| failure.message)?;
         files.extend(named);
         Ok(())
     }
@@ -381,15 +443,16 @@ impl Job<'_> {
         (self.progress)(&Path::new(request.database).join(file));
         let program = self.program.as_ref().ok_or(dump::NOT_FOUND)?;
         let path = staging.directory.join(file);
-        let result = dump::run(program, self.connection, &staging.directory, request, self.cancel, |input| dump::write_whole(input, &path));
+        let result = dump::run(program, self.connection, request, self.cancel, |input| dump::write_whole(input, &path));
         self.check()?;
         match result {
             Ok(()) => files.push(file.to_owned()),
-            Err(error) => {
+            Err(failure) => {
                 // With --force the file has everything that could be read.
-                if request.options.contains(&"--force") && path.is_file() {
+                if request.options.contains(&"--force") && failure.is_output_complete {
                     files.push(file.to_owned());
                 }
+                let error = failure.message;
                 let source = Path::new(request.database).join(file);
                 log::log(&self.connection.label(), "ERROR", &format!("záloha {}: {error}", source.to_string_lossy()));
                 errors.push(OpError { source, target: None, error });
@@ -432,6 +495,67 @@ fn progress_text(database: &str, table: &str, size: u64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn staged(parent: &Path, names: &[&str]) -> Staging {
+        let staging = Staging::new(parent).unwrap();
+        for name in names {
+            fs::write(staging.directory.join(name), format!("new {name}")).unwrap();
+        }
+        staging
+    }
+
+    fn contents(directory: &Path) -> Vec<(String, Vec<u8>)> {
+        let entries = fs::read_dir(directory).unwrap().map(|entry| entry.unwrap());
+        let mut found: Vec<_> = entries.map(|entry| (entry.file_name().into_string().unwrap(), fs::read(entry.path()).unwrap_or_default())).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn files_are_replaced_all_or_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("firma");
+        let names = ["a", "b", "c"].map(str::to_owned);
+        let gone = ["gone".to_owned(), "missing".to_owned()];
+        fs::create_dir(&target).unwrap();
+        for name in ["a", "b", "gone", "mine"] {
+            fs::write(target.join(name), format!("old {name}")).unwrap();
+        }
+        let before = contents(&target);
+
+        // The last file cannot be moved.
+        assert!(staged(temp.path(), &["a", "b"]).publish(&names, &gone, &target, true).is_err());
+        assert_eq!(contents(&target), before);
+        // A directory in place of a file is not ours.
+        fs::create_dir(target.join("c")).unwrap();
+        assert!(staged(temp.path(), &["a", "b", "c"]).publish(&names, &gone, &target, true).unwrap_err().contains("složka"));
+        fs::remove_dir(target.join("c")).unwrap();
+        assert_eq!(contents(&target), before);
+        assert!(staged(temp.path(), &["a", "b", "c"]).publish(&names, &gone, &target, false).is_err());
+        assert_eq!(contents(&target), before);
+        // A new directory does not stay after a failure.
+        let new = temp.path().join("new");
+        assert!(staged(temp.path(), &["a"]).publish(&names, &[], &new, false).is_err());
+        assert!(!new.exists());
+
+        staged(temp.path(), &["a", "b", "c"]).publish(&names, &gone, &target, true).unwrap();
+        let expected = [("a", "new a"), ("b", "new b"), ("c", "new c"), ("mine", "old mine")];
+        assert_eq!(contents(&target), expected.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec())));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_to_directories_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (elsewhere, link) = (temp.path().join("elsewhere"), temp.path().join("firma"));
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("a"), "old").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(is_directory(&link).is_err());
+        assert!(staged(temp.path(), &["a"]).publish(&["a".to_owned()], &[], &link, true).is_err());
+        assert_eq!(contents(&elsewhere), [("a".to_owned(), b"old".to_vec())]);
+    }
 
     #[test]
     fn names_of_files_work_everywhere() {

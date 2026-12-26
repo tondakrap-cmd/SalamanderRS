@@ -10,8 +10,11 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
+    CreateDirectoryW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
     SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
@@ -55,6 +58,28 @@ pub fn user_id(_name: &str) -> Option<u32> {
 
 pub fn group_id(_name: &str) -> Option<u32> {
     None
+}
+
+/// Creates a directory that only the user, administrators and the system can enter, whatever
+/// its parent allows.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    // Inherits nothing; full access for the owner, the system and administrators, also inside.
+    let text = wide(OsStr::new("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    unsafe {
+        let descriptor = &mut attributes.lpSecurityDescriptor;
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, descriptor, std::ptr::null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let created = CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes);
+        let result = if created == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+        LocalFree(attributes.lpSecurityDescriptor);
+        result
+    }
 }
 
 /// Temporary directories are per user already; the value only completes their names.
@@ -376,6 +401,25 @@ pub fn shell_execute(verb: &str, path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn private_directory_inherits_no_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let everyone = std::process::Command::new("icacls").arg(temp.path()).args(["/grant", "*S-1-1-0:(OI)(CI)F"]).output().unwrap();
+        assert!(everyone.status.success());
+        let access = |path: &Path| {
+            let output = std::process::Command::new("icacls").arg(path).args(["/findsid", "*S-1-1-0"]).output().unwrap();
+            String::from_utf8_lossy(&output.stdout).contains(&*path.file_name().unwrap().to_string_lossy())
+        };
+        let (open, private) = (temp.path().join("open"), temp.path().join("private"));
+        std::fs::write(&open, "x").unwrap();
+        create_private_dir(&private).unwrap();
+        let secret = private.join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        assert!(access(&open) && !access(&private) && !access(&secret));
+        assert_eq!(std::fs::read(&secret).unwrap(), b"x");
+        assert!(create_private_dir(&private).is_err());
+    }
 
     #[test]
     fn set_times_works_on_files_and_directories() {

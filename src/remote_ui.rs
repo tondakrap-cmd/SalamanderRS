@@ -413,9 +413,9 @@ pub fn edit_server(
         save.connect_toggled(move |check| password.set_sensitive(check.is_active()));
     }
     content.append(&note(if is_database {
-        "Program z databáze jen čte. Přesto doporučujeme účet, který má v databázi jen práva ke čtení: \
-         SELECT, SHOW VIEW, TRIGGER a EVENT. Procedury a funkce takový účet většinou nevidí, \
-         takže v záloze nebudou."
+        "Program z databáze jen čte. K procházení a záloze dat stačí účet s právy SELECT a SHOW VIEW, \
+         která nic změnit nedovolí. Triggery a události server ukáže jen účtu s právy TRIGGER a EVENT; \
+         ta je ale dovolují i měnit. Co účet nevidí, v záloze nebude, stejně jako většinou procedury."
     } else {
         "Přihlášení klíčem a ssh-agent fungují automaticky, stejně jako nastavení z ~/.ssh/config. \
          Při prvním připojení se zobrazí otisk klíče serveru k potvrzení."

@@ -142,6 +142,45 @@ impl Database {
     }
 }
 
+/// An account of the test alone, which ends with it even when the test fails.
+struct Account<'a> {
+    database: &'a Database,
+    name: String,
+    password: String,
+}
+
+impl Account<'_> {
+    /// Has only `rights` to `sal_firma`. Its name also has what is special in the options of programs.
+    fn with<'a>(database: &'a Database, rights: &str) -> Account<'a> {
+        let random = crate::sodium::random_hex;
+        let account = Account { database, name: format!("sal \"#\\{}", random(8)), password: random(16) };
+        let mut admin = database.admin();
+        // Fails when there is such an account; then nothing is dropped, because it is not ours.
+        if let Err(error) = admin.query_drop(format!("CREATE USER {} IDENTIFIED BY '{}'", account.quoted(), account.password)) {
+            std::mem::forget(account);
+            panic!("{error}");
+        }
+        admin.query_drop(format!("GRANT {rights} ON sal_firma.* TO {}", account.quoted())).unwrap();
+        account
+    }
+
+    fn connect(&self) -> Connected {
+        let password = self.password.clone();
+        let server = Server { id: Server::new().id, user: self.name.clone(), ..self.database.server.clone() };
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password)))).unwrap()
+    }
+
+    fn quoted(&self) -> String {
+        format!("'{}'@'%'", self.name.replace('\\', "\\\\"))
+    }
+}
+
+impl Drop for Account<'_> {
+    fn drop(&mut self) {
+        let _ = self.database.admin().query_drop(format!("DROP USER {}", self.quoted()));
+    }
+}
+
 const SEED: [&str; 19] = [
     "DROP DATABASE IF EXISTS sal_firma",
     "DROP DATABASE IF EXISTS sal_kopie",
@@ -242,6 +281,28 @@ fn check(database: &Database) {
     let result = run(&[root.join("information_schema")], &options(&temp.join("a"), Format::Sql, false));
     assert!(result.errors.len() == 1 && result.done == 0);
 
+    // What could not be read, does not replace what is there.
+    #[cfg(unix)]
+    for (failing, keeps_all) in [("--force", false), ("--skip-triggers", true)] {
+        use std::os::unix::fs::PermissionsExt;
+        let before = files(&temp.join("a/sal_firma"));
+        let broken = temp.join("broken");
+        // The options with this one end in the middle.
+        let only = if keeps_all { r#"case "$*" in *--routines*|*--events*|*--force*) ;; *"# } else { r#"case "$*" in *"# };
+        let script = format!("#!/bin/sh\n{only}{failing}*) echo '-- cut'; echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n", program.path.display());
+        fs::write(&broken, script).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options { program: Some(broken), ..options(&temp.join("a"), Format::Sql, true) };
+        let result = run(std::slice::from_ref(&firma), &options);
+        assert!(result.errors.len() == 1 && result.errors[0].error.contains("lost"), "{:?}", result.errors);
+        assert_eq!(result.done, if keeps_all { 0 } else { 9 });
+        let after = files(&temp.join("a/sal_firma"));
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+        assert!(after["_2_pohledy.sql"] == before["_2_pohledy.sql"] && after["_0_databaze.sql"].contains("--   _2_pohledy.sql"));
+        assert!(!keeps_all || after == before);
+        assert_eq!(fs::read_dir(temp.join("a")).unwrap().count(), 2);
+    }
+
     // Chosen tables.
     let chosen = [firma.join("objednavky"), firma.join("prehled"), firma.join("..")];
     let result = run(&chosen, &options(&temp.join("b"), Format::Sql, false));
@@ -291,23 +352,18 @@ fn check(database: &Database) {
     );
     assert_eq!(fs::read_dir(temp.join("c/sal_firma")).unwrap().count(), 5);
 
-    // Sessions that the server has closed meanwhile are replaced.
-    let ids: Vec<Vec<Option<String>>> = super::rows(&mut admin, "SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND COMMAND = 'Sleep'").unwrap();
-    for id in ids.into_iter().flatten().flatten() {
-        let _ = admin.query_drop(format!("KILL {id}"));
-    }
+    // A session that the server has closed meanwhile is replaced; others are none of our business.
+    let mut other = database.admin();
+    let session = || connection.browse(|session| Ok(session.connection_id())).unwrap();
+    let closed = session();
+    admin.query_drop(format!("KILL {closed}")).unwrap();
     assert!(read_directory(&firma).is_ok());
+    assert_ne!(session(), closed);
+    assert_eq!(other.query_first::<u32, _>("SELECT 1").unwrap(), Some(1));
 
     // An account that can only read is enough.
-    for statement in [
-        "DROP USER IF EXISTS 'sal \"#\\\\'@'%'",
-        "CREATE USER 'sal \"#\\\\'@'%' IDENTIFIED BY 'x'",
-        "GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON sal_firma.* TO 'sal \"#\\\\'@'%'",
-    ] {
-        admin.query_drop(statement).unwrap();
-    }
-    let server = Server { id: Server::new().id, user: "sal \"#\\".into(), ..database.server.clone() };
-    let reader = Connection::connect(server, Box::new(|_, _| Some(Secret::from_str("x")))).unwrap();
+    let account = Account::with(database, "SELECT, SHOW VIEW, TRIGGER, EVENT");
+    let reader = account.connect();
     let place = Place::root(&reader.server.id).join("sal_firma");
     let result = backup::run(&reader, &[place], &options(&temp.join("e"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
     let found = files(&temp.join("e/sal_firma"));
@@ -318,7 +374,19 @@ fn check(database: &Database) {
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert!(!found.contains_key("_1_procedury.sql") && found["_0_databaze.sql"].contains("účet nesmí vidět"));
     reader.disconnect();
-    admin.query_drop("DROP USER 'sal \"#\\\\'@'%'").unwrap();
+    drop(account);
+
+    // Without other rights than to read, a backup has data and says what may be missing.
+    let account = Account::with(database, "SELECT, SHOW VIEW");
+    let reader = account.connect();
+    let place = Place::root(&reader.server.id).join("sal_firma");
+    let result = backup::run(&reader, &[place], &options(&temp.join("g"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let found = files(&temp.join("g/sal_firma"));
+    assert_eq!(found.len(), TABLES.len() + 2);
+    assert_eq!(found["_0_databaze.sql"].matches("účet nesmí vidět").count(), 3);
+    reader.disconnect();
+    drop(account);
 
     cancel(database, &connection, &mut admin);
     for name in ["sal_firma", "sal_kopie"] {
@@ -402,7 +470,55 @@ fn mariadb_with_encryption() {
 fn server_from_the_environment() {
     if let Some(database) = Database::given() {
         check(&database);
+        login_file(&database);
     }
+}
+
+/// The program of MySQL must not go to a server from the user's login file instead of ours.
+fn login_file(database: &Database) {
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let program = dump::find(None, connection.is_mariadb).unwrap().path;
+    connection.disconnect();
+    let editor = program.with_file_name("mysql_config_editor");
+    let Some(other) = editor.is_file().then(|| Database::start(false)).flatten() else { return };
+    // The same account and the same table with something else.
+    let quoted = |text: &str| text.replace('\\', "\\\\").replace('\'', "''");
+    let (user, password) = (quoted(&database.server.user), quoted(&database.password));
+    let mut admin = other.admin();
+    admin.query_drop(format!("CREATE OR REPLACE USER '{user}'@'%' IDENTIFIED BY '{password}'")).unwrap();
+    admin.query_drop(format!("GRANT ALL ON *.* TO '{user}'@'%'")).unwrap();
+    let server = Database::server(other.server.port, &database.server.user);
+    let wrong = Database { process: None, server, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
+    for (server, value) in [(database, "right"), (&wrong, "wrong")] {
+        let mut admin = server.admin();
+        for statement in ["DROP DATABASE IF EXISTS sal_firma", "CREATE DATABASE sal_firma", "CREATE TABLE sal_firma.t (a CHAR(5))"] {
+            admin.query_drop(statement).unwrap();
+        }
+        admin.query_drop(format!("INSERT INTO sal_firma.t VALUES ('{value}')")).unwrap();
+    }
+    let file = other.temp.path().join("login.cnf");
+    let mut command = Command::new(editor);
+    command.args(["set", "--login-path=client", "--host=127.0.0.1"]).arg(format!("--port={}", other.server.port));
+    assert!(quiet(command.env("MYSQL_TEST_LOGIN_FILE", &file)) && file.is_file());
+    // Another process, because its environment is different.
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "sql::tests::dump_with_a_login_file"]).env("SALAMANDER_TEST_LOGIN", "1").env("MYSQL_TEST_LOGIN_FILE", &file);
+    let output = command.output().unwrap();
+    database.admin().query_drop("DROP DATABASE sal_firma").unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// Only as a part of the test above.
+#[test]
+fn dump_with_a_login_file() {
+    let Some(database) = std::env::var_os("SALAMANDER_TEST_LOGIN").and_then(|_| Database::given()) else { return };
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let options = Options { dest: database.temp.path().join("login"), format: Format::Sql, overwrite: false, program: None };
+    let place = Place::root(&connection.server.id).join("sal_firma");
+    let result = backup::run(&connection, &[place], &options, &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let table = fs::read_to_string(options.dest.join("sal_firma/t.sql")).unwrap();
+    assert!(table.contains("right") && !table.contains("wrong"), "{table}");
 }
 
 #[test]

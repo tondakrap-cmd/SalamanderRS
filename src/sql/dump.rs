@@ -16,6 +16,8 @@ const NAMES: [&str; 2] = ["mariadb-dump", "mysqldump"];
 pub const NOT_FOUND: &str = "Zálohu do SQL dělá program mariadb-dump (nebo mysqldump) a ten na počítači není. \
      Nainstalujte klientské programy MariaDB, nebo cestu k němu zadejte v Nástroje → Nastavení → Databáze. \
      Export do CSV funguje i bez něj.";
+const NO_AUTHORITY: &str = "mysqldump neumí ověřit certifikát serveru bez souboru s certifikátem autority. \
+     Doplňte ho v nastavení serveru (Certifikát CA), nebo použijte mariadb-dump.";
 /// Longer lines are passed on in parts; every heading is shorter.
 const LINE_PART: u64 = 64 * 1024;
 
@@ -104,6 +106,37 @@ fn option(name: &str, value: &str) -> Result<String, String> {
     Ok(format!("{name}=\"{}\"\n", value.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
+/// The file with options, which has names and on Windows sometimes the password. It is never at
+/// the place of the backup, which others may be able to read.
+struct OptionsFile(PathBuf);
+
+impl OptionsFile {
+    fn new(content: &str) -> Result<OptionsFile, String> {
+        // What stays there when the program is killed, is removed by the next run.
+        let parent = crate::archive::private_temp_dir()?;
+        let file = OptionsFile(parent);
+        let directory = file.0.join("options");
+        let cannot = |error: io::Error| format!("nelze zapsat {}: {error}", directory.to_string_lossy());
+        crate::sys::create_private_dir(&directory).map_err(cannot)?;
+        crate::stored::write(&file.path(), content).map_err(cannot)?;
+        Ok(file)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("options").join("options.cnf")
+    }
+
+    fn remove(&self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Drop for OptionsFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 /// What is to be dumped, in one run of the program.
 pub struct Request<'a> {
     pub database: &'a str,
@@ -113,16 +146,33 @@ pub struct Request<'a> {
     pub options: &'a [&'a str],
 }
 
-/// Runs the program. Its output goes to `sink`; a failure of the sink ends the program. The
-/// error is what the program has written, also when it has finished with `--force`.
+pub struct Failure {
+    /// What the program has written, or why its output could not be stored.
+    pub message: String,
+    /// The program has written everything it could and the sink has accepted it.
+    pub is_output_complete: bool,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure { message, is_output_complete: false }
+    }
+}
+
+/// Certificates of public authorities; only the program of MySQL has to be told where they are.
+fn public_authorities() -> Option<PathBuf> {
+    let known = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"];
+    known.map(PathBuf::from).into_iter().find(|path| path.is_file())
+}
+
+/// Runs the program. Its output goes to `sink`; a failure of the sink ends the program.
 pub fn run(
     program: &Program,
     connection: &Connection,
-    directory: &Path,
     request: &Request,
     cancel: &AtomicBool,
     sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let server = &connection.server;
     let password = std::str::from_utf8(connection.password().as_bytes()).unwrap_or_default();
     // In a file, the names of tables neither make the command too long nor lose their accents
@@ -131,9 +181,13 @@ pub fn run(
     file += &option("host", &server.host)?;
     file += &format!("port={}\nprotocol=tcp\n", server.port);
     file += &option("user", &server.user)?;
-    let authority = server.identity.as_ref().map(|path| path.to_string_lossy().into_owned());
-    if let (Encryption::Verified, Some(path)) = (connection.encryption, authority) {
-        file += &option("ssl-ca", &path)?;
+    if connection.encryption == Encryption::Verified {
+        match server.identity.clone().or_else(|| if program.is_mariadb { None } else { public_authorities() }) {
+            Some(path) => file += &option("ssl-ca", &path.to_string_lossy())?,
+            // It knows the authorities of the system.
+            None if program.is_mariadb => {}
+            None => return Err(NO_AUTHORITY.to_owned().into()),
+        }
     }
     file += match (program.is_mariadb, connection.encryption) {
         (true, Encryption::None) => "skip-ssl\n",
@@ -158,26 +212,30 @@ pub fn run(
         file += &option("ignore-table", &format!("{}.{table}", request.database))?;
     }
     if request.database.contains(char::is_control) || request.tables.iter().any(|table| table.contains(char::is_control)) {
-        return Err("jméno obsahuje znaky, které záloha nepodporuje".to_owned());
+        return Err("jméno obsahuje znaky, které záloha nepodporuje".to_owned().into());
     }
 
-    let options = directory.join("options.cnf");
-    let cannot = |error: io::Error| format!("nelze zapsat {}: {error}", options.to_string_lossy());
-    crate::stored::write(&options, &file).map_err(cannot)?;
+    let options = OptionsFile::new(&file)?;
     let mut argument = std::ffi::OsString::from("--defaults-file=");
-    argument.push(&options);
+    argument.push(options.path());
     let mut command = silent(&program.path);
     command.arg(argument).args(request.options).arg("--").arg(request.database).args(request.tables);
     command.stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("MYSQL_PWD");
+    // The program of MySQL would prefer the server and the account from ~/.mylogin.cnf to ours
+    // even with --defaults-file. This names another such file, which does not exist.
+    command.env("MYSQL_TEST_LOGIN_FILE", options.path().with_file_name("none"));
     if !in_file && !password.is_empty() {
         command.env("MYSQL_PWD", password);
     }
-    let result = run_command(command, cancel, sink);
-    let _ = fs::remove_file(&options);
-    result
+    run_command(command, cancel, |output| {
+        // The options are read before anything is written, so the file need not stay for hours.
+        output.fill_buf()?;
+        options.remove();
+        sink(output)
+    })
 }
 
-fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>) -> Result<(), String> {
+fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>) -> Result<(), Failure> {
     let mut child = command.spawn().map_err(|error| format!("nelze spustit program pro zálohu: {error}"))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let child = Mutex::new(child);
@@ -219,14 +277,19 @@ fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut
         done.store(true, Ordering::Relaxed);
         (written, messages.join().unwrap_or_default(), status)
     });
-    written.map_err(|error| format!("nelze zapsat zálohu: {error}"))?;
     let is_warning = |line: &&str| line.to_lowercase().contains("warning") || line.contains("-- Warning");
     let lines: Vec<&str> = messages.lines().map(str::trim).filter(|line| !line.is_empty() && !is_warning(line)).collect();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) if lines.is_empty() => Err(format!("program pro zálohu skončil s chybou ({status})")),
-        Ok(_) => Err(lines.join("\n")),
-        Err(error) => Err(error.to_string()),
+    let message = match status {
+        Ok(status) if status.success() && written.is_ok() => return Ok(()),
+        Ok(status) if lines.is_empty() => format!("program pro zálohu skončil s chybou ({status})"),
+        Ok(_) => lines.join("\n"),
+        Err(error) => error.to_string(),
+    };
+    match written {
+        Ok(()) => Err(Failure { message, is_output_complete: true }),
+        Err(error) if lines.is_empty() => Err(format!("nelze zapsat zálohu: {error}").into()),
+        // An incomplete output is what comes of the failure.
+        Err(_) => Err(message.into()),
     }
 }
 
@@ -380,6 +443,35 @@ mod tests {
         let tables = [("a`b", temp.path().join("1")), ("c", temp.path().join("2"))];
         split(&mut output.as_bytes(), &tables, &mut |_, _| {}).unwrap();
         assert!(fs::read_to_string(temp.path().join("1")).unwrap().contains(&format!("\n{long}\nINSERT")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failure_tells_whether_the_output_is_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |script: &str, name: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            run_command(command, &AtomicBool::new(false), |input| write_whole(input, &temp.path().join(name)))
+        };
+        assert!(run("echo '-- Dump completed'", "1").is_ok());
+        let failure = run("echo x; echo '-- Dump completed'; echo broken view >&2; exit 2", "2").unwrap_err();
+        assert!(failure.is_output_complete && failure.message == "broken view");
+        for (script, name) in [("echo x; echo lost >&2; exit 2", "3"), ("exit 2", "4"), ("echo x", "5"), ("echo '-- Dump completed'; exit 2", "missing/6")] {
+            assert!(!run(script, name).unwrap_err().is_output_complete, "{script}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn file_with_options_is_private_and_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = OptionsFile::new("password").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&file.path()), mode(file.path().parent().unwrap())), (0o600, 0o700));
+        let directory = file.0.clone();
+        drop(file);
+        assert!(!directory.exists());
     }
 
     #[test]

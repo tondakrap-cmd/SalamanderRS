@@ -192,16 +192,20 @@ složka, tím větší plocha
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
     procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí
     `_0_`, tabulky, `_1_` až `_4_`, např. `mariadb --comments --default-character-set=utf8mb4 -u já -p firma < zakaznici.sql`
+    Nové soubory nahradí starší zálohu až hotové a všechny najednou, jinak zůstane původní.
     Při přepsání starší zálohy celé databáze zmizí i její soubory, které už v databázi nic nemají;
     jejich seznam je na konci `_0_databaze.sql` a jiných souborů ve složce se to netýká
   - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí
 - tabulky InnoDB jsou v záloze ze stejného okamžiku, jiná úložiště (MyISAM) za běhu databáze nemusí být
 - zálohu do SQL dělá `mariadb-dump` nebo `mysqldump`, který musí být na počítači (Ubuntu:
   `mariadb-client`); program ho najde, nebo se cesta zadá v Nastavení → Databáze
-- stačí účet s právy `SELECT, SHOW VIEW, TRIGGER, EVENT`; procedury a funkce server takovému účtu
-  většinou neukáže, takže v záloze nebudou, což je napsáno v `_0_databaze.sql`
+- práva účtu: k procházení, exportu do CSV a záloze tabulek a pohledů stačí `SELECT` a `SHOW VIEW`,
+  která nic změnit nedovolí. Triggery a události server ukáže jen účtu s právy `TRIGGER` a `EVENT`,
+  ta je však dovolují i vytvářet a mazat. Procedury a funkce omezený účet většinou nevidí. Co účet
+  nevidí, v záloze chybí; `_0_databaze.sql` uvádí, čeho se to může týkat
 - spojení se šifruje, když to server umí; jinak je v panelu *NEŠIFROVÁNO*. Totožnost serveru se
   ověřuje jen při volbě *Vždy a ověřit certifikát serveru*
+  (`mysqldump` ve Windows pak potřebuje i soubor s certifikátem autority)
 
 **OneDrive a Google Drive** (*Vzdálené → Cloudové účty*, Ctrl+Shift+K)
 - složky v cloudu se otevřou v panelu jako `onedrive://účet/cesta` nebo `gdrive://účet/cesta`;
@@ -468,7 +472,9 @@ potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
 
 Testy databází spustí vlastní `mariadbd` (balíčky `mariadb-server-core` a `mariadb-client`), jinak
 se přeskočí. Jiný server, např. MySQL, se zkouší s proměnnou
-`SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm mažou databáze `sal_firma` a `sal_kopie`.
+`SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm mažou
+databáze `sal_firma` a `sal_kopie` a na chvíli založí vlastní účet s náhodným jménem; cizích účtů a spojení
+se nedotknou.
 
 ## Licence
 

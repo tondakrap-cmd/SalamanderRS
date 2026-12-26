@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::backup::{Format, Options};
 use super::*;
-use crate::remote::servers::{Protocol, Server, Tls};
+use crate::remote::servers::{Protocol, Tls};
 use crate::sodium::Secret;
 
 const PASSWORD: &str = "tajné;heslo \"#";
@@ -817,6 +817,23 @@ fn paths_of_databases_and_tables() {
     assert_eq!(parse("mysql:///a"), None);
     assert_eq!(parse("sftp://ab12/a"), None);
     assert!(!place.path().is_absolute());
+}
+
+#[test]
+fn shown_address_leads_back_to_the_server() {
+    let users = ["a%2Fb", "a/b", "a\\b", "a%b", "me", ""];
+    let servers: Vec<Server> = users.iter().map(|user| Server { id: format!("id {user}"), ..Database::server(3307, user) }).collect();
+    let servers: Vec<&Server> = servers.iter().collect();
+    for server in &servers {
+        let shown = format!("{SCHEME}{}/firma", encode(&server.label()));
+        let place = Place::parse(Path::new(&shown)).unwrap();
+        assert_eq!(place.database.as_deref(), Some("firma"), "{shown}");
+        assert_eq!(find(&servers, &place.id).unwrap().id, server.id, "{shown}");
+    }
+    // As a user would type it.
+    assert_eq!(find(&servers, "a%b@127.0.0.1:3307").unwrap().user, "a%b");
+    assert_eq!(find(&servers, "127.0.0.1:3307").unwrap().user, "");
+    assert!(find(&servers, "you@127.0.0.1:3307").is_none());
 }
 
 #[test]

@@ -242,7 +242,7 @@ mod tests {
         let (text, _) = question(&Done::Trashed(paths(&["b/x", "b/y", "c/x"]), 0));
         assert_eq!(text.replace('\\', "/"), "Obnovit z koše 3 položky?\n\n/a/b a další složky (1)");
         let moved = paths(&["x", "y"]).into_iter().map(|path| (path, PathBuf::from("/b/x"))).collect();
-        assert_eq!(question(&Done::Moved(moved)).0, "Přesunout 2 položky zpět?\n\nZ: /b\nDo: /a".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(question(&Done::Moved(moved)).0.replace('\\', "/"), "Přesunout 2 položky zpět?\n\nZ: /b\nDo: /a");
         let created = question(&Done::Created(paths(&["n/deep", "n"]))).0;
         assert!(created.starts_with("Zrušit nově vytvořenou položku „n“?"), "{created}");
     }

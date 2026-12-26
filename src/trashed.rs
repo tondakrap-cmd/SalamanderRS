@@ -27,8 +27,24 @@ pub fn now() -> i64 {
 /// Everything in the trash, the last deleted first.
 pub fn list() -> Result<Vec<TrashItem>, String> {
     let mut items = os_limited::list().map_err(|error| format!("Koš nelze přečíst: {error}"))?;
+    #[cfg(windows)]
+    items.iter_mut().for_each(system::complete_name);
     items.sort_by_key(|item| std::cmp::Reverse(item.time_deleted));
     Ok(items)
+}
+
+/// The name from the record Windows keeps about a deleted item: version, size and time of
+/// deletion (8 bytes each), since version 2 the length of the path, and the path in UTF-16.
+#[cfg(any(windows, test))]
+fn recorded_name(record: &[u8]) -> Option<String> {
+    let start = match u64::from_le_bytes(record.get(..8)?.try_into().ok()?) {
+        1 => 24,
+        2 => 28,
+        _ => return None,
+    };
+    let units = record.get(start..)?.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+    let path = String::from_utf16(&units.take_while(|unit| *unit != 0).collect::<Vec<_>>()).ok()?;
+    path.rsplit('\\').next().filter(|name| !name.is_empty()).map(str::to_owned)
 }
 
 /// Restores items deleted from `paths` (see [`remembered`]) since the given time.
@@ -113,6 +129,17 @@ mod system {
 mod system {
     use super::*;
 
+    /// The library asks the shell for the name, which leaves out the extensions that Explorer
+    /// hides. The item would then not be found and would lose its extension when restored.
+    pub fn complete_name(item: &mut TrashItem) {
+        // The deleted `$Rabc.txt` has its record in `$Iabc.txt`.
+        let path = Path::new(&item.id);
+        let record = path.file_name().and_then(|name| name.to_str()?.strip_prefix("$R")).map(|rest| path.with_file_name(format!("$I{rest}")));
+        if let Some(name) = record.and_then(|record| recorded_name(&fs::read(record).ok()?)) {
+            item.name = name.into();
+        }
+    }
+
     pub fn restore(mut item: TrashItem, target: &Path) -> Result<(), String> {
         item.name = target.file_name().unwrap_or_default().to_owned();
         os_limited::restore_all([item]).map_err(|error| match error {
@@ -125,6 +152,20 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_in_the_record_of_windows() {
+        let path: Vec<u8> = "C:\\Fotky\\léto.2024.jpg\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let head = |version: u64| [version.to_le_bytes(), [7; 8], [9; 8]].concat();
+        let old = [head(1), path.clone(), vec![0; 100]].concat();
+        let new = [head(2), 23u32.to_le_bytes().to_vec(), path].concat();
+        for record in [&old, &new] {
+            assert_eq!(recorded_name(record).as_deref(), Some("léto.2024.jpg"));
+        }
+        for record in [&new[..5], &new[..26], &new[..28], &head(3)] {
+            assert_eq!(recorded_name(record), None);
+        }
+    }
 
     /// Uses the trash of the user, so it cleans up after itself.
     #[test]

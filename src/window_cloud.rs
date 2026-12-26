@@ -482,7 +482,12 @@ pub(super) fn begin_cloud_transfer(window: &gtk::ApplicationWindow, state: &Rc<W
                 let mut reporter = Reporter { line, last: None };
                 let result = transfer::run(drives, kind == OpKind::Move, &sources, &target, &cancel, &mut reporter);
                 let outcome = if result.cancelled { ops::Outcome::Cancelled } else { ops::Outcome::Completed };
-                let _ = events.send_blocking(OpEvent::Finished(ops::OpResult { outcome, errors: result.errors, placed: Vec::new() }));
+                let _ = events.send_blocking(OpEvent::Finished(ops::OpResult {
+                    outcome,
+                    errors: result.errors,
+                    placed: Vec::new(),
+                    replaced: Default::default(),
+                }));
             });
         }, |_, _| {});
     });

@@ -377,6 +377,7 @@ pub(super) fn run_copy_move(
     let kind = op.kind;
     let start = |line: Line| drop(ops::start(op, line.events, line.replies, line.cancel, line.paused));
     show_operation(window, state, source_panel, title, start, move |state, result| {
+        state.history.forget(&result.replaced);
         state.history.add_placed(kind, std::mem::take(&mut result.placed));
     });
 }

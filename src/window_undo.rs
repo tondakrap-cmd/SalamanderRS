@@ -21,6 +21,17 @@ pub(super) enum Done {
     Created(Vec<PathBuf>),
 }
 
+impl Done {
+    fn is_empty(&self) -> bool {
+        match self {
+            Done::Renamed(batch) => batch.pairs.is_empty(),
+            Done::Moved(pairs) => pairs.is_empty(),
+            Done::Copied(copies) => copies.is_empty(),
+            Done::Trashed(paths, _) | Done::Created(paths) => paths.is_empty(),
+        }
+    }
+}
+
 /// Operations that can be undone, the last one at the end. Threads add to it as well.
 #[derive(Clone, Default)]
 pub(super) struct History(Arc<Mutex<Vec<Arc<Done>>>>);
@@ -31,13 +42,7 @@ impl History {
     }
 
     pub fn add(&self, done: Done) {
-        let nothing = match &done {
-            Done::Renamed(batch) => batch.pairs.is_empty(),
-            Done::Moved(pairs) => pairs.is_empty(),
-            Done::Copied(copies) => copies.is_empty(),
-            Done::Trashed(paths, _) | Done::Created(paths) => paths.is_empty(),
-        };
-        if nothing {
+        if done.is_empty() {
             return;
         }
         let mut list = self.list();
@@ -54,13 +59,42 @@ impl History {
         });
     }
 
+    /// An operation has replaced what is at these paths, see [`ops::OpResult::replaced`]. Undoing
+    /// an earlier one would return something else than it had put there.
+    pub fn forget(&self, replaced: &HashSet<String>) {
+        if replaced.is_empty() {
+            return;
+        }
+        let stays = |path: &PathBuf| !replaced.contains(&ops::path_key(path));
+        let mut list = self.list();
+        for done in list.iter_mut() {
+            let left = match &**done {
+                Done::Renamed(BatchRename { server: None, pairs }) if !pairs.iter().all(|(_, new)| stays(new)) => {
+                    let pairs = pairs.iter().filter(|(_, new)| stays(new)).cloned().collect();
+                    Done::Renamed(BatchRename { server: None, pairs })
+                }
+                Done::Moved(pairs) if !pairs.iter().all(|(_, to)| stays(to)) => {
+                    Done::Moved(pairs.iter().filter(|(_, to)| stays(to)).cloned().collect())
+                }
+                Done::Copied(copies) if !copies.iter().all(|(path, _)| stays(path)) => {
+                    Done::Copied(copies.iter().filter(|(path, _)| stays(path)).cloned().collect())
+                }
+                _ => continue,
+            };
+            *done = Arc::new(left);
+        }
+        list.retain(|done| !done.is_empty());
+    }
+
     fn last(&self) -> Option<Arc<Done>> {
         self.list().last().cloned()
     }
 
-    /// Takes the operation out; `None` when it is there no more.
+    /// Takes the operation out; `None` when it is there no more or has changed.
     fn take(&self, done: Arc<Done>) -> Option<Done> {
-        self.list().retain(|other| !Arc::ptr_eq(other, &done));
+        let mut list = self.list();
+        let at = list.iter().position(|other| Arc::ptr_eq(other, &done))?;
+        drop(list.remove(at));
         Arc::into_inner(done)
     }
 }
@@ -127,8 +161,10 @@ pub(super) fn begin_undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState
         if state.busy.get() {
             return;
         }
-        if let Some(done) = state.history.take(done) {
-            undo(&window, &state, done);
+        match state.history.take(done) {
+            Some(done) => undo(&window, &state, done),
+            // By an operation in the background.
+            None => state.flash("Mezitím se to změnilo, zkuste to znovu"),
         }
     });
 }
@@ -149,6 +185,7 @@ fn undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, done: Done) {
             };
             // What an interrupted return left can be tried again.
             let finished = move |state: &Rc<WindowState>, result: &mut ops::OpResult| {
+                state.history.forget(&result.replaced);
                 if result.outcome == ops::Outcome::Cancelled || !result.errors.is_empty() {
                     let returned = |path: &PathBuf| result.placed.iter().any(|item| item.from == *path);
                     state.history.add(Done::Moved(pairs.into_iter().filter(|(_, to)| !returned(to)).collect()));
@@ -234,6 +271,45 @@ mod tests {
         drop(same);
         assert!(history.take(history.last().unwrap()).is_some());
         assert_eq!(history.list().len(), KEPT - 2);
+    }
+
+    #[test]
+    fn replaced_items_are_not_undone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        let history = History::default();
+        for name in ["a/dir", "b/dir", "dest", "c"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["a/x", "b/x", "a/y", "a/dir/1", "b/dir/2", "c/z"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let run = |kind, sources: &[&str]| {
+            let sources = sources.iter().map(|name| root.join(name)).collect();
+            let op = Op { kind, sources, dest_dir: root.join("dest") };
+            let result = ops::execute(op, |_| true, |_| ops::ConflictAction::Overwrite, &AtomicBool::new(false));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            history.forget(&result.replaced);
+            history.add_placed(kind, result.placed);
+        };
+        let left = || {
+            let names = |done: &Arc<Done>| match &**done {
+                Done::Moved(pairs) => pairs.iter().map(|(_, to)| wait::name(to)).collect::<Vec<_>>(),
+                Done::Copied(copies) => copies.iter().map(|(path, _)| wait::name(path)).collect(),
+                _ => panic!(),
+            };
+            history.list().iter().map(names).collect::<Vec<_>>()
+        };
+        run(OpKind::Move, &["a/x", "a/y", "a/dir"]);
+        assert_eq!(left(), [["x", "y", "dir"]]);
+        let shown = history.last().unwrap();
+        // A later operation puts something else in place of one item and adds to another.
+        run(OpKind::Move, &["b/x", "b/dir"]);
+        assert_eq!(left(), [["y"]]);
+        assert!(history.take(shown).is_none());
+        run(OpKind::Copy, &["c/z"]);
+        run(OpKind::Copy, &["c/z"]);
+        assert_eq!(left(), [["y"]]);
     }
 
     #[test]

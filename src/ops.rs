@@ -68,6 +68,9 @@ pub struct OpResult {
     pub outcome: Outcome,
     pub errors: Vec<OpError>,
     pub placed: Vec<Placed>,
+    /// What had been at the destination and was overwritten or merged with something, as
+    /// [`path_key`]. It is not what an earlier operation has put there any more.
+    pub replaced: HashSet<String>,
 }
 
 /// An item that is whole at the destination, where nothing had been under its name. Only these
@@ -213,11 +216,13 @@ struct Engine<'a, E, R> {
     arrived: Option<HashSet<String>>,
     overwrite_arrived: bool,
     placed: Vec<Placed>,
+    /// See [`OpResult::replaced`].
+    replaced: HashSet<String>,
 }
 
 /// Names that differ only in case are one file on some disks.
-fn arrival_key(target: &Path) -> String {
-    target.to_string_lossy().to_lowercase()
+pub fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 pub(crate) fn execute<E, R>(op: Op, events: E, resolver: R, cancel: &AtomicBool) -> OpResult
@@ -251,6 +256,7 @@ where
         all.outcome = result.outcome;
         all.errors.extend(result.errors);
         all.placed.extend(result.placed);
+        all.replaced.extend(result.replaced);
         if all.outcome == Outcome::Cancelled {
             break;
         }
@@ -286,6 +292,7 @@ where
             arrived: None,
             overwrite_arrived: false,
             placed: Vec::new(),
+            replaced: HashSet::new(),
         }
     }
 
@@ -384,7 +391,7 @@ where
         }
 
         let mut names = HashSet::new();
-        if !prepared.iter().all(|item| names.insert(arrival_key(&item.target))) {
+        if !prepared.iter().all(|item| names.insert(path_key(&item.target))) {
             self.arrived = Some(HashSet::new());
         }
 
@@ -427,6 +434,8 @@ where
     }
 
     fn result(&mut self) -> OpResult {
+        // A later source of this operation may have replaced an earlier one.
+        self.placed.retain(|item| !self.replaced.contains(&path_key(&item.to)));
         OpResult {
             outcome: if self.aborted || self.disconnected || self.is_cancelled() {
                 Outcome::Cancelled
@@ -435,6 +444,7 @@ where
             },
             errors: std::mem::take(&mut self.errors),
             placed: std::mem::take(&mut self.placed),
+            replaced: std::mem::take(&mut self.replaced),
         }
     }
 
@@ -534,13 +544,13 @@ where
 
     fn arrive(&mut self, target: &Path) {
         if let Some(arrived) = &mut self.arrived {
-            arrived.insert(arrival_key(target));
+            arrived.insert(path_key(target));
         }
     }
 
     fn has_arrived(&self, target: &Path) -> bool {
         // A directory that was moved in one piece is noted without its content.
-        let noted = |arrived: &HashSet<String>| target.ancestors().any(|path| arrived.contains(&arrival_key(path)));
+        let noted = |arrived: &HashSet<String>| target.ancestors().any(|path| arrived.contains(&path_key(path)));
         self.arrived.as_ref().is_some_and(noted)
     }
 
@@ -655,6 +665,7 @@ where
                     self.fail(top, source, Some(target), error.to_string());
                     return;
                 }
+                self.replaced.insert(path_key(target));
                 self.done_files = self.done_files.saturating_add(item.scan.files);
                 self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
                 self.progress(source);
@@ -664,6 +675,9 @@ where
                 Ok(()) => {
                     self.arrive(target);
                     top.placed = (!rename_overwrite).then(|| target.clone());
+                    if rename_overwrite {
+                        self.replaced.insert(path_key(target));
+                    }
                     self.done_files = self.done_files.saturating_add(item.scan.files);
                     self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
                     self.progress(source);
@@ -771,6 +785,10 @@ where
         };
         if done && !merge {
             self.arrive(target);
+        }
+        // Merging may have done a part of it.
+        if merge || done && overwrite {
+            self.replaced.insert(path_key(target));
         }
         // The last one to write it is the item at the top.
         top.placed = (done && !merge && !overwrite).then(|| target.to_path_buf());

@@ -76,26 +76,40 @@ impl Needle {
     /// Starts reading a file that begins with `data`. The encodings are chosen by it, otherwise
     /// a single letter of an old one would be found in the middle of other characters.
     pub fn for_file(&self, data: &[u8]) -> Search<'_> {
-        let old = std::str::from_utf8(data).is_err_and(|error| error.error_len().is_some());
-        let wide = data.contains(&0);
-        let used = |pattern: &&Pattern| match pattern.encoding {
-            Encoding::Utf8 => true,
-            Encoding::Utf16Le | Encoding::Utf16Be => wide,
-            Encoding::Windows1250 | Encoding::Iso8859_2 => old,
+        let marked = match data {
+            [0xff, 0xfe, ..] => Some(Encoding::Utf16Le),
+            [0xfe, 0xff, ..] => Some(Encoding::Utf16Be),
+            _ => None,
         };
-        Search { patterns: self.patterns.iter().filter(used).collect() }
+        let old = std::str::from_utf8(data).is_err_and(|error| error.error_len().is_some());
+        // Where the zeros of Latin letters are tells the order of bytes. In other than text they
+        // are everywhere.
+        let zero_at = |odd: usize| data.iter().skip(odd).step_by(2).any(|byte| *byte == 0);
+        let (even, odd) = (zero_at(0), zero_at(1));
+        let used = |pattern: &&Pattern| match (marked, pattern.encoding) {
+            (Some(marked), encoding) => encoding == marked,
+            (None, Encoding::Utf8) => true,
+            (None, Encoding::Utf16Le) => odd,
+            (None, Encoding::Utf16Be) => even,
+            (None, Encoding::Windows1250 | Encoding::Iso8859_2) => old,
+        };
+        Search { patterns: self.patterns.iter().filter(used).collect(), step: if marked.is_some() { 2 } else { 1 } }
     }
 }
 
 pub struct Search<'a> {
     patterns: Vec<&'a Pattern>,
+    /// How far from each other characters may begin.
+    step: usize,
 }
 
 impl Search<'_> {
+    /// `data` begins at an even offset of the file.
     pub fn is_in(&self, data: &[u8]) -> bool {
         self.patterns.iter().any(|pattern| {
             let bytes = data.get(pattern.telling..).unwrap_or_default();
-            bytes.iter().enumerate().any(|(at, byte)| pattern.first[usize::from(*byte)] && pattern.matches(&data[at..]))
+            let mut places = bytes.iter().enumerate().step_by(self.step);
+            places.any(|(at, byte)| pattern.first[usize::from(*byte)] && pattern.matches(&data[at..]))
         })
     }
 }
@@ -127,6 +141,27 @@ mod tests {
             // With diacritics only the same ones.
             assert!(!found("přílis", false, &data) && !found("kůn", false, &data));
         }
+    }
+
+    #[test]
+    fn utf16_is_read_in_one_order() {
+        // The end of one letter and the beginning of the next one are another letter in the
+        // other order, or between two characters.
+        for (encoding, mark) in [(Encoding::Utf16Le, [0xff, 0xfe]), (Encoding::Utf16Be, [0xfe, 0xff])] {
+            for text in ["koža žaba", "\u{6101}x", "\u{6161}\u{0101}"] {
+                let plain = encoded(text, encoding);
+                let data = [&mark[..], &plain].concat();
+                assert!(!found("š", true, &data), "{text} {encoding:?}");
+                assert!(found(&text[..text.chars().next().unwrap().len_utf8()], true, &data));
+                // Without the mark the zeros tell the order.
+                assert!(!plain.contains(&0) || text.contains('\u{6101}') || !found("š", true, &plain), "{text} {encoding:?}");
+            }
+            assert!(!found("a", true, &[&mark[..], &encoded("š", encoding)].concat()));
+            assert!(found("š", true, &[&mark[..], &encoded("koš", encoding)].concat()));
+        }
+        // Texts of both orders in a program.
+        let program = [encoded("koš\0", Encoding::Utf16Le), encoded("\0ryš", Encoding::Utf16Be)].concat();
+        assert!(found("koš", false, &program) && found("ryš", false, &program));
     }
 
     #[test]

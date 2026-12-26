@@ -131,8 +131,9 @@ fn contains(path: &Path, needle: &Needle, buffer: &mut [u8], cancel: &AtomicBool
         if search.get_or_insert_with(|| needle.for_file(&buffer[..read])).is_in(&window) {
             return Ok(true);
         }
-        let keep = window.len().min(overlap);
-        window.drain(..window.len() - keep);
+        // An even number, characters of UTF-16 begin at even places.
+        let read = window.len().saturating_sub(overlap) & !1;
+        window.drain(..read);
     }
 }
 

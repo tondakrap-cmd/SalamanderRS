@@ -1425,6 +1425,29 @@ impl Panel {
         });
     }
 
+    /// Shows what has been found out about the item, when it is still listed.
+    pub fn update_entry(&self, entry: FileEntry) {
+        if let Some(object) = self.find_entry(&entry.path) {
+            object.update(entry);
+            self.update_info();
+            self.update_status();
+        }
+    }
+
+    /// Everything listed, in the displayed order, when nothing is marked; otherwise the marked
+    /// items. A menu opened at one item means only that one.
+    pub fn marked_or_all(&self) -> Vec<PathBuf> {
+        let path = |entry: &EntryObject| entry.with_entry(|item| item.path.clone());
+        if self.state.borrow().alone || self.map_targeted() || self.tree_targeted() {
+            return self.selected_or_cursor();
+        }
+        let marked: Vec<PathBuf> = entries(&self.sorted).filter(EntryObject::is_marked).map(|entry| path(&entry)).collect();
+        if !marked.is_empty() {
+            return marked;
+        }
+        entries(&self.sorted).filter(|entry| !entry.with_entry(FileEntry::is_parent)).map(|entry| path(&entry)).collect()
+    }
+
     fn find_entry(&self, path: &Path) -> Option<EntryObject> {
         self.store
             .iter::<EntryObject>()
@@ -2032,7 +2055,8 @@ impl Panel {
                     if entry.is_marked() {
                         marked_paths.insert(item.path.clone());
                     }
-                    if let Some(size) = entry.known_dir_size() {
+                    // Not the size of a database, which the listing knows better.
+                    if let Ok(size) = u64::try_from(entry.dir_size()) {
                         dir_sizes.insert(item.path.clone(), size);
                     }
                 });

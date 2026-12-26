@@ -342,6 +342,10 @@ pub struct Space {
 pub struct Killer(Weak<Mutex<Option<Child>>>);
 
 impl Killer {
+    pub fn new(child: &Arc<Mutex<Option<Child>>>) -> Killer {
+        Killer(Arc::downgrade(child))
+    }
+
     pub fn kill(&self) {
         if let Some(child) = self.0.upgrade() {
             if let Some(child) = child.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
@@ -395,19 +399,30 @@ impl Sftp {
     }
 
     /// Runs over a child process (ssh or sftp-server) whose stdin/stdout are piped.
-    pub fn from_child(mut child: Child, stderr: Option<Arc<Mutex<String>>>) -> Result<Sftp> {
-        let stdin = child.stdin.take().ok_or_else(|| SftpError::Io("chybí stdin".to_owned()))?;
-        let stdout = child.stdout.take().ok_or_else(|| SftpError::Io("chybí stdout".to_owned()))?;
+    #[cfg(test)]
+    pub fn from_child(child: Child, stderr: Option<Arc<Mutex<String>>>) -> Result<Sftp> {
+        Sftp::from_shared(Arc::new(Mutex::new(Some(child))), stderr)
+    }
+
+    /// The process can be killed from another thread already while the session is being opened.
+    pub fn from_shared(child: Arc<Mutex<Option<Child>>>, stderr: Option<Arc<Mutex<String>>>) -> Result<Sftp> {
+        let lock = || child.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (stdin, stdout) = lock().as_mut().map(|child| (child.stdin.take(), child.stdout.take())).unwrap_or_default();
+        let stdin = stdin.ok_or_else(|| SftpError::Io("chybí stdin".to_owned()))?;
+        let stdout = stdout.ok_or_else(|| SftpError::Io("chybí stdout".to_owned()))?;
         match Sftp::new(Box::new(stdout), Box::new(stdin)) {
             Ok(mut sftp) => {
-                sftp.child = Arc::new(Mutex::new(Some(child)));
+                sftp.child = child;
                 sftp.stderr = stderr;
                 Ok(sftp)
             }
             Err(error) => {
                 // The process usually exits on its own (e.g. authentication failed); reap it.
-                let _ = child.kill();
-                let _ = child.wait();
+                let process = lock().take();
+                if let Some(mut process) = process {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                }
                 Err(error)
             }
         }

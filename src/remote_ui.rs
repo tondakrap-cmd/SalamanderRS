@@ -8,10 +8,11 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::names::Typed;
 use crate::remote::servers::{self, AuthMethod, Protocol, Server, Tls};
 use crate::sodium::Secret;
 use crate::stored::StoredFile;
-use crate::vault;
+use crate::vault::{self, Vault};
 
 pub(crate) fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
@@ -549,7 +550,65 @@ pub struct ManagerActions {
     pub saved: Box<dyn Fn(&Server, Option<Secret>)>,
     pub forget_password: Box<dyn Fn(&Server) -> Result<(), String>>,
     pub deleted: Box<dyn Fn(&Server)>,
-    pub has_password: Box<dyn Fn(&str) -> bool>,
+    pub vault: Box<dyn Fn() -> Option<Vault>>,
+}
+
+/// Every word of the filter is in the name or the address of the server; `ssh` and `sql` mean its
+/// kind.
+fn passes(server: &Server, filter: &str) -> bool {
+    let text = format!("{}\n{}", server.display_name(), server.label()).to_lowercase();
+    filter.split_whitespace().all(|word| match word.to_lowercase().as_str() {
+        "sql" => server.protocol == Protocol::MySql,
+        "ssh" => server.protocol != Protocol::MySql,
+        _ => {
+            let word = Typed::new(word);
+            word.seen(&text).contains(&word.text)
+        }
+    })
+}
+
+/// Ctrl+F leads to the filter. There Enter connects, arrows choose the server and Esc first
+/// clears the text.
+fn install_filter_keys(window: &gtk::Window, filter: &gtk::SearchEntry, list: &gtk::ListBox, connect: Rc<dyn Fn()>) {
+    use gtk::gdk::{Key, ModifierType};
+    let focus_list = {
+        let list = list.downgrade();
+        move || {
+            let Some(row) = list.upgrade().and_then(|list| list.selected_row()) else { return false };
+            row.grab_focus()
+        }
+    };
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = filter.downgrade();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(filter) = weak.upgrade() else { return glib::Propagation::Proceed };
+        match key {
+            Key::Escape if !filter.text().is_empty() => filter.set_text(""),
+            Key::Return | Key::KP_Enter => connect(),
+            Key::Down | Key::KP_Down if modifiers.is_empty() => {
+                if !focus_list() {
+                    filter.error_bell();
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    filter.add_controller(keys);
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = filter.downgrade();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(filter) = weak.upgrade().filter(|_| matches!(key, Key::f | Key::F) && modifiers.contains(ModifierType::CONTROL_MASK)) else {
+            return glib::Propagation::Proceed;
+        };
+        filter.grab_focus();
+        filter.select_region(0, -1);
+        glib::Propagation::Stop
+    });
+    window.add_controller(keys);
 }
 
 /// Server database window: list, connect, add, edit, duplicate, delete.
@@ -567,8 +626,17 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     content.set_margin_start(12);
     content.set_margin_end(12);
     window.set_child(Some(&content));
+    let filter = gtk::SearchEntry::new();
+    filter.set_placeholder_text(Some("Filtr (Ctrl+F): název, adresa, ssh, sql"));
+    filter.set_tooltip_text(Some("Ukáže jen servery, které obsahují všechna zadaná slova. Slovo ssh nebo sql vybere druh serveru. Enter připojí vybraný server, Esc filtr zruší."));
+    content.append(&filter);
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::Browse);
+    let nothing = gtk::Label::new(Some("Žádný server"));
+    nothing.add_css_class("dim-label");
+    nothing.set_margin_top(12);
+    nothing.set_margin_bottom(12);
+    list.set_placeholder(Some(&nothing));
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_vexpand(true);
     scrolled.set_child(Some(&list));
@@ -603,16 +671,24 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let list = list.downgrade();
         let servers = Rc::clone(&servers);
         let actions = Rc::clone(&actions);
+        let filter = filter.downgrade();
         Rc::new(move |select: Option<&str>| {
-            let Some(list) = list.upgrade() else { return };
+            let (Some(list), Some(filter)) = (list.upgrade(), filter.upgrade()) else { return };
+            // A server just added or changed is to be seen.
+            let shown = |server: &&Server| passes(server, &filter.text());
+            if servers.borrow().iter().any(|server| select == Some(server.id.as_str()) && !shown(&server)) {
+                // Calls this again.
+                filter.set_text("");
+            }
             list.remove_all();
+            let vault = (actions.vault)();
             let mut selected_row = None;
-            for server in servers.borrow().iter() {
+            for server in servers.borrow().iter().filter(shown) {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                 line.set_margin_top(4);
                 line.set_margin_bottom(4);
                 line.set_margin_start(6);
-                line.append(&gtk::Image::from_icon_name("network-server-symbolic"));
+                line.append(&gtk::Image::from_icon_name(server.protocol.icon()));
                 let texts = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 let title = gtk::Label::new(Some(&server.display_name()));
                 title.set_xalign(0.0);
@@ -620,7 +696,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                     Protocol::MySql => format!("{} — databáze MariaDB / MySQL", server.label()),
                     _ => format!("{} — {}", server.label(), server.auth.label()),
                 };
-                if (actions.has_password)(&server.id) {
+                if vault.as_ref().is_some_and(|vault| vault.contains(&server.id)) {
                     detail_text.push_str(" — heslo v trezoru");
                 }
                 let detail = gtk::Label::new(Some(&detail_text));
@@ -644,6 +720,11 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         })
     };
     refresh(None);
+    {
+        let refresh = Rc::clone(&refresh);
+        // Not `search-changed`, which comes only after a pause in typing.
+        filter.connect_changed(move |_| refresh(None));
+    }
 
     let selected = {
         let list = list.downgrade();
@@ -670,7 +751,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let actions = Rc::clone(&actions);
         Rc::new(move |server: Server| {
             let Some(window) = window.upgrade() else { return };
-            let has_password = (actions.has_password)(&server.id);
+            let has_password = (actions.vault)().is_some_and(|vault| vault.contains(&server.id));
             let servers = Rc::clone(&servers);
             let refresh = Rc::clone(&refresh);
             let (save, report) = (Rc::clone(&save), Rc::clone(&report));
@@ -689,7 +770,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let selected = Rc::clone(&selected);
         let actions = Rc::clone(&actions);
         let weak = window.downgrade();
-        let do_connect = Rc::new(move || {
+        let do_connect: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(server) = selected() {
                 if let Some(window) = weak.upgrade() {
                     window.close();
@@ -699,6 +780,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         });
         let again = Rc::clone(&do_connect);
         connect.connect_clicked(move |_| again());
+        install_filter_keys(&window, &filter, &list, Rc::clone(&do_connect));
         list.connect_row_activated(move |_, _| do_connect());
     }
     {
@@ -793,6 +875,30 @@ mod tests {
         assert!(must_forget(&before, &Server { protocol: Protocol::MySql, host: "b.example".to_owned(), ..before.clone() }));
         // Nothing can be stored for a new one, so not even a damaged vault prevents adding it.
         assert!(!must_forget(&Server { host: String::new(), ..before.clone() }, &before));
+    }
+
+    #[test]
+    fn filter_of_servers() {
+        let ssh = Server { name: "Zálohy".to_owned(), host: "nas.example".to_owned(), user: "me".to_owned(), ..Server::new() };
+        let database = Server { protocol: Protocol::MySql, name: "Účetnictví".to_owned(), host: "db.example".to_owned(), ..Server::new() };
+        let found = |filter: &str| (passes(&ssh, filter), passes(&database, filter));
+        assert_eq!(found(""), (true, true));
+        assert_eq!(found(" example "), (true, true));
+        assert_eq!(found("SSH"), (true, false));
+        assert_eq!(found("sql"), (false, true));
+        assert_eq!(found("ucetni sql"), (false, true));
+        assert_eq!(found("ucetni ssh"), (false, false));
+        assert_eq!(found("me@nas"), (true, false));
+
+        // The kind is not looked for in names and addresses.
+        let ssh = Server { host: "sql-backup.example".to_owned(), ..ssh };
+        let database = Server { host: "ssh.example".to_owned(), ..database };
+        let found = |filter: &str| (passes(&ssh, filter), passes(&database, filter));
+        assert_eq!(found("sql"), (false, true));
+        assert_eq!(found("ssh"), (true, false));
+        assert_eq!(found("ssh sql-"), (true, false));
+        assert_eq!(found("sql ssh.ex"), (false, true));
+        assert_eq!(found("sql zalohy"), (false, false));
     }
 
     #[test]

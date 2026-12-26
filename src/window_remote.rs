@@ -25,7 +25,7 @@ use crate::model::count_items;
 use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
-use crate::remote::conn::Connection;
+use crate::remote::conn::{Cancel, Connection, CANCELLED};
 use crate::remote::servers::{self, Protocol, Server};
 use crate::remote::{self, log, transfer};
 use crate::remote_ui;
@@ -142,10 +142,7 @@ fn vault_get(state: &Rc<WindowState>, id: &str) -> Option<Secret> {
 }
 
 fn vault_has(id: &str) -> bool {
-    Vault::load(&vault::default_path())
-        .ok()
-        .flatten()
-        .is_some_and(|vault| vault.contains(id))
+    Vault::load(&vault::default_path()).ok().flatten().is_some_and(|vault| vault.contains(id))
 }
 
 /// Stores a password, perhaps only after the vault is unlocked, and then runs `stored`.
@@ -272,10 +269,10 @@ impl Link {
         ssh.chain(sql::conn::all().into_iter().map(Link::Sql)).collect()
     }
 
-    fn connect(server: Server, handler: remote::conn::PromptHandler) -> Result<Link, String> {
+    fn connect(server: Server, handler: remote::conn::PromptHandler, cancel: &Cancel) -> Result<Link, String> {
         match server.protocol {
-            Protocol::MySql => sql::conn::Connection::connect(server, handler).map(Link::Sql),
-            _ => Connection::connect(server, handler).map(Link::Ssh),
+            Protocol::MySql => sql::conn::Connection::connect(server, handler, cancel).map(Link::Sql),
+            _ => Connection::connect(server, handler, cancel).map(Link::Ssh),
         }
     }
 
@@ -375,7 +372,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     connection.forget();
                 }
             }),
-            has_password: Box::new(vault_has),
+            vault: Box::new(|| Vault::load(&vault::default_path()).ok().flatten()),
         },
     );
 }
@@ -438,10 +435,14 @@ fn start_connection(
         return;
     }
     let label = server.label();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(Cancel::default());
     let progress_cancel = Arc::clone(&cancel);
+    let (sender, receiver) = async_channel::bounded(1);
+    let waiting = receiver.clone();
     let progress = dialogs::Progress::new(window, &format!("Připojuji k {}", server.display_name()), move || {
-        progress_cancel.store(true, Ordering::Relaxed)
+        progress_cancel.cancel();
+        // Looking up its address cannot be ended; nobody waits for it any more.
+        waiting.close();
     });
     progress.update(&format!("{} {label}", if server.protocol == Protocol::MySql { "databáze" } else { "ssh" }));
 
@@ -450,7 +451,7 @@ fn start_connection(
     let handler_cancel = Arc::clone(&cancel);
     let handler_label = label.clone();
     let handler: remote::conn::PromptHandler = Box::new(move |kind, message| {
-        if handler_cancel.load(Ordering::Relaxed) {
+        if handler_cancel.is_cancelled() {
             return None;
         }
         if kind == PromptKind::Password {
@@ -478,9 +479,13 @@ fn start_connection(
         let save_request = Rc::clone(&save_request);
         let save_default = server.save_password;
         let label = label.clone();
+        let cancel = Arc::clone(&cancel);
         glib::spawn_future_local(async move {
             while let Ok(request) = prompt_receiver.recv().await {
                 let Some(window) = weak_window.upgrade() else { break };
+                if cancel.is_cancelled() {
+                    continue;
+                }
                 let PromptRequest { kind, message, reply } = request;
                 match kind {
                     PromptKind::HostKey => {
@@ -494,7 +499,7 @@ fn start_connection(
                         let label = label.clone();
                         remote_ui::confirm_host_key(&window, &message, move |trusted| {
                             log::log(&label, "HOSTKEY", &format!("{} {fingerprint}", if trusted { "přijat" } else { "odmítnut" }));
-                            let _ = reply.send(Some(Secret::from_str(if trusted { "yes" } else { "no" })));
+                            let _ = reply.send(trusted.then(|| Secret::from_str("yes")));
                         });
                     }
                     PromptKind::Password => {
@@ -519,21 +524,26 @@ fn start_connection(
         });
     }
 
-    let (sender, receiver) = async_channel::bounded(1);
     let worker_server = server.clone();
+    let worker_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let _ = sender.send_blocking(Link::connect(worker_server, handler));
+        let result = Link::connect(worker_server, handler, &worker_cancel);
+        // Cancelled at the last moment.
+        if let Err(async_channel::SendError(Ok(connection))) = sender.send_blocking(result) {
+            connection.disconnect();
+        }
     });
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
     glib::spawn_future_local(async move {
-        let Ok(result) = receiver.recv().await else { return };
+        let result = receiver.recv().await.unwrap_or_else(|_| Err(CANCELLED.to_owned()));
         progress.finish();
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
         state.busy.set(false);
         match result {
-            Ok(connection) if cancel.load(Ordering::Relaxed) => {
+            Ok(connection) if cancel.is_cancelled() => {
                 std::thread::spawn(move || connection.disconnect());
+                state.flash("Připojení zrušeno");
             }
             Ok(connection) => {
                 open_remote_dir(&state, which, &connection);
@@ -551,7 +561,7 @@ fn start_connection(
                     vault_store(&window, &state, &saved, password, || {});
                 }
             }
-            Err(_) if cancel.load(Ordering::Relaxed) => state.flash("Připojení zrušeno"),
+            Err(error) if error == CANCELLED => state.flash("Připojení zrušeno"),
             Err(error) => show_error(&window, &format!("Nelze se připojit k {}:\n{error}", server.display_name())),
         }
     });

@@ -173,8 +173,8 @@ složka, tím větší plocha
 - kopírování zachovává uživatelské xattr i ACL
 
 **Vzdálené servery (SSH/SFTP)**
-- databáze serverů (Ctrl+K): adresa, port, uživatel, způsob ověření (automaticky, heslo,
-  klíč), soubor s klíčem, počáteční adresář a další volby ssh (např. `-o ProxyJump=…`);
+- databáze serverů (Ctrl+K) s filtrem (Ctrl+F; slova `ssh` a `sql` vyberou druh): adresa,
+  port, uživatel, způsob ověření (automaticky, heslo, klíč), soubor s klíčem, počáteční adresář a další volby ssh (např. `-o ProxyJump=…`);
   servery jsou i v nabídce Alt+F1/Alt+F2
 - vzdálený adresář se otevře v panelu jako `sftp://uživatel@server/cesta`:
   F5/F6 stahuje a nahrává (rekurzivně, se zachováním časů a práv), F3 zobrazí,
@@ -188,6 +188,16 @@ složka, tím větší plocha
 **Databáze MariaDB a MySQL** (Ctrl+K → *Nová databáze…*, potom i v Alt+F1 / Alt+F2), jen pro čtení
 - databáze jsou složky a tabulky soubory s velikostí a přibližným počtem řádků; Enter nebo F3
   na tabulce i pohledu ukáže prvních 1000 řádků, náhled (Ctrl+P) také, Alt+Enter vlastnosti a sloupce
+- Alt+Shift+Enter v seznamu databází postupně zjistí velikost, poslední změnu a počet řádků označených
+  databází, bez označení všech, a doplní je do seznamu; mezitím jde pracovat dál a stejná klávesa zjišťování
+  ukončí. Údaje zůstanou v seznamu do odpojení, doplní je i Alt+Enter a otevření databáze. Čas změny
+  některé servery neznají nebo ho po restartu zapomenou
+- tabulka se zobrazí jako mřížka s pevným záhlavím a čísly řádků: šířka sloupců se mění tažením okraje
+  záhlaví (dvojklik ji přizpůsobí obsahu), Enter ukáže celou hodnotu i s konci řádků, Ctrl+C ji
+  zkopíruje a Ctrl+Shift+C zkopíruje celý řádek pro tabulkový procesor (text, který by se tam spustil jako vzorec,
+  dostane na začátek apostrof). Dlouhé hodnoty se dočtou ze serveru podle primárního klíče; bez něj, nebo
+  nad 250 000 znaků, je k dispozici jen začátek a program na to upozorní.
+  Když řádek mezitím někdo změní, program to ohlásí a staré hodnoty s novými nesmíchá. Ctrl+F hledá, F nechá jen řádky, které text obsahují — z těch načtených
 - F5 do složky v druhém panelu databázi nebo vybrané tabulky zálohuje:
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
     procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí

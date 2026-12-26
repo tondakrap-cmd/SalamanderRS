@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::backup::{Format, Options};
 use super::*;
+use crate::remote::conn::Cancel;
 use crate::remote::servers::{Protocol, Tls};
 use crate::sodium::Secret;
 
@@ -57,7 +58,11 @@ impl Database {
     fn start(encrypted: bool) -> Option<Database> {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
+        // A server that starts deletes temporary files of another one in the same directory.
+        let files = temp.path().join("tmp");
+        fs::create_dir(&files).unwrap();
         let mut install = Command::new("mariadb-install-db");
+        install.env("TMPDIR", &files);
         install.args(["--no-defaults", "--auth-root-authentication-method=normal", "--skip-test-db"]).arg(format!("--datadir={}", data.display()));
         let is_root = Command::new("id").arg("-u").output().is_ok_and(|output| output.stdout == b"0\n");
         if is_root {
@@ -72,6 +77,7 @@ impl Database {
         // The server would not read other letters here in UTF-8.
         fs::write(&init, "CREATE USER 'tester'@'%' IDENTIFIED BY 'first';\nGRANT ALL ON *.* TO 'tester'@'%' WITH GRANT OPTION;\n").unwrap();
         let mut command = Command::new("mariadbd");
+        command.env("TMPDIR", &files);
         command.args(["--no-defaults", "--bind-address=127.0.0.1", "--skip-name-resolve", "--character-set-server=utf8mb4"]);
         command.arg(format!("--port={port}")).arg(format!("--datadir={}", data.display()));
         command.arg(format!("--socket={}", temp.path().join("s").display())).arg(format!("--init-file={}", init.display()));
@@ -110,7 +116,7 @@ impl Database {
     fn connect(&self, tls: Tls, identity: Option<&Path>) -> Result<Connected, String> {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, tls, identity: identity.map(Path::to_owned), ..self.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))))
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default())
     }
 
     /// A session that can change data.
@@ -166,6 +172,10 @@ fn client_is_found_next_to_the_program() {
 struct Relay {
     port: u16,
     fault: std::sync::Arc<std::sync::Mutex<Fault>>,
+    /// The user cancels while the server is making the session read-only.
+    cancel: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Cancel>>>>,
+    /// What clients have sent since then.
+    sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -181,8 +191,9 @@ impl Relay {
     fn to(server: &Server) -> Relay {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)) };
+        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)), cancel: Default::default(), sent: Default::default() };
         let (address, fault) = ((server.host.clone(), server.port), std::sync::Arc::clone(&relay.fault));
+        let (cancel, sent) = (std::sync::Arc::clone(&relay.cancel), std::sync::Arc::clone(&relay.sent));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let (mut client, mut server) = (client.unwrap(), std::net::TcpStream::connect((address.0.as_str(), address.1)).unwrap());
@@ -192,6 +203,7 @@ impl Relay {
                     let _ = to.shutdown(std::net::Shutdown::Both);
                 });
                 let fault = std::sync::Arc::clone(&fault);
+                let (cancel, sent) = (std::sync::Arc::clone(&cancel), std::sync::Arc::clone(&sent));
                 std::thread::spawn(move || {
                     let mut buffer = [0; 4096];
                     while let Ok(size @ 1..) = client.read(&mut buffer) {
@@ -201,6 +213,13 @@ impl Relay {
                             break;
                         }
                         let text = b"TRANSACTION READ ONLY";
+                        sent.lock().unwrap().extend(&buffer[..size]);
+                        if buffer[..size].windows(text.len()).any(|part| part == text) {
+                            if let Some(cancel) = cancel.lock().unwrap().take() {
+                                sent.lock().unwrap().clear();
+                                cancel.cancel();
+                            }
+                        }
                         if let Some(start) = buffer[..size].windows(text.len()).position(|part| part == text).filter(|_| *fault == Fault::ReadOnly) {
                             buffer[start + text.len() - 1] = b'X';
                         }
@@ -285,7 +304,7 @@ impl Account<'_> {
     fn connect(&self) -> Connected {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, user: self.name.clone(), ..self.database.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password)))).unwrap()
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default()).unwrap()
     }
 
     fn quoted(&self) -> String {
@@ -335,6 +354,66 @@ fn files(directory: &Path) -> BTreeMap<String, String> {
     entries.map(|entry| (entry.file_name().into_string().unwrap(), content(&entry.path()))).collect()
 }
 
+/// Long values are read whole by the key of their row, whatever it consists of.
+fn whole_values(database: &Database, root: &Place) {
+    let _created = Created::new(database, &["sal_dlouhe"]);
+    let mut admin = database.admin();
+    let long = "příliš  dlouhé\n".repeat(400);
+    let bytes = "00ff27".repeat(100);
+    for statement in [
+        "CREATE TABLE sal_dlouhe.cisla (id BIGINT UNSIGNED PRIMARY KEY, t MEDIUMTEXT, b BLOB, kratke INT)".to_owned(),
+        // They differ only in the digits a floating point number does not have.
+        format!("INSERT INTO sal_dlouhe.cisla VALUES (18446744073709551614, REPEAT('x', 1500), NULL, 1), (18446744073709551615, '{long}', x'{bytes}', 2)"),
+        "CREATE TABLE sal_dlouhe.texty (a VARCHAR(20) COLLATE utf8mb4_czech_ci, d DATE, k VARBINARY(4), t TEXT, PRIMARY KEY(a, d, k)) CHARSET utf8mb4".to_owned(),
+        format!("INSERT INTO sal_dlouhe.texty VALUES ('kůň\\'\\\\', '2024-01-31', x'00ff', '{long}'), ('kůň', '2024-01-31', x'00ff', REPEAT('y', 1500))"),
+        "CREATE TABLE sal_dlouhe.bez_klice (t TEXT)".to_owned(),
+        "CREATE TABLE sal_dlouhe.mezery (t TEXT)".to_owned(),
+        format!("INSERT INTO sal_dlouhe.mezery VALUES {}", vec!["(REPEAT(' ', 1000))"; 50].join(", ")),
+        format!("INSERT INTO sal_dlouhe.bez_klice VALUES ('{long}')"),
+    ] {
+        admin.query_drop(statement).unwrap();
+    }
+    let read = |table: &str| read_table(&root.join("sal_dlouhe").join(table), document::Limit { rows: 100, text: 1_000_000 }).unwrap();
+    let value = |shown: &Shown, row: usize, column: usize| {
+        let value = shown.values(row, &[column]).unwrap().remove(0).unwrap();
+        (value.raw().to_owned(), value.cut)
+    };
+    let numbers = read("cisla");
+    let shown = numbers.table.rows[1][1].as_ref().unwrap();
+    assert!(shown.cut && shown.shown.ends_with('…') && !numbers.is_read(1, &[1]) && numbers.is_read(1, &[0, 3]));
+    assert_eq!(value(&numbers, 1, 1), (long.clone(), false));
+    assert_eq!(value(&numbers, 1, 2), (format!("0x{}", bytes.to_uppercase()), false));
+    assert_eq!(value(&numbers, 0, 1), ("x".repeat(1500), false));
+    let row = numbers.values(1, &[0, 1, 2, 3]).unwrap();
+    assert_eq!(row[1].as_ref().unwrap().raw(), long);
+    assert_eq!(row[3].as_ref().unwrap().raw(), "2");
+    assert!(numbers.values(0, &[2]).unwrap()[0].is_none());
+    let texts = read("texty");
+    let mut found = [value(&texts, 0, 3), value(&texts, 1, 3)];
+    found.sort();
+    assert_eq!(found, [(long.clone(), false), ("y".repeat(1500), false)]);
+    // Nothing tells which row it is.
+    let without = read("bez_klice");
+    let beginning: String = long.chars().take(1000).collect();
+    assert!(without.is_read(0, &[0]));
+    assert_eq!(value(&without, 0, 0), (beginning, true));
+    // Somebody changes the row and leaves its key: an old value does not get among new ones.
+    for change in ["kratke = 3", "kratke = NULL", "kratke = 2, t = REPEAT('z', 1500)", "t = 'z'", "t = NULL", "t = LEFT('{long}', 1000)", "b = LEFT(x'{bytes}', 32)"] {
+        // Each alone.
+        let change = change.replace("{long}", &long).replace("{bytes}", &bytes);
+        admin.query_drop(format!("UPDATE sal_dlouhe.cisla SET kratke = 2, t = '{long}', b = x'{bytes}' WHERE b IS NOT NULL")).unwrap();
+        assert!(numbers.values(1, &[0, 1, 2, 3]).is_ok());
+        admin.query_drop(format!("UPDATE sal_dlouhe.cisla SET {change} WHERE b IS NOT NULL")).unwrap();
+        assert!(numbers.values(1, &[0, 1, 2, 3]).is_err(), "{change}");
+    }
+    admin.query_drop("DELETE FROM sal_dlouhe.cisla WHERE b IS NOT NULL").unwrap();
+    assert!(numbers.values(1, &[1]).is_err());
+    // Values that look short take memory, too.
+    let place = root.join("sal_dlouhe").join("mezery");
+    let rows = |text| read_table(&place, document::Limit { rows: 100, text }).unwrap().table.rows.len();
+    assert_eq!((rows(10_000), rows(1_000_000)), (10, 50));
+}
+
 fn check(database: &Database) {
     let _created = Created::new(database, &["sal_firma", "sal_kopie", "sal1firma"]);
     database.fill();
@@ -354,18 +433,40 @@ fn check(database: &Database) {
     assert_eq!(names[5].1, VIEW);
     assert!(read_directory(&root.join("SAL_FIRMA_neni")).is_err());
     let limit = document::Limit { rows: 2, text: 100_000 };
-    let table = read_table(&firma.join("zakaznici"), limit).unwrap();
-    assert!(table.truncated || table.status.contains("pokračuje"), "{}", table.status);
-    assert!(table.text.contains("Žluťoučký kůň") && table.text.contains("0x00FF10") && table.text.contains("POINT(1 2)") && table.text.contains("NULL"), "{}", table.text);
-    assert!(read_table(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
-    assert!(read_table(&firma.join("a_prehled"), limit).unwrap().text.contains("120.10"));
+    let shown = read_table(&firma.join("zakaznici"), limit).unwrap();
+    let table = &shown.table;
+    assert!(table.status.contains("prvních 2 řádků, tabulka pokračuje") && table.rows.len() == 2, "{}", table.status);
+    assert!(table.rows.iter().all(|row| row.len() == table.columns.len()));
+    let has = |text: &str| table.rows.iter().flatten().any(|value| value.as_ref().is_some_and(|value| value.shown == text));
+    assert!(has("0x00FF10") && has("POINT(1 2)") && table.rows.iter().flatten().any(Option::is_none), "{:?}", table.rows);
+    // Line breaks are only shown as spaces.
+    assert_eq!(shown.values(0, &[2]).unwrap()[0].as_ref().unwrap().raw(), "první\nřádek; \"uvozovky\"");
+    whole_values(&database, &root);
+    let text = read_table_text(&firma.join("zakaznici"), limit).unwrap().text;
+    assert!(text.contains("Žluťoučký kůň") && text.contains("NULL"), "{text}");
+    assert!(read_table_text(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
+    assert!(read_table_text(&firma.join("a_prehled"), limit).unwrap().text.contains("120.10"));
     assert!(read_table(&firma.join("neni"), limit).is_err());
     assert!(describe(&firma.join("zakaznici")).unwrap().contains("Zákazníci firmy"));
     assert!(describe(&firma).unwrap().contains("Tabulek: 5, pohledů: 2"));
     // Spaces count, too, so the text is cut before all the rows that were read.
-    let table = read_table(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
+    let table = read_table_text(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
     let shown = table.text.matches('\n').count() - 2;
     assert!(table.truncated && shown < 3 && table.status.starts_with(&format!("prvních {shown} řádků")), "{}\n{}", table.status, table.text);
+
+    // What is known about a database is shown also in the list of databases.
+    let listed = || read_directory(&root).unwrap().entries.into_iter().find(|entry| entry.path == firma.path()).unwrap();
+    assert!(listed().total.is_some());
+    let slow = connection.begin_reading();
+    connection.set_totals("sal_firma", connection.begin_reading(), Totals::default());
+    // A reading that began earlier and ends later.
+    connection.set_totals("sal_firma", slow, Totals { size: 1, ..Totals::default() });
+    assert_eq!(known_database(&firma).unwrap().total, Some(0));
+    let totals = count_database(&connection, &firma).unwrap();
+    assert!(totals.size > 0 && totals.rows > 0);
+    let entry = listed();
+    assert_eq!((entry.total, entry.detail), (Some(totals.size), format!("~{}", format_bytes_exact(totals.rows))));
+    assert!(count_database(&connection, &root.join("sal_neni")).is_err() && known_database(&root.join("sal_neni")).is_none());
     // The server itself refuses changes.
     assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
 
@@ -605,6 +706,7 @@ fn check(database: &Database) {
         settings(database);
     }
     cancel(database, &connection, &mut admin);
+    count(database, &connection);
     connection.disconnect();
     assert!(read_directory(&root).is_err());
 }
@@ -654,13 +756,24 @@ fn settings(database: &Database) {
 
     // Without a read-only session there is none, neither the first nor a later one.
     let off = through.connect(Tls::Off, None).unwrap();
+    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
     relay.set(Fault::ReadOnly);
     assert!(off.job_session().err().unwrap().contains("jen pro čtení"));
-    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
+    assert_eq!(off.browse(|session| Ok(session.connection_id())).unwrap(), number);
     database.admin().query_drop(format!("KILL {number}")).unwrap();
     assert!(off.browse(|session| session.query_drop("SELECT 1")).unwrap_err().contains("jen pro čtení"));
     assert!(through.connect(Tls::Off, None).err().unwrap().contains("jen pro čtení"));
     relay.set(Fault::None);
+
+    // Nothing more is asked after the user has cancelled.
+    let cancel = std::sync::Arc::new(Cancel::default());
+    relay.cancel.lock().unwrap().replace(std::sync::Arc::clone(&cancel));
+    let server = Server { id: Server::new().id, tls: Tls::Off, ..through.server.clone() };
+    let password = database.password.clone();
+    let result = Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &cancel);
+    assert_eq!(result.err().unwrap(), crate::remote::conn::CANCELLED);
+    let sent = String::from_utf8_lossy(&relay.sent.lock().unwrap()).into_owned();
+    assert!(relay.cancel.lock().unwrap().is_none() && !sent.contains("SET"), "{sent}");
 
     // Other settings need another connection.
     let renamed = Server { name: "jiné jméno".into(), save_password: !off.server.save_password, ..off.server.clone() };
@@ -669,9 +782,9 @@ fn settings(database: &Database) {
     assert!(conn::get_for(&verified).is_none() && conn::get(&off.server.id).is_none());
     let password = database.password.clone();
     let handler = move |_, _: &str| Some(Secret::from_str(&password));
-    assert!(Connection::connect(verified, Box::new(handler.clone())).is_err());
+    assert!(Connection::connect(verified, Box::new(handler.clone()), &Cancel::default()).is_err());
     // The old one does not take the new one with it.
-    let new = Connection::connect(off.server.clone(), Box::new(handler)).unwrap();
+    let new = Connection::connect(off.server.clone(), Box::new(handler), &Cancel::default()).unwrap();
     off.disconnect();
     assert!(conn::get(&new.server.id).is_some());
     new.disconnect();
@@ -702,6 +815,87 @@ fn cancel(database: &Database, connection: &Connection, admin: &mut mysql::Conn)
     }
 }
 
+/// The server accepts the connection and says nothing, at once or only when the library connects.
+/// It keeps its end open.
+#[test]
+fn cancelling_disconnects_from_a_silent_server() {
+    use std::io::{Read, Write};
+    for greets_first in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Database::server(listener.local_addr().unwrap().port(), "me");
+        let cancel = std::sync::Arc::new(Cancel::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let cancel = std::sync::Arc::clone(&cancel);
+            move || {
+                let handler = move |_, _: &str| greets_first.then(|| Secret::from_str("x"));
+                sender.send(Connection::connect(server, Box::new(handler), &cancel).map(drop))
+            }
+        });
+        let (mut client, _) = listener.accept().unwrap();
+        if greets_first {
+            client.write_all(b"x").unwrap();
+            client = listener.accept().unwrap().0;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+        // Only the library makes anybody wait.
+        let limit = Duration::from_secs(if greets_first { 15 } else { 3 });
+        assert_eq!(receiver.recv_timeout(limit).unwrap().unwrap_err(), crate::remote::conn::CANCELLED);
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // The library may still say goodbye.
+        client.read_to_end(&mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
+fn nobody_is_asked_for_a_password_to_a_server_that_hangs_up() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Database::server(listener.local_addr().unwrap().port(), "me");
+    let closing = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    let error = Connection::connect(server, Box::new(|_, _| panic!("asked for a password")), &Cancel::default()).err().unwrap();
+    assert!(error.contains("spojení") && error != crate::remote::conn::CANCELLED, "{error}");
+    closing.join().unwrap();
+}
+
+/// Only the connection of the beginning is asked, and not after failures.
+fn count(database: &Database, connection: &Connected) {
+    let root = Place::root(&connection.server.id);
+    let missing: Vec<Place> = (0..5).map(|number| root.join(&format!("sal_neni{number}"))).collect();
+    let mut results = Vec::new();
+    count_databases(connection, missing, |_, result| {
+        results.push(result);
+        true
+    });
+    assert!(results.len() == 3 && results.iter().all(Result::is_err), "{results:?}");
+
+    let places = vec![root.join("sal_firma"), root.join("sal_kopie")];
+    let (mut found, mut new) = (0, None);
+    count_databases(connection, places.clone(), |_, result| {
+        result.unwrap();
+        found += 1;
+        let password = database.password.clone();
+        new = Some(Connection::connect(connection.server.clone(), Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default()).unwrap());
+        true
+    });
+    let new = new.unwrap();
+    assert!(found == 1 && !connection.is_current() && places.iter().all(|place| new.totals(place.name()).is_none()));
+    count_databases(connection, places, |_, _| panic!("the old connection was used"));
+    new.disconnect();
+}
+
+#[test]
+fn copied_row_is_for_a_spreadsheet() {
+    let value = |text: &str| Some(document::TableValue::new(text.to_owned(), false));
+    let column = |kind: ColumnKind, declared: &str| Column { name: "a".into(), kind, declared: declared.into(), key: false };
+    let (text, number) = (column(ColumnKind::Text, "text"), column(ColumnKind::Integer, "int"));
+    let row = |columns: &[&Column], values: &[Option<document::TableValue>]| row_text(&columns.iter().map(|column| (*column).clone()).collect::<Vec<_>>(), values);
+    assert_eq!(row(&[&text, &text, &text, &text], &[value("a  b"), None, value("dva\nřádky \"x\""), value("\"")]), "a  b\t\t\"dva\nřádky \"\"x\"\"\"\t\"\"\"\"");
+    assert_eq!(row(&[&text, &text, &number, &text], &[value("=1+1"), value("-1+1"), value("-5"), value("-5")]), "'=1+1\t'-1+1\t-5\t-5");
+    // Nothing is known about columns of some tables of the server.
+    assert_eq!(row(&[&column(ColumnKind::Other, "")], &[value("=1+1")]), "'=1+1");
+}
+
 #[test]
 fn mariadb_without_encryption() {
     let Some(database) = Database::start(false) else { return };
@@ -717,9 +911,19 @@ fn mariadb_without_encryption() {
     let result = Connection::connect(server, Box::new(move |_, _| {
         *count.lock().unwrap() += 1;
         Some(Secret::from_str("wrong"))
-    }));
+    }), &Cancel::default());
     assert!(result.err().unwrap().contains("1045"));
     assert_eq!(*asked.lock().unwrap(), 3);
+    // Cancelled while the server was answering.
+    let password = database.password.clone();
+    let cancel = std::sync::Arc::new(Cancel::default());
+    let cancelling = std::sync::Arc::clone(&cancel);
+    let result = Connection::connect(database.server.clone(), Box::new(move |_, _| {
+        cancelling.cancel();
+        Some(Secret::from_str(&password))
+    }), &cancel);
+    assert_eq!(result.err().unwrap(), crate::remote::conn::CANCELLED);
+    assert!(conn::get(&database.server.id).is_none());
 }
 
 #[test]

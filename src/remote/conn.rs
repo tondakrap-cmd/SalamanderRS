@@ -16,13 +16,59 @@ use super::servers::{AuthMethod, Server};
 use super::sftp::{Killer, Sftp, SftpError};
 use crate::sodium::Secret;
 
+/// Answers a question of the server; `None` when the user does not want to log in.
 pub type PromptHandler = Box<dyn Fn(PromptKind, &str) -> Option<Secret> + Send + Sync>;
+
+/// The error after the user has refused to answer.
+pub const CANCELLED: &str = "připojení zrušeno";
+
+/// Lets the user end a login, also while it is waiting for the server.
+#[derive(Default)]
+pub struct Cancel(Mutex<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    end: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Cancel {
+    fn state(&self) -> MutexGuard<'_, CancelState> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn cancel(&self) {
+        let end = {
+            let mut state = self.state();
+            state.cancelled = true;
+            state.end.take()
+        };
+        if let Some(end) = end {
+            end();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state().cancelled
+    }
+
+    /// `end` interrupts what the login is waiting for from now on. It runs at once when the user
+    /// has already cancelled.
+    pub fn on_cancel(&self, end: impl FnOnce() + Send + 'static) {
+        let mut state = self.state();
+        if state.cancelled {
+            drop(state);
+            end();
+        } else {
+            state.end = Some(Box::new(end));
+        }
+    }
+}
 
 pub struct Connection {
     pub server: Server,
     pub home: PathBuf,
     control_path: PathBuf,
-    askpass: AskpassServer,
     browse: Mutex<Option<Sftp>>,
     sessions: Mutex<Sessions>,
     remembered: Arc<RememberedAnswers>,
@@ -172,23 +218,91 @@ fn describe_failure(error: &SftpError, stderr: &str) -> String {
     }
 }
 
-fn spawn_sftp(server: &Server, control_path: &Path, askpass: &AskpassServer) -> Result<Sftp, String> {
+fn sftp_command(server: &Server, control_path: &Path) -> Command {
     let mut command = ssh_command();
     command
         .args(ssh_args(server, control_path))
         .arg("-s")
         .arg("--")
         .arg(&server.host)
-        .arg("sftp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg("sftp");
+    command
+}
+
+fn spawn_sftp(server: &Server, control_path: &Path, answers: &Arc<RememberedAnswers>, cancel: &Cancel) -> Result<Sftp, String> {
+    let answers = Arc::clone(answers);
+    open_session(sftp_command(server, control_path), move |kind, prompt| answers.answer(kind, prompt), cancel)
+}
+
+/// Ends the process that shares the connection with other sessions.
+fn end_master(server: &Server, control_path: &Path) {
+    if cfg!(windows) {
+        return;
+    }
+    let _ = ssh_command()
+        .args([
+            "-o".to_owned(),
+            format!("ControlPath={}", control_path.to_string_lossy()),
+            "-O".to_owned(),
+            "exit".to_owned(),
+            "-p".to_owned(),
+            server.port.to_string(),
+        ])
+        .args(if server.user.is_empty() { vec![] } else { vec!["-l".to_owned(), server.user.clone()] })
+        .arg("--")
+        .arg(&server.host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn home(sftp: &mut Sftp, cancel: &Cancel) -> Result<PathBuf, String> {
+    sftp.realpath(Path::new(".")).map(PathBuf::from).map_err(|error| match cancel.is_cancelled() {
+        true => CANCELLED.to_owned(),
+        false => error.to_string(),
+    })
+}
+
+/// Runs ssh and waits until its session is open. ssh would take a question without an answer for
+/// a wrong one, tell it to the server and ask again, so it ends with the first one. `cancel`
+/// ends it, too, until somebody else sets what is to be ended.
+fn open_session(
+    mut command: Command,
+    answer: impl Fn(PromptKind, &str) -> Option<Secret> + Send + Sync + 'static,
+    cancel: &Cancel,
+) -> Result<Sftp, String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.to_owned());
+    }
+    let process = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let handler = {
+        let (process, cancelled) = (Killer::new(&process), Arc::clone(&cancelled));
+        move |kind, prompt: &str| {
+            let answer = if cancelled.load(Ordering::Relaxed) { None } else { answer(kind, prompt) };
+            if answer.is_none() {
+                cancelled.store(true, Ordering::Relaxed);
+                process.kill();
+            }
+            answer
+        }
+    };
+    let askpass = AskpassServer::start(Box::new(handler)).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (key, value) in askpass.environment() {
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(|error| format!("Nelze spustit ssh: {error}"))?;
+    let stderr = child.stderr.take();
+    *process.lock().unwrap() = Some(child);
+    if cancelled.load(Ordering::Relaxed) {
+        Killer::new(&process).kill();
+    }
+    let killer = Killer::new(&process);
+    cancel.on_cancel(move || killer.kill());
     let stderr_text = Arc::new(Mutex::new(String::new()));
-    let reader = child.stderr.take().map(|mut stderr| {
+    let reader = stderr.map(|mut stderr| {
         let text = Arc::clone(&stderr_text);
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
@@ -208,7 +322,10 @@ fn spawn_sftp(server: &Server, control_path: &Path, askpass: &AskpassServer) -> 
             }
         })
     });
-    Sftp::from_child(child, Some(Arc::clone(&stderr_text))).map_err(|error| {
+    Sftp::from_shared(process, Some(Arc::clone(&stderr_text))).map_err(|error| {
+        if cancelled.load(Ordering::Relaxed) || cancel.is_cancelled() {
+            return CANCELLED.to_owned();
+        }
         // ssh has exited; give the reader a moment to collect its last words.
         if let Some(reader) = reader {
             let started = Instant::now();
@@ -223,28 +340,27 @@ fn spawn_sftp(server: &Server, control_path: &Path, askpass: &AskpassServer) -> 
 
 impl Connection {
     /// Connects (blocking; run in a worker thread). `handler` answers ssh prompts.
-    pub fn connect(server: Server, handler: PromptHandler) -> Result<Arc<Connection>, String> {
+    pub fn connect(server: Server, handler: PromptHandler, cancel: &Cancel) -> Result<Arc<Connection>, String> {
         server.validate()?;
         let label = server.label();
         let dir = askpass::runtime_dir().map_err(|error| format!("Nelze vytvořit runtime adresář: {error}"))?;
         let remembered = RememberedAnswers::new(handler, cfg!(windows));
-        let answering = Arc::clone(&remembered);
-        let askpass = AskpassServer::start(Box::new(move |kind, prompt| answering.answer(kind, prompt))).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
         // Never shared with an older connection to a server with the same id: ssh would go on
         // through it to the old address, and its end would take this one with it.
         let control_path = dir.join(format!("cm-{}", crate::sodium::random_hex(8)));
         log::log(&label, "CONNECT", &format!("ověření: {}", server.auth.label()));
-        let result = spawn_sftp(&server, &control_path, &askpass).and_then(|mut sftp| {
-            let home = sftp
-                .realpath(Path::new("."))
-                .map(PathBuf::from)
-                .map_err(|error| error.to_string())?;
+        let result = spawn_sftp(&server, &control_path, &remembered, cancel).and_then(|mut sftp| {
+            let home = home(&mut sftp, cancel)?;
             Ok((sftp, home))
         });
         let (sftp, home) = match result {
             Ok(value) => value,
             Err(error) => {
                 log::log(&label, "ERROR", &format!("připojení selhalo: {error}"));
+                // It may already run on its own.
+                if cancel.is_cancelled() {
+                    end_master(&server, &control_path);
+                }
                 return Err(error);
             }
         };
@@ -255,12 +371,15 @@ impl Connection {
             server,
             home,
             control_path,
-            askpass,
             browse: Mutex::new(Some(sftp)),
             sessions,
             remembered,
             has_old_password: AtomicBool::new(false),
         });
+        if cancel.is_cancelled() {
+            connection.disconnect();
+            return Err(CANCELLED.to_owned());
+        }
         registry()
             .lock()
             .unwrap()
@@ -293,7 +412,7 @@ impl Connection {
         if self.sessions().closed {
             return Err(CLOSED.to_owned());
         }
-        self.track(spawn_sftp(&self.server, &self.control_path, &self.askpass)?)
+        self.track(spawn_sftp(&self.server, &self.control_path, &self.remembered, &Cancel::default())?)
     }
 
     /// Notes a session, unless the connection was closed while it was being opened.
@@ -362,25 +481,7 @@ impl Connection {
         // First, because browsing may be waiting for the server.
         self.interrupt();
         *self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        if cfg!(windows) {
-            return;
-        }
-        let _ = ssh_command()
-            .args([
-                "-o".to_owned(),
-                format!("ControlPath={}", self.control_path.to_string_lossy()),
-                "-O".to_owned(),
-                "exit".to_owned(),
-                "-p".to_owned(),
-                self.server.port.to_string(),
-            ])
-            .args(if self.server.user.is_empty() { vec![] } else { vec!["-l".to_owned(), self.server.user.clone()] })
-            .arg("--")
-            .arg(&self.server.host)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        end_master(&self.server, &self.control_path);
     }
 }
 
@@ -429,7 +530,6 @@ pub mod tests {
             server: server.clone(),
             home: PathBuf::from("/"),
             control_path: std::env::temp_dir().join(format!("cm-{}", crate::sodium::random_hex(8))),
-            askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
             browse: Mutex::new(session),
             sessions,
             remembered,
@@ -464,6 +564,97 @@ pub mod tests {
         assert_eq!(closed.track(late).err().unwrap(), CLOSED);
         assert!(other.stat(Path::new("/")).is_ok());
         kept.disconnect();
+    }
+
+    /// ssh is replaced by a program that asks three times and does not end by itself.
+    #[cfg(unix)]
+    #[test]
+    fn refused_question_ends_the_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let address = temp.path().join("address");
+        let run = |answer: Option<&'static str>| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "printf '%s\\n%s' \"$SALAMANDER_ASKPASS_TOKEN\" \"$SALAMANDER_ASKPASS_SOCKET\" > \"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 5"]).arg(&address);
+            let asked = Arc::new(Mutex::new(0));
+            let count = Arc::clone(&asked);
+            let asking = std::thread::spawn({
+                let address = address.clone();
+                move || {
+                    let started = Instant::now();
+                    while !address.exists() && started.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let text = std::fs::read_to_string(&address).unwrap();
+                    std::fs::remove_file(&address).unwrap();
+                    let (token, socket) = text.split_once('\n').unwrap();
+                    for _ in 0..3 {
+                        let _ = askpass::request(Path::new(socket), token, "me@host's password: ");
+                    }
+                }
+            });
+            let started = Instant::now();
+            let result = open_session(command, move |_, _| {
+                *count.lock().unwrap() += 1;
+                answer.map(Secret::from_str)
+            }, &Cancel::default());
+            let elapsed = started.elapsed();
+            asking.join().unwrap();
+            let asked = *asked.lock().unwrap();
+            (result.err().unwrap(), asked, elapsed)
+        };
+        let (error, asked, elapsed) = run(None);
+        assert_eq!((error.as_str(), asked), (CANCELLED, 1));
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        let (error, asked, _) = run(Some("wrong"));
+        assert!(error != CANCELLED && asked == 3, "{error}");
+    }
+
+    /// ssh is replaced by a program that opens the session and then says nothing more.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_ends_ssh_that_waits_for_the_server() {
+        let command = |answer: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("{answer}exec sleep 20")]);
+            command
+        };
+        // The first one does not even answer that the session is open.
+        for answer in ["", r"printf '\000\000\000\005\002\000\000\000\003'; "] {
+            let cancel = Arc::new(Cancel::default());
+            let cancelling = std::thread::spawn({
+                let cancel = Arc::clone(&cancel);
+                move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    cancel.cancel();
+                }
+            });
+            let started = Instant::now();
+            let result = open_session(command(answer), |_, _| None, &cancel).and_then(|mut sftp| {
+                assert!(!answer.is_empty() && !cancel.is_cancelled());
+                home(&mut sftp, &cancel)
+            });
+            // Its output is closed only by its end.
+            assert_eq!(result.unwrap_err(), CANCELLED);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            cancelling.join().unwrap();
+            assert_eq!(open_session(command(answer), |_, _| None, &cancel).err().unwrap(), CANCELLED);
+        }
+    }
+
+    #[test]
+    fn cancelling_before_there_is_something_to_end() {
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let end = |name: &'static str| {
+            let ended = Arc::clone(&ended);
+            move || ended.lock().unwrap().push(name)
+        };
+        let cancel = Cancel::default();
+        cancel.on_cancel(end("replaced"));
+        cancel.on_cancel(end("current"));
+        cancel.cancel();
+        cancel.cancel();
+        cancel.on_cancel(end("late"));
+        assert!(cancel.is_cancelled() && *ended.lock().unwrap() == ["current", "late"]);
     }
 
     #[test]
@@ -536,7 +727,7 @@ pub mod tests {
             .output()
             .unwrap();
         std::fs::write(&known_hosts, &keys.stdout).unwrap();
-        let connect = |server: &Server| Connection::connect(server.clone(), Box::new(|_, _| None));
+        let connect = |server: &Server| Connection::connect(server.clone(), Box::new(|_, _| None), &Cancel::default());
         let old = connect(&server).unwrap();
         // Nobody listens there, so only the old connection could answer.
         assert!(connect(&Server { port: 1, ..server.clone() }).is_err());
@@ -567,7 +758,7 @@ pub mod tests {
             .output()
             .unwrap();
         std::fs::write(&known_hosts, &status.stdout).unwrap();
-        let connection = Connection::connect(server, Box::new(|_, _| None)).unwrap();
+        let connection = Connection::connect(server, Box::new(|_, _| None), &Cancel::default()).unwrap();
         assert!(connection.home.is_absolute());
         let listing = connection.browse(|sftp| sftp.read_dir(Path::new("/etc"))).unwrap();
         assert!(listing.iter().any(|entry| entry.name == "hostname"));
@@ -584,7 +775,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         let known_hosts = temp.path().join("known_hosts");
         let Some(server) = test_server(&known_hosts) else { return };
-        let error = Connection::connect(server, Box::new(|_, _| None)).err().unwrap();
+        let error = Connection::connect(server, Box::new(|_, _| None), &Cancel::default()).err().unwrap();
         assert!(error.to_lowercase().contains("host key verification failed"), "{error}");
     }
 }

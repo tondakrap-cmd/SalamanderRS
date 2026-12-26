@@ -3,22 +3,27 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mysql::prelude::Queryable;
 use mysql::{Conn, DriverError, Error, OptsBuilder, SslOpts};
 
 use crate::remote::askpass::PromptKind;
-use crate::remote::conn::PromptHandler;
+use crate::remote::conn::{Cancel, PromptHandler, CANCELLED};
 use crate::remote::log;
 use crate::remote::servers::{Server, Tls};
 use crate::sodium::Secret;
 
+use super::Totals;
+
 /// The server gives up a statement for the panel or the viewer after this time.
 const BROWSE_LIMIT: Duration = Duration::from_secs(60);
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
+/// Nobody can end waiting of the library during a login, not even when the user has cancelled it.
+const LOGIN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 /// Sessions kept for further use.
 const MAX_IDLE: usize = 2;
 const PASSWORD_ATTEMPTS: usize = 3;
@@ -43,6 +48,9 @@ pub struct Connection {
     pub is_mariadb: bool,
     password: Secret,
     idle: Mutex<Vec<Conn>>,
+    /// Databases whose contents have been read since connecting, with numbers of the readings.
+    totals: Mutex<HashMap<String, (u64, Totals)>>,
+    readings: AtomicU64,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Connection>>> {
@@ -85,6 +93,7 @@ pub fn connected(id: &str) -> Result<Arc<Connection>, String> {
 pub fn describe(error: &Error) -> String {
     match error {
         Error::MySqlError(error) => format!("{} (chyba {})", error.message, error.code),
+        Error::IoError(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => "server neodpovídá".to_owned(),
         Error::IoError(error) => format!("spojení selhalo: {error}"),
         Error::TlsError(error) => format!("šifrování selhalo: {error}"),
         Error::DriverError(DriverError::ConnectTimeout) => "server neodpovídá".to_owned(),
@@ -105,6 +114,41 @@ fn is_lost(error: &Error) -> bool {
 
 fn is_unreachable(error: &Error) -> bool {
     matches!(error, Error::DriverError(DriverError::ConnectTimeout | DriverError::CouldNotConnect(_)))
+}
+
+/// Waits until the server begins to speak, so that cancelling can end the wait. Later the
+/// library does not let anybody reach the connection until the login is complete.
+fn wait_for_server(server: &Server, cancel: &Cancel) -> Result<(), String> {
+    let failed = |error: io::Error| match error.kind() {
+        _ if cancel.is_cancelled() => CANCELLED.to_owned(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "server neodpovídá".to_owned(),
+        _ => format!("spojení selhalo: {error}"),
+    };
+    let mut result = Err(io::Error::new(io::ErrorKind::NotFound, "adresa serveru neexistuje"));
+    for address in (server.host.as_str(), server.port).to_socket_addrs().map_err(failed)? {
+        if result.is_ok() || cancel.is_cancelled() {
+            break;
+        }
+        result = TcpStream::connect_timeout(&address, CONNECT_LIMIT);
+    }
+    let stream = result.map_err(failed)?;
+    // On Windows nothing wakes a thread that waits in a blocking call, so it looks repeatedly.
+    stream.set_nonblocking(true).map_err(failed)?;
+    let started = Instant::now();
+    loop {
+        check(cancel)?;
+        match stream.peek(&mut [0]) {
+            Ok(0) => return Err("server hned zavřel spojení".to_owned()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && started.elapsed() < BROWSE_LIMIT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result.map(drop).map_err(failed),
+        }
+    }
+}
+
+fn check(cancel: &Cancel) -> Result<(), String> {
+    if cancel.is_cancelled() { Err(CANCELLED.to_owned()) } else { Ok(()) }
 }
 
 fn open(server: &Server, password: &Secret, encryption: Encryption, read_limit: Duration) -> Result<Conn, Error> {
@@ -129,7 +173,7 @@ fn open(server: &Server, password: &Secret, encryption: Encryption, read_limit: 
 }
 
 /// Settings of the session.
-fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
+fn prepare(session: &mut Conn, limit: Option<Duration>, cancel: &Cancel) -> Result<(), String> {
     // Also reading can change data, e.g. a view that calls a function.
     session.query_drop("SET SESSION TRANSACTION READ ONLY").map_err(|error| match is_lost(&error) {
         true => describe(&error),
@@ -146,6 +190,7 @@ fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
         // The disk may be slower than the server.
         "SET SESSION net_write_timeout = 3600".to_owned(),
     ] {
+        check(cancel)?;
         match session.query_drop(statement) {
             Err(error) if is_lost(&error) => return Err(describe(&error)),
             _ => {}
@@ -154,15 +199,15 @@ fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens the first session and finds out whether it can be encrypted.
-fn first_session(server: &Server, password: &Secret) -> Result<(Conn, Encryption), Error> {
-    let open = |encryption| open(server, password, encryption, BROWSE_LIMIT + CONNECT_LIMIT).map(|session| (session, encryption));
+/// Opens a session only for the login and finds out whether it can be encrypted.
+fn first_session(server: &Server, password: &Secret, cancel: &Cancel) -> Result<(Conn, Encryption), Error> {
+    let open = |encryption| open(server, password, encryption, LOGIN_LIMIT).map(|session| (session, encryption));
     match server.tls {
         Tls::Off => open(Encryption::None),
         Tls::Verify => open(Encryption::Verified),
         Tls::Auto => match open(Encryption::Unverified) {
             // After any other failure the server may well be able to encrypt.
-            Err(Error::DriverError(DriverError::TlsNotSupported)) => {
+            Err(Error::DriverError(DriverError::TlsNotSupported)) if !cancel.is_cancelled() => {
                 log::log(&server.label(), "TLS", "bez šifrování: server ho neumí");
                 open(Encryption::None)
             }
@@ -181,11 +226,11 @@ fn version_text(version: &str) -> (String, bool) {
 
 impl Connection {
     /// Connects (blocking; run in a worker thread). `handler` is asked for the password.
-    pub fn connect(server: Server, handler: PromptHandler) -> Result<Arc<Connection>, String> {
+    pub fn connect(server: Server, handler: PromptHandler, cancel: &Cancel) -> Result<Arc<Connection>, String> {
         server.validate()?;
         let label = server.label();
         log::log(&label, "CONNECT", &format!("databáze, šifrování: {}", server.tls.label()));
-        let result = Connection::log_in(server, handler);
+        let result = Connection::log_in(server, handler, cancel).and_then(|connection| check(cancel).map(|()| connection));
         match &result {
             Ok(connection) => {
                 let encryption = match connection.encryption {
@@ -201,18 +246,24 @@ impl Connection {
         result
     }
 
-    fn log_in(server: Server, handler: PromptHandler) -> Result<Arc<Connection>, String> {
+    fn log_in(server: Server, handler: PromptHandler, cancel: &Cancel) -> Result<Arc<Connection>, String> {
+        wait_for_server(&server, cancel)?;
         let question = format!("Heslo uživatele {} k databázovému serveru {}:", server.user, server.display_name());
         let mut message = question.clone();
         for attempt in 1..=PASSWORD_ATTEMPTS {
-            let password = handler(PromptKind::Password, &message).ok_or("připojení zrušeno")?;
-            match first_session(&server, &password) {
+            let password = handler(PromptKind::Password, &message).ok_or(CANCELLED)?;
+            check(cancel)?;
+            let session = first_session(&server, &password, cancel);
+            check(cancel)?;
+            match session {
                 Ok((mut session, encryption)) => {
                     let version = session.query_first::<String, _>("SELECT VERSION()").map_err(|error| describe(&error))?;
+                    check(cancel)?;
                     let (version, is_mariadb) = version_text(&version.unwrap_or_default());
-                    prepare(&mut session, Some(BROWSE_LIMIT))?;
-                    let idle = Mutex::new(vec![session]);
-                    return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle }));
+                    prepare(&mut session, Some(BROWSE_LIMIT), cancel)?;
+                    // It is not kept, because the server has little time to answer in it.
+                    let idle = Mutex::default();
+                    return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle, totals: Mutex::default(), readings: AtomicU64::new(0) }));
                 }
                 Err(Error::MySqlError(error)) if error.code == ACCESS_DENIED && attempt < PASSWORD_ATTEMPTS => {
                     message = format!("Server přihlášení odmítl: {}\n\n{question}", error.message);
@@ -232,6 +283,28 @@ impl Connection {
         self.server.label()
     }
 
+    /// Nobody has disconnected it or connected anew meanwhile.
+    pub fn is_current(&self) -> bool {
+        get(&self.server.id).is_some_and(|current| std::ptr::eq(&*current, self))
+    }
+
+    pub fn totals(&self, database: &str) -> Option<Totals> {
+        self.totals.lock().unwrap().get(database).map(|(_, totals)| *totals)
+    }
+
+    /// The number of a reading of totals that is just beginning.
+    pub fn begin_reading(&self) -> u64 {
+        self.readings.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A slow reading does not replace the result of one that began later.
+    pub fn set_totals(&self, database: &str, reading: u64, totals: Totals) {
+        let mut known = self.totals.lock().unwrap();
+        if known.get(database).is_none_or(|(newest, _)| *newest <= reading) {
+            known.insert(database.to_owned(), (reading, totals));
+        }
+    }
+
     pub fn password(&self) -> &Secret {
         &self.password
     }
@@ -241,7 +314,7 @@ impl Connection {
         // forever for a server that is gone.
         let read_limit = limit.map_or(Duration::from_secs(3600), |limit| limit + CONNECT_LIMIT);
         let mut session = open(&self.server, &self.password, self.encryption, read_limit).map_err(|error| describe(&error))?;
-        prepare(&mut session, limit)?;
+        prepare(&mut session, limit, &Cancel::default())?;
         Ok(session)
     }
 

@@ -345,17 +345,89 @@ fn write_table(rows: &[RowText], limit: usize, output: &mut String) -> bool {
     true
 }
 
-/// A table with underlined names of columns, and whether it was cut at the limit.
-pub fn table(names: Vec<String>, rows: Vec<Vec<CellText>>, limit: usize) -> (String, bool) {
-    let heading = names.into_iter().map(|text| CellText { text, right: false }).collect();
-    let rows: Vec<RowText> = std::iter::once(heading).chain(rows).map(|row: Vec<_>| row.into_iter().enumerate().collect()).collect();
-    let mut text = String::new();
-    let complete = write_table(&rows, limit, &mut text);
-    if let Some(end) = text.find('\n') {
-        let line: String = text[..end].chars().map(|ch| if ch == '│' { '┼' } else { '─' }).collect();
-        text.insert_str(end + 1, &(line + "\n"));
+pub struct TableColumn {
+    pub name: String,
+    /// Numbers are aligned to the right.
+    pub right: bool,
+}
+
+/// A value of a table of a database.
+#[derive(Debug)]
+pub struct TableValue {
+    /// Without line breaks.
+    pub shown: String,
+    /// As it is in the table, when it is shown differently, e.g. always when it is `cut`.
+    pub raw: Option<String>,
+    /// It is only the beginning of a long value.
+    pub cut: bool,
+}
+
+impl TableValue {
+    pub fn new(raw: String, cut: bool) -> TableValue {
+        let mut shown = one_line(&raw);
+        if cut {
+            shown.push('…');
+        }
+        TableValue { raw: (shown != raw).then_some(raw), shown, cut }
     }
-    (text, !complete)
+
+    /// Bytes it takes.
+    pub fn size(&self) -> usize {
+        self.shown.len() + self.raw.as_ref().map_or(0, String::len)
+    }
+
+    /// `whole` was read later; it is still the same value as far as this one goes.
+    pub fn is_beginning_of(&self, whole: &TableValue) -> bool {
+        match self.cut {
+            // The value went on.
+            true => whole.raw().len() > self.raw().len() && whole.raw().starts_with(self.raw()),
+            false => whole.raw() == self.raw(),
+        }
+    }
+
+    pub fn raw(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.shown)
+    }
+}
+
+/// The beginning of a table of a database.
+pub struct Table {
+    pub columns: Vec<TableColumn>,
+    /// `None` for NULL.
+    pub rows: Vec<Vec<Option<TableValue>>>,
+    /// How much of the table it is.
+    pub status: String,
+}
+
+impl Table {
+    /// Aligned columns with underlined names, and whether the text was cut at the limit. Long
+    /// values are shortened, so that they do not move the rest of their row.
+    pub fn into_text(self, limit: usize) -> (String, bool) {
+        let rights: Vec<bool> = self.columns.iter().map(|column| column.right).collect();
+        let heading = self.columns.into_iter().map(|column| (column.name, false)).collect();
+        let rows = self.rows.into_iter().map(|row| {
+            row.into_iter().zip(&rights).map(|(value, right)| (value.map_or_else(|| "NULL".to_owned(), |value| value.shown), *right)).collect()
+        });
+        let cell = |(mut text, right): (String, bool)| {
+            if text.chars().count() > MAX_COLUMN_WIDTH {
+                let end = text.char_indices().nth(MAX_COLUMN_WIDTH - 1).map_or(text.len(), |(end, _)| end);
+                text.truncate(end);
+                text.push('…');
+            }
+            CellText { text, right }
+        };
+        let rows: Vec<RowText> = std::iter::once(heading)
+            .chain(rows)
+            .map(|row: Vec<_>| row.into_iter().map(cell).enumerate().collect())
+            .collect();
+        let mut text = String::new();
+        let complete = write_table(&rows, limit, &mut text);
+        if let Some(end) = text.find('\n') {
+            let line: String = text[..end].chars().map(|ch| if ch == '│' { '┼' } else { '─' }).collect();
+            text.insert_str(end + 1, &(line + "\n"));
+        }
+        (text, !complete)
+    }
 }
 
 // ---- Excel ----

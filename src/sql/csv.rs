@@ -27,7 +27,7 @@ impl From<io::Error> for Failure {
 
 /// Excel would run a text like `=1+1` as a formula, so it gets an apostrophe. A sign followed only
 /// by digits, e.g. of a phone number, is harmless.
-fn without_formula(text: String) -> String {
+pub(super) fn without_formula(text: String) -> String {
     let is_number = |text: &str| text.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, ' ' | ',' | '.'));
     let is_risky = match text.chars().next() {
         Some('+' | '-') => !is_number(&text[1..]),
@@ -81,7 +81,7 @@ pub fn write(
     if columns.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "tabulka neexistuje nebo ji uživatel nesmí číst").into());
     }
-    let list: Vec<String> = columns.iter().map(|column| expression(column, false)).collect();
+    let list: Vec<String> = columns.iter().map(|column| expression(column, None)).collect();
     let names: Vec<String> = columns.iter().map(|column| field(Some(&without_formula(column.name.clone())))).collect();
     let heading = format!("\u{feff}{}\r\n", names.join(";"));
     // Before the server begins to send, so that nobody waits for the table after a failure.

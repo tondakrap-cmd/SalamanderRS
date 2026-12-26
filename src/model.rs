@@ -52,6 +52,8 @@ pub struct FileEntry {
     pub attributes: Option<u32>,
     /// Shown instead of permissions, e.g. the number of rows of a table in a database.
     pub detail: String,
+    /// Size of everything in a directory, when the listing says it.
+    pub total: Option<u64>,
 }
 
 impl FileEntry {
@@ -80,6 +82,7 @@ impl FileEntry {
             has_acl: false,
             attributes: None,
             detail: String::new(),
+            total: None,
         }
     }
 
@@ -232,6 +235,7 @@ pub fn entry_from_metadata(
         has_acl: kind != EntryKind::Symlink && crate::xattr::has_extended_acl(&path),
         attributes: sys::attributes_of(metadata),
         detail: String::new(),
+        total: None,
         path,
     }
 }
@@ -368,6 +372,7 @@ pub fn read_archive_directory(archive: &Path, inner: &Path, show_hidden: bool) -
                 has_acl: false,
                 attributes: None,
                 detail: String::new(),
+                total: None,
             })
         })
         .collect();
@@ -626,7 +631,7 @@ pub fn compare_listings(
 
 #[cfg(feature = "gui")]
 mod entry_object {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::FileEntry;
     use gtk::glib;
@@ -639,7 +644,7 @@ mod entry_object {
         #[derive(glib::Properties, Default)]
         #[properties(wrapper_type = super::EntryObject)]
         pub struct EntryObject {
-            pub entry: std::cell::OnceCell<FileEntry>,
+            pub entry: RefCell<Option<FileEntry>>,
             #[property(get, set)]
             pub marked: Cell<bool>,
             /// Computed recursive size of a directory; -1 while unknown.
@@ -664,16 +669,18 @@ mod entry_object {
     impl EntryObject {
         pub fn new(entry: FileEntry) -> Self {
             let object: Self = glib::Object::builder().property("dir-size", -1i64).build();
-            object
-                .imp()
-                .entry
-                .set(entry)
-                .expect("entry initialized once");
+            object.imp().entry.replace(Some(entry));
             object
         }
 
+        /// Shows what has been found out about the item since it was listed.
+        pub fn update(&self, entry: FileEntry) {
+            self.imp().entry.replace(Some(entry));
+            self.notify_dir_size();
+        }
+
         pub fn with_entry<R>(&self, f: impl FnOnce(&FileEntry) -> R) -> R {
-            f(self.imp().entry.get().expect("entry initialized"))
+            f(self.imp().entry.borrow().as_ref().expect("entry initialized"))
         }
 
         pub fn is_marked(&self) -> bool {
@@ -681,7 +688,7 @@ mod entry_object {
         }
 
         pub fn known_dir_size(&self) -> Option<u64> {
-            u64::try_from(self.imp().dir_size.get()).ok()
+            u64::try_from(self.imp().dir_size.get()).ok().or_else(|| self.with_entry(|entry| entry.total))
         }
 
         /// Size used for sorting and totals: file size, or the computed directory size.

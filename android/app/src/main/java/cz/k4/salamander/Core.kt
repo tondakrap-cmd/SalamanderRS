@@ -100,6 +100,12 @@ class Entry(
     val extension get() = if (isDirectory) "" else name.substringAfterLast('.', "").lowercase()
 }
 
+/** Whether two lists of a directory tell the same about its files, in any order. */
+fun hasSameFiles(old: List<Entry>, new: List<Entry>): Boolean {
+    fun told(entries: List<Entry>) = entries.associate { it.name to Triple(it.kind, it.size, it.modified) }
+    return old.size == new.size && told(old) == told(new)
+}
+
 class Listing(
     val error: String,
     val note: String,

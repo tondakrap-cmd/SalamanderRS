@@ -25,7 +25,7 @@ use crate::names::Typed;
 use crate::ops;
 use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
-use crate::treemap::{self, Counts, Listed, Node, Scanner};
+use crate::treemap::{self, ArchiveTree, Counts, Listed, Node, Scanner};
 use crate::tree_ui::row_widget_at;
 use crate::treemap_ui::{SizeMap, Step};
 use crate::wait;
@@ -2291,27 +2291,17 @@ fn scan_location(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(Vec<Node>, Counts) -> bool,
 ) -> Result<(), String> {
-    let mut index = None;
+    let mut tree = None;
     let mut session = None;
     let mut list = |dir: &Path| -> Result<Vec<Listed>, String> {
         match location {
             Location::Dir(_) => treemap::list_local(dir),
             Location::Archive { archive, .. } => {
-                let index = match &index {
-                    Some(index) => index,
-                    None => index.insert(archive::index(archive)?),
+                let tree = match &tree {
+                    Some(tree) => tree,
+                    None => tree.insert(ArchiveTree::new(&archive::index(archive)?.entries)),
                 };
-                let children = index.children(dir).ok_or("složka v archivu neexistuje")?;
-                Ok(children
-                    .into_iter()
-                    .filter_map(|entry| {
-                        Some(Listed {
-                            name: entry.path.file_name()?.to_os_string(),
-                            kind: entry.kind,
-                            size: entry.size,
-                        })
-                    })
-                    .collect())
+                tree.list(dir)
             }
             // `dir` is relative to the shown directory, which stands for the root.
             Location::Cloud(place) => {

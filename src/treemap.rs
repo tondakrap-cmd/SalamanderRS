@@ -1,11 +1,13 @@
 //! Size map: a directory tree with the size of every part, and its layout into rectangles
 //! whose area corresponds to the size (squarified treemap). Drawing is in `treemap_ui.rs`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::archive::ArchEntry;
 use crate::model::{extension_of, EntryKind};
 
 /// More children than this cannot be told apart in a panel; the smallest are joined.
@@ -310,6 +312,43 @@ pub fn list_local(dir: &Path) -> Result<Vec<Listed>, String> {
     Ok(listed)
 }
 
+/// All directories of an archive, sorted out in one pass. The same as `archive::Index::children`,
+/// which goes through the whole archive for a single directory.
+pub struct ArchiveTree(HashMap<PathBuf, BTreeMap<OsString, (EntryKind, u64)>>);
+
+impl ArchiveTree {
+    pub fn new(entries: &[ArchEntry]) -> ArchiveTree {
+        let mut tree = ArchiveTree(HashMap::from([(PathBuf::new(), BTreeMap::new())]));
+        for entry in entries {
+            if entry.kind == EntryKind::Directory {
+                tree.add_directory(&entry.path);
+            }
+            if let (Some(parent), Some(name)) = (entry.path.parent(), entry.path.file_name()) {
+                tree.add_directory(parent);
+                tree.0.entry(parent.to_owned()).or_default().insert(name.to_owned(), (entry.kind, entry.size));
+            }
+        }
+        tree
+    }
+
+    /// Some directories are only a part of the path of what is in them.
+    fn add_directory(&mut self, path: &Path) {
+        // What is above a known directory is known as well.
+        let new: Vec<_> = path.ancestors().take_while(|dir| !self.0.contains_key(*dir)).collect();
+        for dir in new.into_iter().rev() {
+            if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+                self.0.entry(parent.to_owned()).or_default().entry(name.to_owned()).or_insert((EntryKind::Directory, 0));
+            }
+            self.0.insert(dir.to_owned(), BTreeMap::new());
+        }
+    }
+
+    pub fn list(&self, dir: &Path) -> Result<Vec<Listed>, String> {
+        let children = self.0.get(dir).ok_or("složka v archivu neexistuje")?;
+        Ok(children.iter().map(|(name, &(kind, size))| Listed { name: name.clone(), kind, size }).collect())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -480,6 +519,7 @@ pub fn cell_path(cells: &[Cell], index: usize) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive;
 
     const METRICS: Metrics = Metrics {
         min_side: 3.0,
@@ -488,6 +528,50 @@ mod tests {
         header_min_width: 40.0,
         header_min_height: 34.0,
     };
+
+    #[test]
+    fn archive_tree_is_the_same_as_its_directories() {
+        let entry = |(path, kind, size): &(&str, EntryKind, u64)| ArchEntry {
+            path: path.into(),
+            kind: *kind,
+            size: *size,
+            modified: None,
+            mode: 0,
+            owner: String::new(),
+            group: String::new(),
+            link_target: None,
+            encrypted: false,
+            unsafe_path: false,
+        };
+        use EntryKind::{Directory, File, Symlink};
+        let entries: Vec<_> = [
+            ("a/b/c/deep.txt", File, 1),
+            ("a/b", Directory, 0),
+            ("a/twice", File, 2),
+            ("a/twice", File, 3),
+            ("empty", Directory, 0),
+            ("top.txt", File, 4),
+            ("link", Symlink, 0),
+            // Odd archives have a file and a directory of the same name.
+            ("file", File, 5),
+            ("file/inside", File, 6),
+            ("directory/inside", File, 7),
+            ("directory", File, 8),
+        ]
+        .iter()
+        .map(entry)
+        .collect();
+        let tree = ArchiveTree::new(&entries);
+        let index = archive::Index { entries, format: String::new(), write_format: None };
+        let paths = ["", "a", "a/b", "a/b/c", "a/b/c/deep.txt", "a/twice", "empty", "top.txt", "link", "file", "directory", "nothing", "a/nothing"];
+        for path in paths.map(Path::new) {
+            let expected = index.children(path).map(|children| {
+                children.into_iter().map(|entry| (entry.path.file_name().unwrap().to_owned(), entry.kind, entry.size)).collect::<Vec<_>>()
+            });
+            let found = tree.list(path).ok().map(|all| all.into_iter().map(|one| (one.name, one.kind, one.size)).collect::<Vec<_>>());
+            assert_eq!(found, expected, "{path:?}");
+        }
+    }
 
     fn area(width: f32, height: f32) -> Rect {
         Rect { x: 0.0, y: 0.0, width, height }

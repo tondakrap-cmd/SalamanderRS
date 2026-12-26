@@ -236,7 +236,9 @@ splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
   - v okně užším než 600 dp je vzhled pro telefon vždy
 - **mapa velikostí** (*Zobrazit → Mapa velikostí*, Ctrl+G) aktivního panelu v místě druhého, v zařízení,
   v archivech i na vzdálených úložištích: klepnutí vybere v panelu položku, ve které soubor leží,
-  dvojí klepnutí k němu přejde; operace pracují s položkou vybranou v panelu
+  dvojí klepnutí k němu přejde; rámečky ukazují, s čím pracují operace, klepnutí zruší dřívější
+  označení; po změně souborů se mapa za chvíli přepočítá, hluboko v podsložkách až po návratu
+  z jiné aplikace nebo příkazem *Obnovit*
 - kopírování, přesun, mazání, přejmenování, nové složky a soubory, řešení konfliktů, hledání
   podle masky a obsahu, vlastnosti s kontrolními součty, sdílení a otevírání v jiných aplikacích
 - archivy se procházejí jako složky; lze je vytvářet, rozbalovat, doplňovat i z nich mazat

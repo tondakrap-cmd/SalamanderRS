@@ -188,6 +188,7 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     override fun onStart() {
         super.onStart()
         for (panel in listOf(leftPanel, rightPanel)) panel.watch(true)
+        sizeMap?.changedMeanwhile()
     }
 
     override fun onStop() {
@@ -428,11 +429,15 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     private val showCurrent = Runnable { active.current?.let { preview?.show(it, active.inArchive) } }
 
     override fun onCursorMoved(panel: PanelView) {
-        if (panel === active) sizeMap?.select(panel.current?.name)
+        if (panel === active) followSizes()
         if (preview == null || panel !== active) return
         // Not every file that a held key passes.
         leftPanel.removeCallbacks(showCurrent)
         leftPanel.postDelayed(showCurrent, 150)
+    }
+
+    override fun onFilesChanged(panel: PanelView, since: Long) {
+        sizeMap?.changed(panel.path, since)
     }
 
     // Mouse
@@ -985,10 +990,14 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
 
     /** The user may have gone elsewhere before a slow change was finished. */
     private fun showChanged(panel: PanelView, directory: String, name: String) {
+        if (panel.lasting != directory || panel.isOpening) {
+            panel.refresh()
+        } else {
+            panel.clearMarks()
+            panel.open(directory, name)
+        }
+        // After the panel, which would otherwise ask for the same once more.
         sizeMap?.rescan()
-        if (panel.lasting != directory || panel.isOpening) return panel.refresh()
-        panel.clearMarks()
-        panel.open(directory, name)
     }
 
     private fun create(directory: Boolean) {
@@ -1330,11 +1339,13 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     private fun followSizes() {
         val map = sizeMap ?: return
         map.follow(active.path)
-        map.select(active.current?.name)
+        map.select(active.selection().mapTo(HashSet()) { it.name })
     }
 
     override fun onPicked(name: String): Boolean {
         val isShown = active.select(name)
+        // A tap chooses this entry only, as it does on a computer. Otherwise the marked ones would be deleted.
+        if (isShown && active.marked.isNotEmpty()) active.clearMarks()
         if (!isShown) toast(if (name.startsWith(".")) "„$name“ patří mezi skryté soubory. Nejdřív je zobrazte klávesami Ctrl+H nebo v nabídce." else "„$name“ v panelu není, obnovte ho.")
         return isShown
     }
@@ -1423,7 +1434,7 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
             add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") { toggleHidden() }
             if (bothVisible) add(if (sizeMap == null) "Mapa velikostí" else "Zavřít mapu velikostí") { toggleSizeMap() }
             if (bothVisible) add(if (preview == null) "Náhled v druhém panelu" else "Zavřít náhled") { togglePreview() }
-            add("Obnovit") { refresh(false) }
+            add("Obnovit") { run(Command.REFRESH) }
         }
         add("Cloudové účty") { cloud.show() }
         add("Servery a síťové disky") { servers.show() }

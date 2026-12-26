@@ -2,6 +2,7 @@
 //! `trashcan`. The functions ask the disk, so they belong to a thread.
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -43,8 +44,9 @@ fn recorded_name(record: &[u8]) -> Option<String> {
     path.rsplit('\\').next().filter(|name| !name.is_empty()).map(str::to_owned)
 }
 
-/// Restores items deleted from `paths` (see [`remembered`]) since the given time.
-pub fn restore_deleted(paths: &[PathBuf], since: i64) -> Vec<OpError> {
+/// Restores items deleted from `paths` (see [`remembered`]) between the given times. Another
+/// program may have deleted something of the same name later.
+pub fn restore_deleted(paths: &[PathBuf], deleted: &RangeInclusive<i64>) -> Vec<OpError> {
     let fail = |path: &PathBuf, error: &str| OpError { source: path.clone(), target: None, error: error.to_owned() };
     let items = match list() {
         Ok(items) => items,
@@ -58,7 +60,8 @@ pub fn restore_deleted(paths: &[PathBuf], since: i64) -> Vec<OpError> {
     let mut errors = Vec::new();
     for path in paths {
         // Times in the trash are in whole seconds, on some disks in pairs of them.
-        match items.iter().find(|item| item.time_deleted >= since - 2 && same(item, path)) {
+        let then = (deleted.start() - 2)..=*deleted.end();
+        match items.iter().find(|item| then.contains(&item.time_deleted) && same(item, path)) {
             Some(item) => found.push(item.clone()),
             None => errors.push(fail(path, "v koši už není")),
         }
@@ -190,33 +193,45 @@ mod tests {
         if portable::test_symlink(&directory, &link) {
             paths.push(link.clone());
         }
-        let since = now();
-        let errors = ops::trash_paths(paths.clone());
-        assert!(errors.is_empty(), "{errors:?}");
+        let trash = |paths: &[PathBuf]| {
+            let since = now();
+            let errors = ops::trash_paths(paths.to_vec());
+            assert!(errors.is_empty(), "{errors:?}");
+            since..=now()
+        };
+        let deleted = trash(&paths);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
         let before = overwritten::now();
-        let errors = restore_deleted(&paths, since);
+        let errors = restore_deleted(&paths, &deleted);
         assert!(errors.is_empty(), "{errors:?}");
         // An earlier operation with the same items can still be undone.
         assert!(!paths.iter().any(|path| overwritten::since(path, before)));
         assert_eq!(fs::read_to_string(&file).unwrap(), "první");
         assert!(directory.join("uvnitř").exists());
         assert_eq!(link.is_symlink(), paths.len() == 3);
-        let errors = restore_deleted(&paths[..1], since);
+        let errors = restore_deleted(&paths[..1], &deleted);
         assert_eq!(errors[0].error, "v koši už není");
 
-        // The name is used again meanwhile.
-        assert!(ops::trash_paths(vec![file.clone()]).is_empty());
+        // The name is used again meanwhile, and deleted as well.
+        let deleted = trash(&paths[..1]);
+        while deleted.contains(&now()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         fs::write(&file, "druhý").unwrap();
-        let errors = restore_deleted(&paths[..1], since);
+        let later = trash(&paths[..1]);
+        assert!(restore_deleted(&paths[..1], &later).is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "druhý");
+        trash(&paths[..1]);
+        fs::write(&file, "druhý").unwrap();
+        let errors = restore_deleted(&paths[..1], &deleted);
         assert_eq!(errors[0].error, "jméno už je obsazené, obnoveno jako příliš žluťoučký (2).txt");
         assert_eq!(fs::read_to_string(&file).unwrap(), "druhý");
         assert_eq!(fs::read_to_string(root.join("příliš žluťoučký (2).txt")).unwrap(), "první");
 
-        assert!(ops::trash_paths(vec![file.clone()]).is_empty());
         let ours = || list().unwrap().into_iter().filter(|item| item.original_path() == file).collect::<Vec<_>>();
         assert_eq!(ours().len(), 1);
+        fs::remove_file(&file).unwrap();
         // This may be anything that had once been there.
         assert!(restore(ours()).is_empty());
         assert!(overwritten::itself_since(&file, before));

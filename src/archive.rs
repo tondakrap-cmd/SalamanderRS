@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::{EntryKind, OpError};
+use crate::overwritten;
 use crate::portable::{self, MetadataExt, OsStrExt, OsStringExt};
 use crate::sys;
 
@@ -832,7 +833,11 @@ fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => portable::remove_file(path).map(|()| true).map_err(|error| error.to_string()),
+        Ok(_) => {
+            portable::remove_file(path).map_err(|error| error.to_string())?;
+            overwritten::note(path);
+            Ok(true)
+        }
     }
 }
 
@@ -909,7 +914,10 @@ pub fn extract_within(
         let hardlink = unsafe { opt_bytes(names::hardlink(entry)) };
         let outcome: Result<(), String> = match info.kind {
             EntryKind::Directory => match fs::symlink_metadata(&target) {
-                Ok(metadata) if metadata.is_dir() => Ok(()),
+                Ok(metadata) if metadata.is_dir() => {
+                    overwritten::note(&target);
+                    Ok(())
+                }
                 Ok(_) => Err("cíl existuje a není adresář".to_owned()),
                 Err(_) => fs::create_dir(&target).map_err(|error| error.to_string()),
             }
@@ -1554,9 +1562,13 @@ pub mod tests {
         assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "beta");
         assert!(!dest.join("link").exists());
 
+        let since = overwritten::now();
         let result = extract(&request(true), &AtomicBool::new(false), &mut |_| {});
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
+        for (path, replaced) in [("a.txt", true), ("sub/b.txt", true), ("new", false)] {
+            assert_eq!(overwritten::itself_since(&dest.join(path), since), replaced, "{path}");
+        }
     }
 
     pub const REGULAR: u32 = AE_IFREG;

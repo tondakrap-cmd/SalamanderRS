@@ -486,7 +486,6 @@ pub(super) fn begin_cloud_transfer(window: &gtk::ApplicationWindow, state: &Rc<W
                     outcome,
                     errors: result.errors,
                     placed: Vec::new(),
-                    replaced: Default::default(),
                 }));
             });
         }, |_, _| {});

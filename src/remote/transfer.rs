@@ -13,6 +13,7 @@ use crate::archive::JobResult;
 use crate::arrived::{self, Arrived};
 use crate::copied::{self, Copied, Original, Stamp};
 use crate::model::format_bytes;
+use crate::overwritten;
 use crate::portable::{self, MetadataExt, OpenOptionsExt};
 
 struct Job<'a> {
@@ -100,7 +101,7 @@ impl Job<'_> {
         };
         if attrs.is_dir() {
             match fs::symlink_metadata(local) {
-                Ok(metadata) if metadata.is_dir() => {}
+                Ok(metadata) if metadata.is_dir() => overwritten::note(local),
                 Ok(_) => return self.fail(remote, Some(local), "cíl existuje a není adresář"),
                 Err(_) => {
                     if let Err(error) = fs::create_dir(local) {
@@ -189,6 +190,9 @@ impl Job<'_> {
             match outcome {
                 Ok(bytes) => {
                     self.arrived.add(local);
+                    if replace {
+                        overwritten::note(local);
+                    }
                     self.copied.add(remote, remote_stamp(&attrs));
                     self.result.done += 1;
                     log::log(&self.label, "DOWNLOAD", &format!("{} -> {} ({})", path_text(remote), local.to_string_lossy(), format_bytes(bytes)));
@@ -440,7 +444,7 @@ fn prepare_local_target(local: &Path, overwrite: bool) -> Result<(), String> {
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => portable::remove_file(local).map_err(|error| error.to_string()),
+        Ok(_) => portable::remove_file(local).map(|()| overwritten::note(local)).map_err(|error| error.to_string()),
     }
 }
 
@@ -733,16 +737,20 @@ mod tests {
         assert_eq!(fs::read_to_string(remote.join("dir/a.txt")).unwrap(), "third");
         assert_eq!(fs::metadata(remote.join("dir/a.txt")).unwrap().mode() & 0o777, 0o640);
         fs::write(local.join("dir/a.txt"), "local copy").unwrap();
+        let since = overwritten::now();
         let replaced = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir/a.txt")], &local.join("dir"), true, &no, &mut |_| {});
         assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        assert!(overwritten::itself_since(&local.join("dir/a.txt"), since) && !overwritten::itself_since(&local.join("dir"), since));
         assert_eq!(fs::read_to_string(local.join("dir/a.txt")).unwrap(), "third");
         let leftovers = |dir: &Path| {
             fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(".salamander-part")).count()
         };
         assert_eq!(leftovers(&remote.join("dir")) + leftovers(&local.join("dir")), 0);
 
+        let since = overwritten::now();
         let down = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir")], &back, false, &no, &mut |_| {});
         assert!(down.errors.is_empty(), "{:?}", down.errors);
+        assert!(!overwritten::since(&back, since));
         assert_eq!(fs::read_to_string(back.join("dir/a.txt")).unwrap(), "third");
         assert_eq!(fs::read(back.join("dir/sub/b.bin")).unwrap(), vec![7u8; 100_000]);
         assert_eq!(fs::read_link(back.join("dir/link")).unwrap(), Path::new("a.txt"));

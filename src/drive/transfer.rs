@@ -15,6 +15,7 @@ use crate::arrived::{self, Arrived};
 use crate::copied::Original;
 use crate::model::OpError;
 use crate::ops::{self, ConflictAction};
+use crate::overwritten;
 use crate::portable;
 
 /// What a transfer needs from the application.
@@ -387,6 +388,9 @@ impl<'a> Job<'a> {
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
                 self.arrived.add(Path::new(&target.text()));
+                if let (End::Disk(path), true) = (target, present.is_some()) {
+                    overwritten::note(path);
+                }
                 if let Some(version) = version {
                     self.delete_source(source, &version)?;
                 }
@@ -409,6 +413,8 @@ impl<'a> Job<'a> {
                 End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
             self.arrived.add(Path::new(&target.text()));
+        } else if let End::Disk(path) = target {
+            overwritten::note(path);
         }
         let children = self.children(source)?;
         let existing = self.existing(target, new)?;

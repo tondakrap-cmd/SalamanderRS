@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -9,9 +8,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::arrived::{self, path_key, Arrived};
+use crate::arrived::{self, Arrived};
 use crate::copied::{Contents, Copied, Original, Stamp};
 use crate::model::OpError;
+use crate::overwritten::{self, Moment};
 use crate::portable;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
@@ -69,19 +69,18 @@ pub struct OpResult {
     pub outcome: Outcome,
     pub errors: Vec<OpError>,
     pub placed: Vec<Placed>,
-    /// What had been at the destination and was overwritten or merged with something, as
-    /// [`path_key`]. It is not what an earlier operation has put there any more.
-    pub replaced: HashSet<String>,
 }
 
 /// An item that is whole at the destination, where nothing had been under its name. Only these
 /// can be undone.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Placed {
     pub from: PathBuf,
     pub to: PathBuf,
     /// What a copy was like when it was made.
     pub contents: Contents,
+    /// See [`overwritten::since`].
+    pub since: Moment,
 }
 
 #[derive(Debug)]
@@ -215,8 +214,6 @@ struct Engine<'a, E, R> {
     arrived: Arrived,
     overwrite_arrived: bool,
     placed: Vec<Placed>,
-    /// See [`OpResult::replaced`].
-    replaced: HashSet<String>,
 }
 
 /// Numbers temporary names, of all operations that run at once.
@@ -253,7 +250,6 @@ where
         all.outcome = result.outcome;
         all.errors.extend(result.errors);
         all.placed.extend(result.placed);
-        all.replaced.extend(result.replaced);
         if all.outcome == Outcome::Cancelled {
             break;
         }
@@ -289,7 +285,6 @@ where
             arrived: Arrived::default(),
             overwrite_arrived: false,
             placed: Vec::new(),
-            replaced: HashSet::new(),
         }
     }
 
@@ -394,6 +389,7 @@ where
                 break;
             }
             let mut top = TopState::default();
+            let since = overwritten::now();
             match self.kind {
                 OpKind::Copy if item.duplicate => {
                     let is_dir = fs::symlink_metadata(&item.source).is_ok_and(|metadata| metadata.is_dir());
@@ -409,7 +405,7 @@ where
             }
             let whole = !top.had_skip && !top.had_error && !top.cancelled;
             if let Some(to) = top.placed.filter(|_| whole) {
-                self.placed.push(Placed { from: item.source, to, contents: top.contents });
+                self.placed.push(Placed { from: item.source, to, contents: top.contents, since });
             }
         }
         self.result()
@@ -432,7 +428,7 @@ where
 
     fn result(&mut self) -> OpResult {
         // A later source of this operation may have replaced an earlier one.
-        self.placed.retain(|item| !self.replaced.contains(&path_key(&item.to)));
+        self.placed.retain(|item| !overwritten::since(&item.to, item.since));
         OpResult {
             outcome: if self.aborted || self.disconnected || self.is_cancelled() {
                 Outcome::Cancelled
@@ -441,7 +437,6 @@ where
             },
             errors: std::mem::take(&mut self.errors),
             placed: std::mem::take(&mut self.placed),
-            replaced: std::mem::take(&mut self.replaced),
         }
     }
 
@@ -654,7 +649,7 @@ where
                     return;
                 }
                 self.arrived.add(target);
-                self.replaced.insert(path_key(target));
+                overwritten::note(target);
                 self.done_files = self.done_files.saturating_add(item.scan.files);
                 self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
                 self.progress(source);
@@ -665,7 +660,7 @@ where
                     self.arrived.add(target);
                     top.placed = (!rename_overwrite).then(|| target.clone());
                     if rename_overwrite {
-                        self.replaced.insert(path_key(target));
+                        overwritten::note(target);
                     }
                     self.done_files = self.done_files.saturating_add(item.scan.files);
                     self.done_bytes = self.done_bytes.saturating_add(item.scan.bytes);
@@ -773,6 +768,7 @@ where
 
         let original = (self.kind == OpKind::Move).then(|| Original::of(source, &metadata));
         let done = if merge && overwrite {
+            overwritten::note(target);
             self.merge_directory(source, target, top)
         } else if overwrite {
             self.copy_overwrite(source, target, &metadata, top)
@@ -782,9 +778,8 @@ where
         if done && !merge {
             self.arrived.add(target);
         }
-        // Merging may have done a part of it.
-        if merge || done && overwrite {
-            self.replaced.insert(path_key(target));
+        if done && overwrite {
+            overwritten::note(target);
         }
         // The last one to write it is the item at the top.
         top.placed = (done && !merge && !overwrite).then(|| target.to_path_buf());

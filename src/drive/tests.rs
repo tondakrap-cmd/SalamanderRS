@@ -10,6 +10,7 @@ use super::http::Curl;
 use super::transfer::Listener;
 use super::*;
 use crate::ops::ConflictAction;
+use crate::overwritten;
 
 #[derive(Clone, Default)]
 struct File {
@@ -682,9 +683,14 @@ impl Test {
         let (_, conflicts) = self.run(false, &[left.join("tree")], &self.cloud(""), ConflictAction::OverwriteAll);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(self.read("/tree/a.txt"), "changed");
-        let (_, conflicts) = self.run(false, &[self.cloud("/tree/a.txt")], &right.join("tree"), ConflictAction::Skip);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(fs::read_to_string(right.join("tree/a.txt")).unwrap(), "alpha");
+        for (action, content) in [(ConflictAction::Skip, "alpha"), (ConflictAction::Overwrite, "changed")] {
+            let since = overwritten::now();
+            let (_, conflicts) = self.run(false, &[self.cloud("/tree/a.txt")], &right.join("tree"), action);
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(fs::read_to_string(right.join("tree/a.txt")).unwrap(), content);
+            // Ctrl+Z has to know that something else is there.
+            assert_eq!(overwritten::since(&right.join("tree"), since), action == ConflictAction::Overwrite);
+        }
 
         // A cancelled upload leaves the old file alone and what is moved stays.
         fs::write(left.join("big"), &big).unwrap();

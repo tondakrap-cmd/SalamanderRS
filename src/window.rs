@@ -25,6 +25,7 @@ use crate::duplicates_ui;
 use crate::find;
 use crate::model::{compare_listings, count, count_items, format_bytes, format_bytes_exact, Mask, OpError};
 use crate::ops::{self, Op, OpKind};
+use crate::overwritten::{self, Moment};
 use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
 use crate::props;
@@ -2337,9 +2338,10 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                     if !crate::portable::same_file(&old_path, &worker_new) {
                         ensure_free(&worker_new)?;
                     }
+                    let since = overwritten::now();
                     fs::rename(&old_path, &worker_new)
                         .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))?;
-                    history.add(Done::Renamed(BatchRename { server: None, pairs: vec![(old_path, worker_new)] }));
+                    history.add(Done::renamed(BatchRename { server: None, pairs: vec![(old_path, worker_new)] }, since));
                     Ok(())
                 },
                 |_| {},
@@ -2395,7 +2397,7 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
                 if let [(_, renamed)] = pairs.as_slice() {
                     panel.await_in_tree(renamed);
                 }
-                run_batch_rename(&parent, &state, used_marks, "Přejmenovávám", BatchRename { server, pairs }, false);
+                run_batch_rename(&parent, &state, used_marks, "Přejmenovávám", BatchRename { server, pairs }, None);
             }
         });
     });
@@ -2407,7 +2409,7 @@ fn run_batch_rename(
     clear_marks: Option<Panel>,
     title: &str,
     batch: BatchRename,
-    undo: bool,
+    undone: Option<Moment>,
 ) {
     let history = state.history.clone();
     run_exclusive_job(
@@ -2417,6 +2419,7 @@ fn run_batch_rename(
         clear_marks,
         Box::new(move |cancel, progress| {
             let connection = batch.server.as_ref().map(|id| crate::remote::conn::get(id));
+            let since = undone.unwrap_or_else(overwritten::now);
             let renamed = rename::execute(&batch.pairs, connection.is_some(), cancel, progress, &mut |from, to| match &connection {
                 None => rename::rename_local(from, to),
                 Some(None) => Err("server není připojen".to_owned()),
@@ -2432,13 +2435,13 @@ fn run_batch_rename(
                 ..Default::default()
             };
             // What an interrupted undo did not return can be tried again.
-            let pairs = if undo {
+            let pairs = if undone.is_some() {
                 let back = |(from, to): (PathBuf, PathBuf)| (to, from);
                 batch.pairs.into_iter().filter(|pair| !renamed.done.contains(pair)).map(back).collect()
             } else {
                 renamed.done
             };
-            history.add(Done::Renamed(BatchRename { server: batch.server, pairs }));
+            history.add(Done::renamed(BatchRename { server: batch.server, pairs }, since));
             result
         }),
     );

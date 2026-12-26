@@ -1,9 +1,10 @@
 //! Undoing the last operations (Ctrl+Z).
 
 use super::*;
-use crate::arrived::path_key;
 use crate::copied::Contents;
 use crate::model::count_items;
+use crate::ops::Placed;
+use crate::overwritten::{self, Moment};
 use crate::trashed;
 
 /// Older operations are forgotten.
@@ -11,11 +12,10 @@ const KEPT: usize = 30;
 
 /// What was done and how to return it.
 pub(super) enum Done {
-    /// Old and new paths, on this computer or on a server.
-    Renamed(BatchRename),
-    /// Where the items had been and where they are.
-    Moved(Vec<(PathBuf, PathBuf)>),
-    Copied(Vec<(PathBuf, Contents)>),
+    /// Old and new paths, on this computer or on a server, and when it began.
+    Renamed(BatchRename, Moment),
+    Moved(Vec<Placed>),
+    Copied(Vec<Placed>),
     /// Paths as the trash remembers them and when it was.
     Trashed(Vec<PathBuf>, i64),
     /// A file, or directories from the deepest one.
@@ -23,11 +23,20 @@ pub(super) enum Done {
 }
 
 impl Done {
+    /// Panels can show a directory under the path of a link, see [`overwritten::real`].
+    pub fn renamed(mut batch: BatchRename, since: Moment) -> Self {
+        if batch.server.is_none() {
+            for path in batch.pairs.iter_mut().flat_map(|(old, new)| [old, new]) {
+                *path = overwritten::real(path);
+            }
+        }
+        Done::Renamed(batch, since)
+    }
+
     fn is_empty(&self) -> bool {
         match self {
-            Done::Renamed(batch) => batch.pairs.is_empty(),
-            Done::Moved(pairs) => pairs.is_empty(),
-            Done::Copied(copies) => copies.is_empty(),
+            Done::Renamed(batch, _) => batch.pairs.is_empty(),
+            Done::Moved(items) | Done::Copied(items) => items.is_empty(),
             Done::Trashed(paths, _) | Done::Created(paths) => paths.is_empty(),
         }
     }
@@ -53,51 +62,51 @@ impl History {
     }
 
     /// Notes what an operation put to its destination.
-    pub fn add_placed(&self, kind: OpKind, placed: Vec<ops::Placed>) {
+    pub fn add_placed(&self, kind: OpKind, placed: Vec<Placed>) {
         self.add(match kind {
-            OpKind::Copy => Done::Copied(placed.into_iter().map(|item| (item.to, item.contents)).collect()),
-            OpKind::Move => Done::Moved(placed.into_iter().map(|item| (item.from, item.to)).collect()),
+            OpKind::Copy => Done::Copied(placed),
+            OpKind::Move => Done::Moved(placed),
         });
     }
 
-    /// An operation has replaced what is at these paths, see [`ops::OpResult::replaced`]. Undoing
-    /// an earlier one would return something else than it had put there. That holds for whole
-    /// directories as well when only a part of them was replaced, except that a new name of
-    /// a directory changes nothing about what is in it.
-    pub fn forget(&self, replaced: &HashSet<String>) {
-        if replaced.is_empty() {
-            return;
-        }
-        let touched: HashSet<&Path> = replaced.iter().flat_map(|path| Path::new(path).ancestors()).collect();
-        let stays = |path: &PathBuf| !touched.contains(Path::new(&path_key(path)));
-        let keeps_name = |path: &PathBuf| !replaced.contains(&path_key(path));
+    /// Forgets what a later operation, perhaps one that still runs, has replaced: undoing it
+    /// would return something else than was put there. That holds for whole directories as well
+    /// when only a part of them was replaced, except that a new name of a directory changes
+    /// nothing about what is in it.
+    fn valid(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Done>>> {
+        let stays = |item: &Placed| !overwritten::since(&item.to, item.since);
         let mut list = self.list();
         for done in list.iter_mut() {
             let left = match &**done {
-                Done::Renamed(BatchRename { server: None, pairs }) if !pairs.iter().all(|(_, new)| keeps_name(new)) => {
-                    let pairs = pairs.iter().filter(|(_, new)| keeps_name(new)).cloned().collect();
-                    Done::Renamed(BatchRename { server: None, pairs })
+                Done::Renamed(BatchRename { server: None, pairs }, since) => {
+                    let stays = |pair: &&(PathBuf, PathBuf)| !overwritten::itself_since(&pair.1, *since);
+                    if pairs.iter().all(|pair| stays(&pair)) {
+                        continue;
+                    }
+                    let pairs = pairs.iter().filter(stays).cloned().collect();
+                    Done::Renamed(BatchRename { server: None, pairs }, *since)
                 }
-                Done::Moved(pairs) if !pairs.iter().all(|(_, to)| stays(to)) => {
-                    Done::Moved(pairs.iter().filter(|(_, to)| stays(to)).cloned().collect())
+                Done::Moved(items) if !items.iter().all(stays) => {
+                    Done::Moved(items.iter().filter(|item| stays(item)).cloned().collect())
                 }
-                Done::Copied(copies) if !copies.iter().all(|(path, _)| stays(path)) => {
-                    Done::Copied(copies.iter().filter(|(path, _)| stays(path)).cloned().collect())
+                Done::Copied(items) if !items.iter().all(stays) => {
+                    Done::Copied(items.iter().filter(|item| stays(item)).cloned().collect())
                 }
                 _ => continue,
             };
             *done = Arc::new(left);
         }
         list.retain(|done| !done.is_empty());
+        list
     }
 
     fn last(&self) -> Option<Arc<Done>> {
-        self.list().last().cloned()
+        self.valid().last().cloned()
     }
 
     /// Takes the operation out; `None` when it is there no more or has changed.
     fn take(&self, done: Arc<Done>) -> Option<Done> {
-        let mut list = self.list();
+        let mut list = self.valid();
         let at = list.iter().position(|other| Arc::ptr_eq(other, &done))?;
         drop(list.remove(at));
         Arc::into_inner(done)
@@ -123,7 +132,7 @@ fn items<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> (String, String) {
 /// The question and the button that confirms it.
 fn question(done: &Done) -> (String, &'static str) {
     match done {
-        Done::Renamed(BatchRename { pairs, .. }) => {
+        Done::Renamed(BatchRename { pairs, .. }, _) => {
             let (_, directory) = items(pairs.iter().map(|(_, new)| new));
             let what = match &pairs[..] {
                 [(old, new)] => format!("Vrátit jméno „{}“ zpět na „{}“?", wait::name(new), wait::name(old)),
@@ -131,13 +140,13 @@ fn question(done: &Done) -> (String, &'static str) {
             };
             (format!("{what}\n\n{directory}"), "Vrátit jména")
         }
-        Done::Moved(pairs) => {
-            let (what, from) = items(pairs.iter().map(|(from, _)| from));
-            let (_, to) = items(pairs.iter().map(|(_, to)| to));
+        Done::Moved(moved) => {
+            let (what, from) = items(moved.iter().map(|item| &item.from));
+            let (_, to) = items(moved.iter().map(|item| &item.to));
             (format!("Přesunout {what} zpět?\n\nZ: {to}\nDo: {from}"), "Přesunout zpět")
         }
         Done::Copied(copies) => {
-            let (what, directory) = items(copies.iter().map(|(path, _)| path));
+            let (what, directory) = items(copies.iter().map(|item| &item.to));
             (format!("Vrátit kopírování a přesunout {what} do koše?\n\n{directory}"), "Přesunout do koše")
         }
         Done::Trashed(paths, _) => {
@@ -176,29 +185,28 @@ pub(super) fn begin_undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState
 
 fn undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, done: Done) {
     let work: Box<dyn FnOnce() -> Vec<OpError> + Send> = match done {
-        Done::Renamed(BatchRename { server, pairs }) => {
+        Done::Renamed(BatchRename { server, pairs }, since) => {
             let pairs = pairs.into_iter().map(|(old, new)| (new, old)).collect();
-            return run_batch_rename(window, state, None, "Vracím původní jména", BatchRename { server, pairs }, true);
+            return run_batch_rename(window, state, None, "Vracím původní jména", BatchRename { server, pairs }, Some(since));
         }
-        Done::Moved(pairs) => {
+        Done::Moved(moved) => {
             if !try_begin_busy(state) {
                 return;
             }
-            let back = pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+            let back = moved.iter().map(|item| (item.to.clone(), item.from.clone())).collect();
             let start = |line: Line| {
                 drop(ops::start(ops::Work::MoveTo(back), line.events, line.replies, line.cancel, line.paused));
             };
             // What an interrupted return left can be tried again.
             let finished = move |state: &Rc<WindowState>, result: &mut ops::OpResult| {
-                state.history.forget(&result.replaced);
                 if result.outcome == ops::Outcome::Cancelled || !result.errors.is_empty() {
-                    let returned = |path: &PathBuf| result.placed.iter().any(|item| item.from == *path);
-                    state.history.add(Done::Moved(pairs.into_iter().filter(|(_, to)| !returned(to)).collect()));
+                    let returned = |moved: &Placed| result.placed.iter().any(|item| item.from == moved.to);
+                    state.history.add(Done::Moved(moved.into_iter().filter(|item| !returned(item)).collect()));
                 }
             };
             return show_operation(window, state, None, "Přesouvání zpět", start, finished);
         }
-        Done::Copied(copies) => Box::new(move || remove_copies(copies)),
+        Done::Copied(copies) => Box::new(move || remove_copies(copies.into_iter().map(|item| (item.to, item.contents)).collect())),
         Done::Trashed(paths, since) => Box::new(move || trashed::restore_deleted(&paths, since)),
         Done::Created(paths) => Box::new(move || remove_empty(&paths)),
     };
@@ -294,16 +302,14 @@ mod tests {
             let op = Op { kind, sources, dest_dir: root.join("dest") };
             let result = ops::execute(op, |_| true, |_| ops::ConflictAction::Overwrite, &AtomicBool::new(false));
             assert!(result.errors.is_empty(), "{:?}", result.errors);
-            history.forget(&result.replaced);
             history.add_placed(kind, result.placed);
         };
         let left = || {
             let names = |done: &Arc<Done>| match &**done {
-                Done::Moved(pairs) => pairs.iter().map(|(_, to)| wait::name(to)).collect::<Vec<_>>(),
-                Done::Copied(copies) => copies.iter().map(|(path, _)| wait::name(path)).collect(),
+                Done::Moved(items) | Done::Copied(items) => items.iter().map(|item| wait::name(&item.to)).collect::<Vec<_>>(),
                 _ => panic!(),
             };
-            history.list().iter().map(names).collect::<Vec<_>>()
+            history.valid().iter().map(names).collect::<Vec<_>>()
         };
         run(OpKind::Move, &["a/x", "a/y", "a/dir"]);
         assert_eq!(left(), [["x", "y", "dir"]]);
@@ -333,21 +339,63 @@ mod tests {
             let op = Op { kind, sources, dest_dir: root.join(dest) };
             let result = ops::execute(op, |_| true, |_| ops::ConflictAction::Overwrite, &AtomicBool::new(false));
             assert!(result.errors.is_empty(), "{:?}", result.errors);
-            history.forget(&result.replaced);
             history.add_placed(kind, result.placed);
         };
         run(OpKind::Copy, &["a/tree"], "dest");
         fs::remove_dir_all(root.join("dest/tree")).unwrap();
         run(OpKind::Move, &["a/tree", "a/other"], "dest");
         let renamed = vec![(root.join("dest/old"), root.join("dest/tree"))];
-        history.add(Done::Renamed(BatchRename { server: None, pairs: renamed }));
+        history.add(Done::Renamed(BatchRename { server: None, pairs: renamed }, overwritten::now()));
         run(OpKind::Move, &["b/x"], "dest/tree/sub");
         // Returning the directory would take the new file with it.
-        let list = history.list();
-        assert!(matches!(&*list[0], Done::Moved(pairs) if pairs.len() == 1 && pairs[0].1 == root.join("dest/other")));
+        let list = history.valid();
+        assert!(matches!(&*list[0], Done::Moved(items) if items.len() == 1 && items[0].to == root.join("dest/other")));
         // With another name it stays where the user has put it.
-        assert!(matches!(&*list[1], Done::Renamed(batch) if batch.pairs.len() == 1));
+        assert!(matches!(&*list[1], Done::Renamed(batch, _) if batch.pairs.len() == 1));
         assert_eq!(list.len(), 2);
+    }
+
+    /// A long operation puts an item to its place and another one replaces it, before either of
+    /// them ends.
+    #[test]
+    fn items_replaced_by_an_overlapping_operation_are_not_undone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        for name in ["a", "b", "dest"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        for name in ["a/x", "a/y", "b/x", "b/z"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let op = |names: &[&str]| {
+            let sources = names.iter().map(|name| root.join(name)).collect();
+            Op { kind: OpKind::Move, sources, dest_dir: root.join("dest") }
+        };
+        let no = AtomicBool::new(false);
+        let history = History::default();
+        let mut inner = None;
+        let events = |_| {
+            if inner.is_none() && root.join("dest/x").exists() {
+                let placed = ops::execute(op(&["b/x", "b/z"]), |_| true, |_| ops::ConflictAction::Overwrite, &no).placed;
+                inner = Some(placed);
+            }
+            true
+        };
+        let outer = ops::execute(op(&["a/x", "a/y"]), events, |_| panic!("nothing is there"), &no);
+        assert_eq!(fs::read_to_string(root.join("dest/x")).unwrap(), "b/x");
+        history.add_placed(OpKind::Move, outer.placed);
+        let names = |done: &Done| match done {
+            Done::Moved(items) => items.iter().map(|item| wait::name(&item.to)).collect::<Vec<_>>(),
+            _ => panic!(),
+        };
+        let shown = history.last().unwrap();
+        assert_eq!(names(&shown), ["y"]);
+        history.add_placed(OpKind::Move, inner.unwrap());
+        assert_eq!(names(&history.last().unwrap()), ["z"]);
+        // It is replaced while the question is shown and what replaces it still runs.
+        overwritten::note(&root.join("dest/y"));
+        assert!(history.take(shown).is_none());
+        assert_eq!(history.valid().len(), 1);
     }
 
     #[test]
@@ -357,7 +405,7 @@ mod tests {
         assert_eq!(text.lines().next(), Some("Obnovit z koše „x.txt“?"));
         let (text, _) = question(&Done::Trashed(paths(&["b/x", "b/y", "c/x"]), 0));
         assert_eq!(text.replace('\\', "/"), "Obnovit z koše 3 položky?\n\n/a/b a další složky (1)");
-        let moved = paths(&["x", "y"]).into_iter().map(|path| (path, PathBuf::from("/b/x"))).collect();
+        let moved = paths(&["x", "y"]).into_iter().map(|from| Placed { from, to: "/b/x".into(), contents: Contents::default(), since: overwritten::now() }).collect();
         assert_eq!(question(&Done::Moved(moved)).0.replace('\\', "/"), "Přesunout 2 položky zpět?\n\nZ: /b\nDo: /a");
         let created = question(&Done::Created(paths(&["n/deep", "n"]))).0;
         assert!(created.starts_with("Zrušit nově vytvořenou položku „n“?"), "{created}");

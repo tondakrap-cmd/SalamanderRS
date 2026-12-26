@@ -770,7 +770,7 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
         run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
                 .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))?;
-            history.add(Done::Renamed(BatchRename { server: Some(id), pairs: vec![pair] }));
+            history.add(Done::renamed(BatchRename { server: Some(id), pairs: vec![pair] }, crate::overwritten::now()));
             Ok(())
         }, |_| {});
     });

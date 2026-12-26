@@ -1,6 +1,7 @@
 //! Undoing the last operations (Ctrl+Z).
 
 use super::*;
+use crate::arrived::path_key;
 use crate::copied::Contents;
 use crate::model::count_items;
 use crate::trashed;
@@ -60,17 +61,21 @@ impl History {
     }
 
     /// An operation has replaced what is at these paths, see [`ops::OpResult::replaced`]. Undoing
-    /// an earlier one would return something else than it had put there.
+    /// an earlier one would return something else than it had put there. That holds for whole
+    /// directories as well when only a part of them was replaced, except that a new name of
+    /// a directory changes nothing about what is in it.
     pub fn forget(&self, replaced: &HashSet<String>) {
         if replaced.is_empty() {
             return;
         }
-        let stays = |path: &PathBuf| !replaced.contains(&crate::arrived::path_key(path));
+        let touched: HashSet<&Path> = replaced.iter().flat_map(|path| Path::new(path).ancestors()).collect();
+        let stays = |path: &PathBuf| !touched.contains(Path::new(&path_key(path)));
+        let keeps_name = |path: &PathBuf| !replaced.contains(&path_key(path));
         let mut list = self.list();
         for done in list.iter_mut() {
             let left = match &**done {
-                Done::Renamed(BatchRename { server: None, pairs }) if !pairs.iter().all(|(_, new)| stays(new)) => {
-                    let pairs = pairs.iter().filter(|(_, new)| stays(new)).cloned().collect();
+                Done::Renamed(BatchRename { server: None, pairs }) if !pairs.iter().all(|(_, new)| keeps_name(new)) => {
+                    let pairs = pairs.iter().filter(|(_, new)| keeps_name(new)).cloned().collect();
                     Done::Renamed(BatchRename { server: None, pairs })
                 }
                 Done::Moved(pairs) if !pairs.iter().all(|(_, to)| stays(to)) => {
@@ -310,6 +315,39 @@ mod tests {
         run(OpKind::Copy, &["c/z"]);
         run(OpKind::Copy, &["c/z"]);
         assert_eq!(left(), [["y"]]);
+    }
+
+    #[test]
+    fn directories_with_a_replaced_file_are_not_undone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        for name in ["a/tree/sub", "a/other", "b", "dest"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["a/tree/sub/x", "a/other/x", "b/x"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let history = History::default();
+        let run = |kind, sources: &[&str], dest: &str| {
+            let sources = sources.iter().map(|name| root.join(name)).collect();
+            let op = Op { kind, sources, dest_dir: root.join(dest) };
+            let result = ops::execute(op, |_| true, |_| ops::ConflictAction::Overwrite, &AtomicBool::new(false));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            history.forget(&result.replaced);
+            history.add_placed(kind, result.placed);
+        };
+        run(OpKind::Copy, &["a/tree"], "dest");
+        fs::remove_dir_all(root.join("dest/tree")).unwrap();
+        run(OpKind::Move, &["a/tree", "a/other"], "dest");
+        let renamed = vec![(root.join("dest/old"), root.join("dest/tree"))];
+        history.add(Done::Renamed(BatchRename { server: None, pairs: renamed }));
+        run(OpKind::Move, &["b/x"], "dest/tree/sub");
+        // Returning the directory would take the new file with it.
+        let list = history.list();
+        assert!(matches!(&*list[0], Done::Moved(pairs) if pairs.len() == 1 && pairs[0].1 == root.join("dest/other")));
+        // With another name it stays where the user has put it.
+        assert!(matches!(&*list[1], Done::Renamed(batch) if batch.pairs.len() == 1));
+        assert_eq!(list.len(), 2);
     }
 
     #[test]

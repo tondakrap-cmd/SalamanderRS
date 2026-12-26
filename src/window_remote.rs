@@ -148,7 +148,14 @@ fn vault_has(id: &str) -> bool {
         .is_some_and(|vault| vault.contains(id))
 }
 
-fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server: &Server, secret: Secret) {
+/// Stores a password, perhaps only after the vault is unlocked, and then runs `stored`.
+fn vault_store(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    server: &Server,
+    secret: Secret,
+    stored: impl FnOnce() + 'static,
+) {
     let id = server.id.clone();
     let label = server.label();
     ensure_vault(
@@ -164,6 +171,7 @@ fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server:
             match result {
                 Ok(()) => {
                     log::log(&label, "VAULT", "heslo uloženo do trezoru");
+                    stored();
                     state.flash("Heslo uloženo do šifrovaného trezoru");
                 }
                 Err(error) => show_error(window, &error),
@@ -353,7 +361,12 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     sql::conn::get_for(server);
                 }
                 if let (Some(password), Some(state), Some(window)) = (password, saved_state.upgrade(), saved_window.upgrade()) {
-                    vault_store(&window, &state, server, password);
+                    let id = server.id.clone();
+                    vault_store(&window, &state, server, password, move || {
+                        if let Some(connection) = remote::conn::get(&id) {
+                            connection.password_changed();
+                        }
+                    });
                 }
             }),
             deleted: Box::new(|server| {
@@ -535,7 +548,7 @@ fn start_connection(
                             let _ = servers::save(&file, &list);
                         }
                     }
-                    vault_store(&window, &state, &saved, password);
+                    vault_store(&window, &state, &saved, password, || {});
                 }
             }
             Err(_) if cancel.load(Ordering::Relaxed) => state.flash("Připojení zrušeno"),

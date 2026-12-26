@@ -25,6 +25,9 @@ pub struct Connection {
     askpass: AskpassServer,
     browse: Mutex<Option<Sftp>>,
     sessions: Mutex<Sessions>,
+    remembered: Arc<RememberedAnswers>,
+    /// The user has stored a new password since.
+    has_old_password: AtomicBool,
 }
 
 /// Sessions of a connection, also those that belong to running operations.
@@ -49,7 +52,9 @@ pub fn get(id: &str) -> Option<Arc<Connection>> {
 /// The connection when it was made with these settings. One with other settings stays connected:
 /// closing it interrupts running operations, so the user has to agree first (see [`forget`]).
 pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
-    get(&server.id).filter(|connection| server.connects_like(&connection.server))
+    get(&server.id).filter(|connection| {
+        server.connects_like(&connection.server) && !connection.has_old_password.load(Ordering::Relaxed)
+    })
 }
 
 /// Disconnects without waiting for the server.
@@ -97,6 +102,10 @@ struct RememberedAnswers {
 }
 
 impl RememberedAnswers {
+    fn new(handler: PromptHandler, enabled: bool) -> Arc<RememberedAnswers> {
+        Arc::new(RememberedAnswers { handler, answers: Mutex::default(), connected: AtomicBool::new(false), enabled })
+    }
+
     fn answer(&self, kind: PromptKind, prompt: &str) -> Option<Secret> {
         if !self.enabled || !matches!(kind, PromptKind::Password | PromptKind::Passphrase) {
             return (self.handler)(kind, prompt);
@@ -218,12 +227,7 @@ impl Connection {
         server.validate()?;
         let label = server.label();
         let dir = askpass::runtime_dir().map_err(|error| format!("Nelze vytvořit runtime adresář: {error}"))?;
-        let remembered = Arc::new(RememberedAnswers {
-            handler,
-            answers: Mutex::default(),
-            connected: AtomicBool::new(false),
-            enabled: cfg!(windows),
-        });
+        let remembered = RememberedAnswers::new(handler, cfg!(windows));
         let answering = Arc::clone(&remembered);
         let askpass = AskpassServer::start(Box::new(move |kind, prompt| answering.answer(kind, prompt))).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
         // Never shared with an older connection to a server with the same id: ssh would go on
@@ -254,12 +258,21 @@ impl Connection {
             askpass,
             browse: Mutex::new(Some(sftp)),
             sessions,
+            remembered,
+            has_old_password: AtomicBool::new(false),
         });
         registry()
             .lock()
             .unwrap()
             .insert(connection.server.id.clone(), Arc::clone(&connection));
         Ok(connection)
+    }
+
+    /// The user has stored a new password: the next choice of the server logs in anew, and until
+    /// then a transfer asks rather than offers the old one again and again.
+    pub fn password_changed(&self) {
+        self.has_old_password.store(true, Ordering::Relaxed);
+        self.remembered.answers.lock().unwrap().clear();
     }
 
     pub fn label(&self) -> String {
@@ -407,6 +420,10 @@ pub mod tests {
 
     /// Registered like a real connection, but without ssh.
     pub fn registered(server: &Server, session: Option<Sftp>) -> Arc<Connection> {
+        with_answers(server, session, RememberedAnswers::new(Box::new(|_, _| None), true))
+    }
+
+    fn with_answers(server: &Server, session: Option<Sftp>, remembered: Arc<RememberedAnswers>) -> Arc<Connection> {
         let sessions = Mutex::new(Sessions { open: session.iter().map(Sftp::killer).collect(), closed: false });
         let connection = Arc::new(Connection {
             server: server.clone(),
@@ -415,6 +432,8 @@ pub mod tests {
             askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
             browse: Mutex::new(session),
             sessions,
+            remembered,
+            has_old_password: AtomicBool::new(false),
         });
         registry().lock().unwrap().insert(server.id.clone(), Arc::clone(&connection));
         connection
@@ -445,6 +464,25 @@ pub mod tests {
         assert_eq!(closed.track(late).err().unwrap(), CLOSED);
         assert!(other.stat(Path::new("/")).is_ok());
         kept.disconnect();
+    }
+
+    #[test]
+    fn new_password_needs_another_connection() {
+        let server = Server { host: "a.invalid".to_owned(), save_password: true, ..Server::new() };
+        let answers = Mutex::new(vec!["new", "old"]);
+        let handler = move |_, _: &str| answers.lock().unwrap().pop().map(Secret::from_str);
+        let remembered = RememberedAnswers::new(Box::new(handler), true);
+        let connection = with_answers(&server, None, remembered);
+        let answer = || connection.remembered.answer(PromptKind::Password, "password:").unwrap().as_bytes().to_vec();
+        assert_eq!(answer(), b"old");
+        connection.remembered.connected.store(true, Ordering::Relaxed);
+        assert_eq!(answer(), b"old");
+        assert!(get_for(&Server { save_password: false, ..server.clone() }).is_some());
+
+        connection.password_changed();
+        assert_eq!(answer(), b"new");
+        assert!(get_for(&server).is_none() && get(&server.id).is_some());
+        connection.disconnect();
     }
 
     #[test]

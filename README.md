@@ -357,7 +357,7 @@ Skript potřebuje `rpmbuild` a statickou `libsodium.a` (Ubuntu: `libsodium-dev`,
 `SODIUM_STATIC_DIR`). libsodium je přilinkovaná staticky, takže balíček vyžaduje jen
 balíčky z BaseOS a AppStream (`gtk4` ≥ 4.12, `libarchive`, `openssh-clients`), EPEL není
 potřeba. Binárka sestavená na Ubuntu 24.04 běží i s glibc 2.34 z AlmaLinuxu 9 (novější
-symboly používá Rust jen jako volitelné).
+symboly používá Rust jen jako volitelné) a skript to po sestavení zkontroluje.
 
 Nastavení (okno Nástroje → Nastavení…, poslední adresáře, velikost okna, sloupce,
 rychlé složky, filtr) se ukládá

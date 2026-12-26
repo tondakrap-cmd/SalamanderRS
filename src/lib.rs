@@ -100,6 +100,10 @@ mod sheet_format;
 #[cfg(feature = "gui")]
 mod sodium;
 #[cfg(feature = "gui")]
+mod sql;
+#[cfg(feature = "gui")]
+mod sql_ui;
+#[cfg(feature = "gui")]
 mod sync;
 #[cfg(feature = "gui")]
 mod sync_ui;

@@ -108,6 +108,12 @@ pub fn group_id(name: &str) -> Option<u32> {
     })
 }
 
+/// Creates a directory that only the user can enter.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
 pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }

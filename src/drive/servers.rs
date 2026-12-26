@@ -245,6 +245,7 @@ impl Servers {
         let remote: Arc<dyn ServerDrive> = match protocol {
             Protocol::Sftp => Arc::new(sftp::Remote::new(servers, server)),
             Protocol::Smb => Arc::new(smb::Remote::new(servers, server)),
+            Protocol::MySql => return other("Databáze umí otevřít jen verze pro počítač."),
         };
         state.remotes.push(Arc::clone(&remote));
         Ok(remote)

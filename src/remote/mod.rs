@@ -169,6 +169,7 @@ pub fn read_directory(id: &str, dir: &Path, show_hidden: bool) -> io::Result<Dir
             target_is_dir,
             has_acl: false,
             attributes: None,
+            detail: String::new(),
         });
     }
     Ok(DirectoryListing {

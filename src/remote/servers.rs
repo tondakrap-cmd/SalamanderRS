@@ -47,6 +47,8 @@ pub enum Protocol {
     Sftp,
     /// Shared folders; so far only in the Android application.
     Smb,
+    /// Databases of MariaDB or MySQL; only in the desktop application.
+    MySql,
 }
 
 impl Protocol {
@@ -55,17 +57,62 @@ impl Protocol {
         match self {
             Protocol::Sftp => "sftp",
             Protocol::Smb => "smb",
+            Protocol::MySql => "mysql",
         }
     }
 
     pub fn parse(text: &str) -> Protocol {
-        if text == "smb" { Protocol::Smb } else { Protocol::Sftp }
+        match text {
+            "smb" => Protocol::Smb,
+            "mysql" => Protocol::MySql,
+            _ => Protocol::Sftp,
+        }
     }
 
     pub fn port(self) -> u16 {
         match self {
             Protocol::Sftp => 22,
             Protocol::Smb => 445,
+            Protocol::MySql => 3306,
+        }
+    }
+}
+
+/// How the connection to a database is encrypted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tls {
+    /// Whenever the server can do it; its certificate is not verified.
+    Auto,
+    /// Only with a server that has a trusted certificate.
+    Verify,
+    Off,
+}
+
+impl Tls {
+    pub const ALL: [Tls; 3] = [Tls::Auto, Tls::Verify, Tls::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tls::Auto => "Když to server umí",
+            Tls::Verify => "Vždy a ověřit certifikát serveru",
+            Tls::Off => "Nešifrovat",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Tls::Auto => "auto",
+            Tls::Verify => "verify",
+            Tls::Off => "off",
+        }
+    }
+
+    /// What is not understood must not weaken the protection.
+    fn parse(text: &str) -> Tls {
+        match text {
+            "auto" => Tls::Auto,
+            "off" => Tls::Off,
+            _ => Tls::Verify,
         }
     }
 }
@@ -89,6 +136,9 @@ pub struct Server {
     pub share: String,
     /// SMB: domain or workgroup of the user, usually empty.
     pub domain: String,
+    /// Databases: `identity` is then the certificate of the authority, `initial_dir` the
+    /// database to open.
+    pub tls: Tls,
 }
 
 #[cfg(feature = "gui")]
@@ -119,6 +169,7 @@ impl Server {
             save_password: false,
             share: String::new(),
             domain: String::new(),
+            tls: Tls::Auto,
         }
     }
 
@@ -153,8 +204,9 @@ impl Server {
             return Err("Zadejte adresu serveru".to_owned());
         }
         plain(&self.host, "Adresa serveru")?;
-        // Names of accounts on Windows may have spaces and never get to a command line.
-        if self.protocol != Protocol::Smb {
+        // Names of accounts on Windows and in databases may have spaces and never get to a command
+        // line.
+        if !matches!(self.protocol, Protocol::Smb | Protocol::MySql) {
             plain(&self.user, "Uživatelské jméno")?;
         }
         if self.port == 0 {
@@ -163,7 +215,7 @@ impl Server {
         for (value, what) in [
             (self.name.as_str(), "Název"),
             (self.user.as_str(), "Uživatelské jméno"),
-            (self.initial_dir.as_str(), "Počáteční adresář"),
+            (self.initial_dir.as_str(), if self.protocol == Protocol::MySql { "Databáze" } else { "Počáteční adresář" }),
             (self.options.as_str(), "Volby SSH"),
             (self.share.as_str(), "Sdílená složka"),
             (self.domain.as_str(), "Doména"),
@@ -178,6 +230,9 @@ impl Server {
             } else {
                 Ok(())
             };
+        }
+        if self.protocol == Protocol::MySql {
+            return if self.user.is_empty() { Err("Zadejte uživatelské jméno".to_owned()) } else { Ok(()) };
         }
         if self.auth == AuthMethod::Key && self.identity.is_none() {
             return Err("Pro ověření klíčem vyberte soubor se soukromým klíčem".to_owned());
@@ -218,6 +273,7 @@ pub fn parse(text: &str) -> Vec<Server> {
             "protocol" => server.protocol = Protocol::parse(value),
             "share" => server.share = value.to_owned(),
             "domain" => server.domain = value.to_owned(),
+            "tls" => server.tls = Tls::parse(value),
             "name" => server.name = value.to_owned(),
             "host" => server.host = value.to_owned(),
             "port" => server.port = value.parse().unwrap_or(22),
@@ -253,6 +309,9 @@ pub fn serialize(servers: &[Server]) -> String {
         ));
         if server.protocol == Protocol::Smb {
             text.push_str(&format!("protocol=smb\nshare={}\ndomain={}\n", server.share, server.domain));
+        }
+        if server.protocol == Protocol::MySql {
+            text.push_str(&format!("protocol=mysql\ntls={}\n", server.tls.key()));
         }
     }
     text
@@ -297,7 +356,20 @@ mod tests {
         assert!(c.validate().is_ok());
         assert!(Server { protocol: Protocol::Sftp, ..c.clone() }.validate().is_err());
         assert!(Server { user: "a\nshare=b".to_owned(), ..c.clone() }.validate().is_err());
-        let servers = vec![a.clone(), b.clone(), c];
+        let d = Server {
+            protocol: Protocol::MySql,
+            host: "db".to_owned(),
+            port: 3306,
+            user: "zálohy".to_owned(),
+            identity: Some("/etc/ca.pem".into()),
+            initial_dir: "firma".to_owned(),
+            tls: Tls::Verify,
+            ..Server::new()
+        };
+        assert_eq!(d.label(), "zálohy@db");
+        assert!(d.validate().is_ok() && Server { user: String::new(), ..d.clone() }.validate().is_err());
+        assert_eq!(Tls::parse("?"), Tls::Verify);
+        let servers = vec![a.clone(), b.clone(), c, d];
         assert_eq!(parse(&serialize(&servers)), servers);
         assert_eq!(a.label(), "admin@example.com:2222");
         assert_eq!(a.extra_args(), ["-o", "ProxyJump=bastion"]);

@@ -21,11 +21,14 @@ enum Place {
     Archive,
     Server,
     Cloud,
+    Database,
 }
 
 fn place(panel: &Panel) -> Place {
     if panel.cloud().is_some() {
         Place::Cloud
+    } else if panel.sql().is_some() {
+        Place::Database
     } else if panel.is_remote() {
         Place::Server
     } else if panel.archive().is_some() {
@@ -51,6 +54,9 @@ fn items_menu(items: &[FileEntry], place: Place) -> gio::Menu {
         _ => count(items.len(), "označená položka", "označené položky", "označených položek"),
     };
     let one = items.len() == 1;
+    if place == Place::Database {
+        return database_menu(items, &title);
+    }
     let directories = items.iter().filter(|item| item.is_dir_like()).count();
     let mut sections = Vec::new();
     if one {
@@ -119,10 +125,25 @@ fn items_menu(items: &[FileEntry], place: Place) -> gio::Menu {
     menu
 }
 
+/// Databases can only be read.
+fn database_menu(items: &[FileEntry], title: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let one = items.len() == 1;
+    if one {
+        menu.append_section(Some(title), &section(&[("Otevřít", "win.activate-entry", Some("Return"))]));
+    }
+    let copy = [("Zálohovat do druhého panelu…", "win.copy", None), ("Kopírovat cestu jako text", "win.copy-path", Some("<Control><Shift>c"))];
+    menu.append_section((!one).then_some(title), &section(&copy));
+    if one {
+        menu.append_section(None, &section(&[("Vlastnosti…", "win.properties", None)]));
+    }
+    menu
+}
+
 /// The menu for the place outside the items.
 fn directory_menu(place: Place) -> gio::Menu {
     let menu = gio::Menu::new();
-    if place != Place::Archive {
+    if !matches!(place, Place::Archive | Place::Database) {
         menu.append_section(
             None,
             &section(&[("Nová složka…", "win.mkdir", None), ("Nový soubor…", "win.new-file", None)]),

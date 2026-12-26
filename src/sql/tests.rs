@@ -1,0 +1,843 @@
+//! Browsing and backups of real servers. MariaDB is started here when it is installed. Another
+//! server can be tested, too: `SALAMANDER_TEST_DATABASE=address:port:user:password` with a user
+//! that may do anything. The tests touch only databases and accounts that they have created, and
+//! delete them at the end. They fail when there already is a database with a name they need.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+
+use super::backup::{Format, Options};
+use super::*;
+use crate::remote::servers::{Protocol, Tls};
+use crate::sodium::Secret;
+
+const PASSWORD: &str = "tajné;heslo \"#";
+
+struct Database {
+    process: Option<Child>,
+    server: Server,
+    password: String,
+    /// Has encryption with a certificate of its own authority.
+    authority: Option<PathBuf>,
+    // The last one, so that the server has ended before.
+    temp: tempfile::TempDir,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if let Some(process) = &mut self.process {
+            let _ = Command::new("kill").arg(process.id().to_string()).status();
+            let _ = process.wait();
+        }
+    }
+}
+
+fn quiet(command: &mut Command) -> bool {
+    let command = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.status().is_ok_and(|status| status.success())
+}
+
+/// An authority and a certificate for 127.0.0.1 signed by it.
+fn certificates(directory: &Path) -> bool {
+    let openssl = |arguments: &str| quiet(Command::new("openssl").args(arguments.split(' ')).current_dir(directory));
+    fs::write(directory.join("ext"), "subjectAltName=IP:127.0.0.1\n").unwrap();
+    openssl("req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=authority")
+        && openssl("req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj /CN=server")
+        && openssl("x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.pem")
+}
+
+impl Database {
+    fn server(port: u16, user: &str) -> Server {
+        Server { protocol: Protocol::MySql, host: "127.0.0.1".into(), port, user: user.into(), ..Server::new() }
+    }
+
+    /// `None` where MariaDB is not installed.
+    fn start(encrypted: bool) -> Option<Database> {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mut install = Command::new("mariadb-install-db");
+        install.args(["--no-defaults", "--auth-root-authentication-method=normal", "--skip-test-db"]).arg(format!("--datadir={}", data.display()));
+        let is_root = Command::new("id").arg("-u").output().is_ok_and(|output| output.stdout == b"0\n");
+        if is_root {
+            install.arg("--user=root");
+        }
+        if !quiet(&mut install) {
+            eprintln!("MariaDB not available, skipping");
+            return None;
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let init = temp.path().join("init.sql");
+        // The server would not read other letters here in UTF-8.
+        fs::write(&init, "CREATE USER 'tester'@'%' IDENTIFIED BY 'first';\nGRANT ALL ON *.* TO 'tester'@'%' WITH GRANT OPTION;\n").unwrap();
+        let mut command = Command::new("mariadbd");
+        command.args(["--no-defaults", "--bind-address=127.0.0.1", "--skip-name-resolve", "--character-set-server=utf8mb4"]);
+        command.arg(format!("--port={port}")).arg(format!("--datadir={}", data.display()));
+        command.arg(format!("--socket={}", temp.path().join("s").display())).arg(format!("--init-file={}", init.display()));
+        if is_root {
+            command.arg("--user=root");
+        }
+        if encrypted {
+            assert!(certificates(temp.path()), "openssl has failed");
+            for (option, file) in [("ssl-ca", "ca.pem"), ("ssl-cert", "server.pem"), ("ssl-key", "server.key")] {
+                command.arg(format!("--{option}={}", temp.path().join(file).display()));
+            }
+        }
+        let process = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let authority = encrypted.then(|| temp.path().join("ca.pem"));
+        let mut database = Database { process: Some(process), server: Database::server(port, "tester"), password: "first".into(), authority, temp };
+        for _ in 0..300 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                database.admin().query_drop(format!("ALTER USER 'tester'@'%' IDENTIFIED BY '{PASSWORD}'")).unwrap();
+                database.password = PASSWORD.into();
+                return Some(database);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("MariaDB has not started");
+    }
+
+    /// The server from the environment.
+    fn given() -> Option<Database> {
+        let text = std::env::var("SALAMANDER_TEST_DATABASE").ok()?;
+        let parts: Vec<&str> = text.splitn(4, ':').collect();
+        let [host, port, user, password] = parts[..] else { panic!("address:port:user:password") };
+        let server = Server { host: host.into(), ..Database::server(port.parse().unwrap(), user) };
+        Some(Database { process: None, server, password: password.into(), authority: None, temp: tempfile::tempdir().unwrap() })
+    }
+
+    fn connect(&self, tls: Tls, identity: Option<&Path>) -> Result<Connected, String> {
+        let password = self.password.clone();
+        let server = Server { id: Server::new().id, tls, identity: identity.map(Path::to_owned), ..self.server.clone() };
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))))
+    }
+
+    /// A session that can change data.
+    fn admin(&self) -> mysql::Conn {
+        let open = |tls| {
+            let options = mysql::OptsBuilder::new().ip_or_hostname(Some(self.server.host.as_str())).tcp_port(self.server.port);
+            let options = options.prefer_socket(false).user(Some(self.server.user.as_str())).pass(Some(self.password.as_str()));
+            mysql::Conn::new(options.ssl_opts(tls))
+        };
+        match open(Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true))) {
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => open(None).unwrap(),
+            result => result.unwrap(),
+        }
+    }
+
+    fn fill(&self) {
+        let mut session = self.admin();
+        for statement in SEED {
+            session.query_drop(statement).unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+    }
+
+    /// Restores files of a backup into `sal_kopie` like a person would.
+    fn restore(&self, program: &Path, files: &[PathBuf]) {
+        let client = client(program);
+        for file in files {
+            let mut command = Command::new(&client);
+            command.args(["--no-defaults", "--comments", "--protocol=tcp", "--default-character-set=utf8mb4", "-h", &self.server.host, "-u", &self.server.user]);
+            command.arg(format!("--port={}", self.server.port)).arg("sal_kopie").env("MYSQL_PWD", &self.password);
+            let output = command.stdin(fs::File::open(file).unwrap()).output().unwrap();
+            assert!(output.status.success(), "{}: {}", file.display(), String::from_utf8_lossy(&output.stderr));
+        }
+    }
+}
+
+/// The client next to the program for backups.
+fn client(program: &Path) -> PathBuf {
+    let paths = ["mariadb", "mysql"].map(|name| program.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX)));
+    paths.iter().find(|path| path.is_file()).unwrap_or_else(|| panic!("no client: {paths:?}")).clone()
+}
+
+#[test]
+fn client_is_found_next_to_the_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name: &str| temp.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::write(path("mysql"), "").unwrap();
+    assert_eq!(client(&path("mysqldump")), path("mysql"));
+    fs::write(path("mariadb"), "").unwrap();
+    assert_eq!(client(&path("mariadb-dump")), path("mariadb"));
+}
+
+/// A way to the server that can fail on the way.
+struct Relay {
+    port: u16,
+    fault: std::sync::Arc<std::sync::Mutex<Fault>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The server does not understand the request for a read-only session.
+    ReadOnly,
+    /// The next connection ends after the first answer of the client.
+    CutOnce,
+}
+
+impl Relay {
+    fn to(server: &Server) -> Relay {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = Relay { port: listener.local_addr().unwrap().port(), fault: std::sync::Arc::new(std::sync::Mutex::new(Fault::None)) };
+        let (address, fault) = ((server.host.clone(), server.port), std::sync::Arc::clone(&relay.fault));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (mut client, mut server) = (client.unwrap(), std::net::TcpStream::connect((address.0.as_str(), address.1)).unwrap());
+                let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+                let fault = std::sync::Arc::clone(&fault);
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    while let Ok(size @ 1..) = client.read(&mut buffer) {
+                        let mut fault = fault.lock().unwrap();
+                        if *fault == Fault::CutOnce {
+                            *fault = Fault::None;
+                            break;
+                        }
+                        let text = b"TRANSACTION READ ONLY";
+                        if let Some(start) = buffer[..size].windows(text.len()).position(|part| part == text).filter(|_| *fault == Fault::ReadOnly) {
+                            buffer[start + text.len() - 1] = b'X';
+                        }
+                        drop(fault);
+                        if server.write_all(&buffer[..size]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = server.shutdown(std::net::Shutdown::Both);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        relay
+    }
+
+    fn set(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = fault;
+    }
+}
+
+/// Databases of the test alone, which end with it even when the test fails.
+struct Created<'a> {
+    database: &'a Database,
+    names: Vec<String>,
+}
+
+impl Created<'_> {
+    fn new<'a>(database: &'a Database, names: &[&str]) -> Created<'a> {
+        let mut created = Created { database, names: Vec::new() };
+        let mut admin = database.admin();
+        for name in names {
+            // Fails when there is one of somebody else.
+            admin.query_drop(format!("CREATE DATABASE {name} CHARACTER SET utf8mb4")).unwrap();
+            created.names.push((*name).to_owned());
+        }
+        created
+    }
+}
+
+impl Drop for Created<'_> {
+    fn drop(&mut self) {
+        let mut admin = self.database.admin();
+        for name in &self.names {
+            let _ = admin.query_drop(format!("DROP DATABASE {name}"));
+        }
+    }
+}
+
+/// An account of the test alone, which ends with it even when the test fails.
+struct Account<'a> {
+    database: &'a Database,
+    name: String,
+    password: String,
+}
+
+impl Account<'_> {
+    /// Has only `rights` to `sal_firma`. Its name also has what is special in the options of programs.
+    fn with<'a>(database: &'a Database, rights: &str) -> Account<'a> {
+        // Alone, the underscore usually means any letter.
+        let mode = database.admin().query_first::<(String, String), _>("SHOW GLOBAL VARIABLES LIKE 'partial_revokes'").unwrap();
+        let is_literal = mode.is_some_and(|(_, value)| value == "ON");
+        Account::granted(database, &[(rights, if is_literal { "sal_firma" } else { "sal\\_firma" })])
+    }
+
+    /// With rights to databases like the patterns.
+    fn granted<'a>(database: &'a Database, grants: &[(&str, &str)]) -> Account<'a> {
+        let random = crate::sodium::random_hex;
+        let account = Account { database, name: format!("sal \"#\\{}", random(8)), password: random(16) };
+        let mut admin = database.admin();
+        // Fails when there is such an account; then nothing is dropped, because it is not ours.
+        if let Err(error) = admin.query_drop(format!("CREATE USER {} IDENTIFIED BY '{}'", account.quoted(), account.password)) {
+            std::mem::forget(account);
+            panic!("{error}");
+        }
+        for (rights, pattern) in grants {
+            admin.query_drop(format!("GRANT {rights} ON `{pattern}`.* TO {}", account.quoted())).unwrap();
+        }
+        account
+    }
+
+    fn connect(&self) -> Connected {
+        let password = self.password.clone();
+        let server = Server { id: Server::new().id, user: self.name.clone(), ..self.database.server.clone() };
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password)))).unwrap()
+    }
+
+    fn quoted(&self) -> String {
+        format!("'{}'@'%'", self.name.replace('\\', "\\\\"))
+    }
+}
+
+impl Drop for Account<'_> {
+    fn drop(&mut self) {
+        let _ = self.database.admin().query_drop(format!("DROP USER {}", self.quoted()));
+    }
+}
+
+const SEED: [&str; 15] = [
+    "USE sal_firma",
+    "CREATE TABLE zakaznici (id INT PRIMARY KEY AUTO_INCREMENT, jmeno VARCHAR(80), poznamka TEXT, sleva DECIMAL(8,2), \
+     od DATE, logo BLOB, aktivni BIT(1), misto POINT) COMMENT='Zákazníci firmy'",
+    "INSERT INTO zakaznici VALUES (1, 'Žluťoučký kůň', 'první\nřádek; \"uvozovky\"', 12.50, '2024-01-31', x'00ff10', b'1', ST_GeomFromText('POINT(1 2)')), \
+     (2, '', NULL, NULL, NULL, NULL, b'0', NULL), \
+     (3, 'x', '\n--\n-- Table structure for table `objednavky`\n--\n', -3, '2000-01-01', 'text', NULL, NULL)",
+    "CREATE TABLE objednavky (id INT PRIMARY KEY, zakaznik INT NOT NULL, castka DECIMAL(10,2), KEY(zakaznik), \
+     CONSTRAINT f FOREIGN KEY (zakaznik) REFERENCES zakaznici(id))",
+    "INSERT INTO objednavky VALUES (1, 1, 100.10), (2, 1, 20), (3, 3, 0.5)",
+    "CREATE TABLE `divná/tabulka%?.x` (`a``b` INT)",
+    "INSERT INTO `divná/tabulka%?.x` VALUES (7)",
+    "CREATE TABLE `..` (a INT)",
+    "CREATE TABLE prazdna (a INT)",
+    "CREATE VIEW prehled AS SELECT z.jmeno, SUM(o.castka) AS celkem FROM zakaznici z JOIN objednavky o ON o.zakaznik = z.id GROUP BY z.jmeno",
+    // Its name comes before the view it needs.
+    "CREATE VIEW a_prehled AS SELECT * FROM prehled",
+    "CREATE TRIGGER obj_bi BEFORE INSERT ON objednavky FOR EACH ROW BEGIN\n\
+     -- Table structure for table `zakaznici`\nSET NEW.castka = COALESCE(NEW.castka, 0); END",
+    "CREATE PROCEDURE soucet(IN kdo INT) BEGIN SELECT SUM(castka) FROM objednavky WHERE zakaznik = kdo; END",
+    "CREATE FUNCTION dvakrat(x INT) RETURNS INT DETERMINISTIC RETURN x * 2",
+    "CREATE EVENT uklid ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' DO DELETE FROM prazdna",
+];
+const TABLES: [&str; 5] = ["%2E%2E.sql", "divná%2Ftabulka%25%3F.x.sql", "objednavky.sql", "prazdna.sql", "zakaznici.sql"];
+
+/// Without times and names of databases, which differ.
+fn files(directory: &Path) -> BTreeMap<String, String> {
+    let content = |path: &Path| {
+        let text = fs::read_to_string(path).unwrap();
+        let lines = text.lines().filter(|line| !line.starts_with("-- Host:") && !line.starts_with("-- Dump completed"));
+        lines.collect::<Vec<_>>().join("\n").replace("sal_kopie", "sal_firma")
+    };
+    let entries = fs::read_dir(directory).unwrap().map(|entry| entry.unwrap());
+    entries.map(|entry| (entry.file_name().into_string().unwrap(), content(&entry.path()))).collect()
+}
+
+fn check(database: &Database) {
+    let _created = Created::new(database, &["sal_firma", "sal_kopie", "sal1firma"]);
+    database.fill();
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let root = Place::root(&connection.server.id);
+    let firma = root.join("sal_firma");
+    let options = |dest: &Path, format: Format, overwrite: bool| Options { dest: dest.to_owned(), format, overwrite, program: None };
+    let run = |places: &[Place], options: &Options| backup::run(&connection, places, options, &AtomicBool::new(false), &mut |_| {});
+
+    // Browsing.
+    let listing = read_directory(&root).unwrap();
+    assert!(listing.entries.iter().any(|entry| entry.path == firma.path() && entry.is_dir_like()));
+    let listing = read_directory(&firma).unwrap();
+    let mut names: Vec<(&str, &str)> = listing.entries.iter().map(|entry| (entry.name.to_str().unwrap(), entry.detail.as_str())).collect();
+    names.sort_unstable();
+    assert_eq!(names.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["..", "a_prehled", "divná/tabulka%?.x", "objednavky", "prazdna", "prehled", "zakaznici"]);
+    assert_eq!(names[5].1, VIEW);
+    assert!(read_directory(&root.join("SAL_FIRMA_neni")).is_err());
+    let limit = document::Limit { rows: 2, text: 100_000 };
+    let table = read_table(&firma.join("zakaznici"), limit).unwrap();
+    assert!(table.truncated || table.status.contains("pokračuje"), "{}", table.status);
+    assert!(table.text.contains("Žluťoučký kůň") && table.text.contains("0x00FF10") && table.text.contains("POINT(1 2)") && table.text.contains("NULL"), "{}", table.text);
+    assert!(read_table(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
+    assert!(read_table(&firma.join("a_prehled"), limit).unwrap().text.contains("120.10"));
+    assert!(read_table(&firma.join("neni"), limit).is_err());
+    assert!(describe(&firma.join("zakaznici")).unwrap().contains("Zákazníci firmy"));
+    assert!(describe(&firma).unwrap().contains("Tabulek: 5, pohledů: 2"));
+    // Spaces count, too, so the text is cut before all the rows that were read.
+    let table = read_table(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
+    let shown = table.text.matches('\n').count() - 2;
+    assert!(table.truncated && shown < 3 && table.status.starts_with(&format!("prvních {shown} řádků")), "{}\n{}", table.status, table.text);
+    // The server itself refuses changes.
+    assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
+
+    // A backup of the whole database, its restoring and another backup, which must be the same.
+    let temp = database.temp.path();
+    let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, false));
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(fs::read_dir(temp.join("a")).unwrap().count(), 1);
+    let first = files(&temp.join("a/sal_firma"));
+    let others = ["_0_databaze.sql", "_1_procedury.sql", "_2_pohledy.sql", "_3_triggery.sql", "_4_udalosti.sql"];
+    let mut expected: Vec<&str> = TABLES.iter().chain(&others).copied().collect();
+    expected.sort_unstable();
+    assert_eq!(first.keys().collect::<Vec<_>>(), expected);
+    assert_eq!(result.done, 10);
+    let program = dump::find(None, connection.is_mariadb).unwrap();
+    // The first file would switch to the original database.
+    let order: Vec<PathBuf> = TABLES.iter().chain(&others[1..]).map(|name| temp.join("a/sal_firma").join(name)).collect();
+    database.restore(&program.path, &order);
+    let result = run(&[root.join("sal_kopie")], &options(&temp.join("a"), Format::Sql, false));
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    for (name, content) in files(&temp.join("a/sal_kopie")) {
+        assert!(content == first[&name], "{name}: {content}\n---- instead of ----\n{}", first[&name]);
+    }
+    let rows = |database: &str| connection.browse(|session| rows(session, &format!("SELECT * FROM {database}.a_prehled ORDER BY 1"))).unwrap();
+    assert_eq!(rows("sal_kopie"), rows("sal_firma"));
+
+    // What is there, stays, unless it is to be overwritten.
+    let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, false));
+    assert!(result.done == 0 && result.errors.len() == 1);
+    let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, true));
+    assert!(result.done == 10 && result.errors.is_empty());
+    let result = run(&[root.join("information_schema")], &options(&temp.join("a"), Format::Sql, false));
+    assert!(result.errors.len() == 1 && result.done == 0);
+
+    // When a part could not be read, the earlier backup stays whole, although the data are newer.
+    let mut admin = database.admin();
+    admin.query_drop("INSERT INTO sal_firma.prazdna VALUES (5)").unwrap();
+    let raw = |directory: &str| -> BTreeMap<PathBuf, Vec<u8>> {
+        let paths = fs::read_dir(temp.join(directory)).unwrap().map(|entry| entry.unwrap().path());
+        paths.map(|path| (path.clone(), fs::read(&path).unwrap())).collect()
+    };
+    #[cfg(unix)]
+    for part in ["--force", "--routines", "--triggers", "--events", "--opt"] {
+        use std::os::unix::fs::PermissionsExt;
+        let before = raw("a/sal_firma");
+        let broken = temp.join("broken");
+        // The last one stands for the tables.
+        let condition = if part == "--opt" { "*--no-data*|*--force*|*--version*) ;; *)".to_owned() } else { format!("*{part}*)") };
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in {condition} echo '-- cut'; echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n",
+            program.path.display()
+        );
+        fs::write(&broken, script).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options { program: Some(broken), ..options(&temp.join("a"), Format::Sql, true) };
+        let result = run(std::slice::from_ref(&firma), &options);
+        assert!(result.done == 0 && result.errors[0].error.contains("lost"), "{part}: {result:?}");
+        assert!(raw("a/sal_firma") == before, "{part}");
+        assert_eq!(fs::read_dir(temp.join("a")).unwrap().count(), 2);
+    }
+    // Neither when its list of files is damaged.
+    let list = temp.join("a/sal_firma/_0_databaze.sql");
+    let whole = fs::read(&list).unwrap();
+    let text = String::from_utf8(whole.clone()).unwrap();
+    // Without its end, or also without the last file.
+    let cuts = [text.rfind("-- ").unwrap(), text.rfind("--   ").unwrap()];
+    for cut in cuts {
+        fs::write(&list, &text[..cut]).unwrap();
+        let before = raw("a/sal_firma");
+        let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, true));
+        assert!(result.done == 0 && result.errors[0].error.contains("poškozený") && raw("a/sal_firma") == before, "{result:?}");
+    }
+    fs::write(&list, whole).unwrap();
+    admin.query_drop("DELETE FROM sal_firma.prazdna").unwrap();
+
+    // Chosen tables.
+    let chosen = [firma.join("objednavky"), firma.join("prehled"), firma.join("..")];
+    let result = run(&chosen, &options(&temp.join("b"), Format::Sql, false));
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let found = files(&temp.join("b"));
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["%2E%2E.sql", "objednavky.sql", "objednavky.triggery.sql", "prehled.sql"]);
+    assert_eq!(found["objednavky.sql"], first["objednavky.sql"]);
+    // Triggers of an older table must not stay next to a new one.
+    fs::write(temp.join("b/prazdna.triggery.sql"), "old").unwrap();
+    let before = raw("b");
+    let result = run(&[firma.join("prazdna")], &options(&temp.join("b"), Format::Sql, true));
+    assert!(result.done == 0 && result.errors[0].error.contains("prazdna.triggery.sql") && raw("b") == before, "{result:?}");
+    let result = run(&chosen, &options(&temp.join("b"), Format::Sql, true));
+    assert!(result.done == 4 && result.errors.is_empty(), "{result:?}");
+    // Neither a new table next to an old view or old triggers, not even when it had none before.
+    #[cfg(unix)]
+    for part in ["sal_firma prehled", "--triggers"] {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = temp.join("h");
+        let chosen = [firma.join("objednavky"), firma.join("prehled")];
+        let _ = fs::remove_dir_all(&dest);
+        assert!(run(&chosen, &options(&dest, Format::Sql, false)).errors.is_empty());
+        if part == "--triggers" {
+            fs::remove_file(dest.join("objednavky.triggery.sql")).unwrap();
+        }
+        let before = raw("h");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka + 1").unwrap();
+        let broken = temp.join("broken");
+        let script = format!("#!/bin/sh\ncase \"$*\" in *'{part}'*) echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n", program.path.display());
+        fs::write(&broken, script).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options { program: Some(broken), ..options(&dest, Format::Sql, true) };
+        let result = run(&chosen, &options);
+        assert!(result.done == 0 && result.errors[0].error.contains("lost"), "{part}: {result:?}");
+        assert!(raw("h") == before, "{part}");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka - 1").unwrap();
+    }
+    // A table whose name looks like triggers of another one.
+    admin.query_drop("CREATE TABLE sal_firma.`prazdna.triggery` (a INT)").unwrap();
+    let similar = [firma.join("prazdna"), firma.join("prazdna.triggery")];
+    for overwrite in [false, true] {
+        let result = run(&similar, &options(&temp.join("i"), Format::Sql, overwrite));
+        assert!(result.done == 2 && result.errors.is_empty(), "{result:?}");
+    }
+    let before = raw("i");
+    let result = run(&similar[..1], &options(&temp.join("i"), Format::Sql, true));
+    assert!(result.done == 0 && !result.errors[0].error.contains("smažte") && raw("i") == before, "{result:?}");
+    admin.query_drop("DROP TABLE sal_firma.`prazdna.triggery`").unwrap();
+
+    // Overwriting a backup of the whole database leaves nothing obsolete there, only files of others.
+    for statement in ["CREATE TABLE sal_kopie.zrusena (a INT)", "CREATE TRIGGER sal_kopie.zr BEFORE INSERT ON sal_kopie.zrusena FOR EACH ROW SET NEW.a = 1"] {
+        admin.query_drop(statement).unwrap();
+    }
+    let kopie = temp.join("f/sal_kopie");
+    let backup = || {
+        let result = run(&[root.join("sal_kopie")], &options(&temp.join("f"), Format::Sql, true));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        files(&kopie)
+    };
+    assert!(backup().contains_key("zrusena.sql"));
+    fs::write(kopie.join("moje.sql"), "-- MariaDB dump").unwrap();
+    admin.query_drop("DROP TABLE sal_kopie.zrusena").unwrap();
+    admin.query_drop("DROP TRIGGER sal_kopie.obj_bi").unwrap();
+    let found = backup();
+    assert!(!found.contains_key("zrusena.sql") && !found.contains_key("_3_triggery.sql"));
+    assert!(found.contains_key("moje.sql") && found.contains_key("zakaznici.sql"));
+
+    // A broken view does not spoil the rest.
+    admin.query_drop("CREATE TABLE sal_kopie.docasna (a INT)").unwrap();
+    admin.query_drop("CREATE VIEW sal_kopie.b_rozbity AS SELECT * FROM sal_kopie.docasna").unwrap();
+    admin.query_drop("DROP TABLE sal_kopie.docasna").unwrap();
+    let result = run(&[root.join("sal_kopie")], &options(&temp.join("d"), Format::Sql, false));
+    assert!(result.errors.len() == 1 && result.errors[0].error.contains("b_rozbity"), "{:?}", result.errors);
+    let views = &files(&temp.join("d/sal_kopie"))["_2_pohledy.sql"];
+    assert!(views.contains("`prehled`") && views.contains("`a_prehled`"));
+
+    // But it does not replace a backup that has all views.
+    let before = raw("f/sal_kopie");
+    let result = run(&[root.join("sal_kopie")], &options(&temp.join("f"), Format::Sql, true));
+    assert!(result.done == 0 && result.errors[0].error.contains("b_rozbity") && raw("f/sal_kopie") == before, "{result:?}");
+
+    // CSV.
+    let result = run(std::slice::from_ref(&firma), &options(&temp.join("c"), Format::Csv, false));
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let table = fs::read_to_string(temp.join("c/sal_firma/zakaznici.csv")).unwrap();
+    assert_eq!(
+        table,
+        "\u{feff}id;jmeno;poznamka;sleva;od;logo;aktivni;misto\r\n\
+         1;Žluťoučký kůň;\"první\nřádek; \"\"uvozovky\"\"\";12,50;2024-01-31;0x00ff10;1;POINT(1 2)\r\n\
+         2;\"\";;;;;0;\r\n\
+         3;x;\"'\n--\n-- Table structure for table `objednavky`\n--\n\";-3,00;2000-01-01;0x74657874;;\r\n"
+    );
+    assert_eq!(fs::read_dir(temp.join("c/sal_firma")).unwrap().count(), 5);
+
+    // A failure of the disk at the very beginning does not even start the reading.
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut session = connection.job_session().unwrap();
+    let selects = |session: &mut mysql::Conn| super::rows(session, "SHOW SESSION STATUS LIKE 'Com_select'").unwrap()[0][1].clone().unwrap().parse::<u32>().unwrap();
+    let before = selects(&mut session);
+    let result = csv::write(&mut session, ("sal_firma", "zakaznici"), &mut Full, &AtomicBool::new(false), &mut |_| {});
+    assert!(matches!(result, Err(csv::Failure::Disk(error)) if error.kind() == std::io::ErrorKind::StorageFull));
+    // Only the one for the names of columns.
+    assert_eq!(selects(&mut session), before + 1);
+
+    // A session that the server has closed meanwhile is replaced; others are none of our business.
+    let mut other = database.admin();
+    let session = || connection.browse(|session| Ok(session.connection_id())).unwrap();
+    let closed = session();
+    admin.query_drop(format!("KILL {closed}")).unwrap();
+    assert!(read_directory(&firma).is_ok());
+    assert_ne!(session(), closed);
+    assert_eq!(other.query_first::<u32, _>("SELECT 1").unwrap(), Some(1));
+
+    // An account that can only read is enough.
+    let account = Account::with(database, "SELECT, SHOW VIEW, TRIGGER, EVENT");
+    let reader = account.connect();
+    let place = Place::root(&reader.server.id).join("sal_firma");
+    let visible = read_directory(&Place::root(&reader.server.id)).unwrap();
+    let visible: Vec<&str> = visible.entries.iter().filter_map(|entry| entry.name.to_str()).filter(|name| name.starts_with("sal")).collect();
+    assert_eq!(visible, ["sal_firma"]);
+    let result = backup::run(&reader, &[place], &options(&temp.join("e"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
+    let found = files(&temp.join("e/sal_firma"));
+    for name in TABLES.iter().chain(&["_2_pohledy.sql", "_3_triggery.sql", "_4_udalosti.sql"]) {
+        assert!(found[*name] == first[*name], "{name}");
+    }
+    // Servers hide routines from it, which the backup has to mention.
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!found.contains_key("_1_procedury.sql") && found["_0_databaze.sql"].contains("účet nesmí vidět"));
+    reader.disconnect();
+    drop(account);
+
+    // Without other rights than to read, a backup has data and says what may be missing.
+    let account = Account::with(database, "SELECT, SHOW VIEW");
+    let reader = account.connect();
+    let place = Place::root(&reader.server.id).join("sal_firma");
+    let result = backup::run(&reader, std::slice::from_ref(&place), &options(&temp.join("g"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let found = files(&temp.join("g/sal_firma"));
+    assert_eq!(found.len(), TABLES.len() + 2);
+    assert_eq!(found["_0_databaze.sql"].matches("účet nesmí vidět").count(), 3);
+    // What it does not see, must not disappear from a backup of somebody else.
+    let whole = files(&temp.join("a/sal_firma"));
+    let result = backup::run(&reader, std::slice::from_ref(&place), &options(&temp.join("a"), Format::Sql, true), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.done == 0 && result.errors.len() == 1 && result.errors[0].error.contains("nemusí vidět"), "{result:?}");
+    assert!(files(&temp.join("a/sal_firma")) == whole);
+    // Its own can be replaced.
+    let result = backup::run(&reader, &[place], &options(&temp.join("g"), Format::Sql, true), &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty() && files(&temp.join("g/sal_firma")) == found, "{result:?}");
+    reader.disconnect();
+    drop(account);
+
+    hidden_triggers(database, &connection);
+    if database.process.is_some() {
+        settings(database);
+    }
+    cancel(database, &connection, &mut admin);
+    connection.disconnect();
+    assert!(read_directory(&root).is_err());
+}
+
+/// A right that only seems to be to the database does not let the account replace a backup with
+/// triggers, which the server hides from it.
+fn hidden_triggers(database: &Database, connection: &Connection) {
+    // Patterns with it fit only databases of this test.
+    let prefix = format!("sal{}", crate::sodium::random_hex(6));
+    let (first, second) = (format!("{prefix}1eu"), format!("{prefix}b"));
+    let _created = Created::new(database, &[&first, &second]);
+    let mut admin = database.admin();
+    for (name, patterns) in [(&first, [first.clone(), format!("{prefix}_eu")]), (&second, [format!("{prefix}_"), format!("{prefix}%")])] {
+        admin.query_drop(format!("CREATE TABLE {name}.t (a INT)")).unwrap();
+        admin.query_drop(format!("CREATE TRIGGER {name}.tr BEFORE INSERT ON {name}.t FOR EACH ROW SET NEW.a = 1")).unwrap();
+        let options = Options { dest: database.temp.path().join("hidden"), format: Format::Sql, overwrite: true, program: None };
+        let run = |connection: &Connection| {
+            backup::run(connection, &[Place::root(&connection.server.id).join(name)], &options, &AtomicBool::new(false), &mut |_| {})
+        };
+        assert!(run(connection).errors.is_empty());
+        let before = files(&options.dest.join(name));
+        assert!(before.contains_key("_3_triggery.sql"));
+        let account = Account::granted(database, &[("SELECT, SHOW VIEW", &patterns[0]), ("TRIGGER", &patterns[1])]);
+        let reader = account.connect();
+        let result = run(&reader);
+        assert!(result.done == 0 && result.errors.len() == 1, "{result:?}");
+        assert!(files(&options.dest.join(name)) == before);
+        reader.disconnect();
+    }
+}
+
+/// The session is always as the settings of the server and the panel say. Only for a server
+/// started here: some of the sessions are not encrypted.
+fn settings(database: &Database) {
+    let relay = Relay::to(&database.server);
+    let through = Database { process: None, server: Server { port: relay.port, ..database.server.clone() }, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
+
+    // A failure on the way is not a reason to log in without encryption.
+    let encryption = database.connect(Tls::Auto, None).map(|connection| {
+        connection.disconnect();
+        connection.encryption
+    });
+    relay.set(Fault::CutOnce);
+    let result = through.connect(Tls::Auto, None);
+    assert!(encryption != Ok(Encryption::Unverified) || result.is_err());
+    relay.set(Fault::None);
+
+    // Without a read-only session there is none, neither the first nor a later one.
+    let off = through.connect(Tls::Off, None).unwrap();
+    relay.set(Fault::ReadOnly);
+    assert!(off.job_session().err().unwrap().contains("jen pro čtení"));
+    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
+    database.admin().query_drop(format!("KILL {number}")).unwrap();
+    assert!(off.browse(|session| session.query_drop("SELECT 1")).unwrap_err().contains("jen pro čtení"));
+    assert!(through.connect(Tls::Off, None).err().unwrap().contains("jen pro čtení"));
+    relay.set(Fault::None);
+
+    // Other settings need another connection.
+    let renamed = Server { name: "jiné jméno".into(), save_password: !off.server.save_password, ..off.server.clone() };
+    assert!(conn::get_for(&renamed).is_some());
+    let verified = Server { tls: Tls::Verify, ..off.server.clone() };
+    assert!(conn::get_for(&verified).is_none() && conn::get(&off.server.id).is_none());
+    let password = database.password.clone();
+    let handler = move |_, _: &str| Some(Secret::from_str(&password));
+    assert!(Connection::connect(verified, Box::new(handler.clone())).is_err());
+    // The old one does not take the new one with it.
+    let new = Connection::connect(off.server.clone(), Box::new(handler)).unwrap();
+    off.disconnect();
+    assert!(conn::get(&new.server.id).is_some());
+    new.disconnect();
+}
+
+/// Cancelling ends soon and leaves nothing behind.
+fn cancel(database: &Database, connection: &Connection, admin: &mut mysql::Conn) {
+    admin.query_drop("CREATE TABLE sal_kopie.velka (a INT, b VARCHAR(500))").unwrap();
+    admin.query_drop("INSERT INTO sal_kopie.velka VALUES (1, REPEAT('x', 500))").unwrap();
+    for _ in 0..18 {
+        admin.query_drop("INSERT INTO sal_kopie.velka SELECT * FROM sal_kopie.velka").unwrap();
+    }
+    for format in Format::ALL {
+        let dest = database.temp.path().join(format!("cancelled {format:?}"));
+        let cancel = AtomicBool::new(false);
+        let options = Options { dest: dest.clone(), format, overwrite: false, program: None };
+        let place = Place::root(&connection.server.id).join("sal_kopie").join("velka");
+        let mut cancelled = None;
+        let result = backup::run(connection, &[place], &options, &cancel, &mut |path| {
+            if path.to_string_lossy().contains("velka") {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                cancelled.get_or_insert_with(std::time::Instant::now);
+            }
+        });
+        assert!(result.cancelled && result.done == 0 && result.errors.is_empty(), "{result:?}");
+        assert!(cancelled.unwrap().elapsed() < Duration::from_secs(5));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn mariadb_without_encryption() {
+    let Some(database) = Database::start(false) else { return };
+    check(&database);
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    assert_eq!(connection.encryption, Encryption::None);
+    assert!(connection.version.starts_with("MariaDB 1"));
+    connection.disconnect();
+    assert!(database.connect(Tls::Verify, None).is_err());
+    let server = Server { user: "nobody".into(), ..database.server.clone() };
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let count = std::sync::Arc::clone(&asked);
+    let result = Connection::connect(server, Box::new(move |_, _| {
+        *count.lock().unwrap() += 1;
+        Some(Secret::from_str("wrong"))
+    }));
+    assert!(result.err().unwrap().contains("1045"));
+    assert_eq!(*asked.lock().unwrap(), 3);
+}
+
+#[test]
+fn mariadb_with_encryption() {
+    let Some(database) = Database::start(true) else { return };
+    check(&database);
+    let authority = database.authority.as_deref();
+    for (tls, identity, expected) in
+        [(Tls::Auto, None, Encryption::Unverified), (Tls::Off, None, Encryption::None), (Tls::Verify, authority, Encryption::Verified)]
+    {
+        let connection = database.connect(tls, identity).unwrap();
+        assert_eq!(connection.encryption, expected);
+        let cipher = connection.browse(|session| rows(session, "SHOW STATUS LIKE 'Ssl_cipher'")).unwrap()[0][1].clone().unwrap_or_default();
+        assert_eq!(cipher.is_empty(), tls == Tls::Off);
+        // The program for backups can connect the same way.
+        connection.job_session().unwrap();
+        database.admin().query_drop("CREATE OR REPLACE DATABASE sal_firma").unwrap();
+        let options = Options { dest: database.temp.path().join(format!("{tls:?}")), format: Format::Sql, overwrite: false, program: None };
+        database.admin().query_drop("CREATE TABLE sal_firma.t (a INT)").unwrap();
+        let place = Place::root(&connection.server.id).join("sal_firma");
+        let result = backup::run(&connection, &[place], &options, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty() && result.done == 2, "{result:?}");
+        connection.disconnect();
+    }
+    assert!(database.connect(Tls::Verify, None).is_err());
+}
+
+#[test]
+fn server_from_the_environment() {
+    if let Some(database) = Database::given() {
+        check(&database);
+        login_file(&database);
+    }
+}
+
+/// The program of MySQL must not go to a server from the user's login file instead of ours.
+fn login_file(database: &Database) {
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let program = dump::find(None, connection.is_mariadb).unwrap().path;
+    connection.disconnect();
+    let editor = program.with_file_name("mysql_config_editor");
+    let Some(other) = editor.is_file().then(|| Database::start(false)).flatten() else { return };
+    // The same account and the same table with something else.
+    let quoted = |text: &str| text.replace('\\', "\\\\").replace('\'', "''");
+    let (user, password) = (quoted(&database.server.user), quoted(&database.password));
+    let mut admin = other.admin();
+    admin.query_drop(format!("CREATE OR REPLACE USER '{user}'@'%' IDENTIFIED BY '{password}'")).unwrap();
+    admin.query_drop(format!("GRANT ALL ON *.* TO '{user}'@'%'")).unwrap();
+    let server = Database::server(other.server.port, &database.server.user);
+    let wrong = Database { process: None, server, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
+    let _created = [database, &wrong].map(|server| Created::new(server, &["sal_firma"]));
+    for (server, value) in [(database, "right"), (&wrong, "wrong")] {
+        let mut admin = server.admin();
+        admin.query_drop("CREATE TABLE sal_firma.t (a CHAR(5))").unwrap();
+        admin.query_drop(format!("INSERT INTO sal_firma.t VALUES ('{value}')")).unwrap();
+    }
+    let file = other.temp.path().join("login.cnf");
+    let mut command = Command::new(editor);
+    command.args(["set", "--login-path=client", "--host=127.0.0.1"]).arg(format!("--port={}", other.server.port));
+    assert!(quiet(command.env("MYSQL_TEST_LOGIN_FILE", &file)) && file.is_file());
+    // Another process, because its environment is different.
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "sql::tests::dump_with_a_login_file"]).env("SALAMANDER_TEST_LOGIN", "1").env("MYSQL_TEST_LOGIN_FILE", &file);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// Only as a part of the test above.
+#[test]
+fn dump_with_a_login_file() {
+    let Some(database) = std::env::var_os("SALAMANDER_TEST_LOGIN").and_then(|_| Database::given()) else { return };
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let options = Options { dest: database.temp.path().join("login"), format: Format::Sql, overwrite: false, program: None };
+    let place = Place::root(&connection.server.id).join("sal_firma");
+    let result = backup::run(&connection, &[place], &options, &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let table = fs::read_to_string(options.dest.join("sal_firma/t.sql")).unwrap();
+    assert!(table.contains("right") && !table.contains("wrong"), "{table}");
+}
+
+#[test]
+fn paths_of_databases_and_tables() {
+    let place = Place::root("ab12").join("fir%ma/x").join("..");
+    assert_eq!(place.path(), Path::new("mysql://ab12/fir%25ma%2Fx/%2E%2E"));
+    assert_eq!(Place::parse(&place.path()), Some(place.clone()));
+    assert_eq!((place.name(), place.title().as_str()), ("..", "fir%ma/x..."));
+    assert_eq!(place.parent().unwrap().parent().unwrap(), Place::root("ab12"));
+    assert_eq!(Place::root("ab12").parent(), None);
+    assert_eq!(Place::root("ab12").path(), Path::new("mysql://ab12/"));
+    let parse = |path: &str| Place::parse(Path::new(path));
+    assert_eq!(parse("mysql://ab12"), Some(Place::root("ab12")));
+    assert_eq!(parse("mysql://ab12/a/b/../"), Some(Place::root("ab12").join("a")));
+    assert_eq!(parse("mysql://ab12/100%"), Some(Place::root("ab12").join("100%")));
+    assert_eq!(parse("mysql://ab12/a/b/c"), None);
+    assert_eq!(parse("mysql:///a"), None);
+    assert_eq!(parse("sftp://ab12/a"), None);
+    assert!(!place.path().is_absolute());
+}
+
+#[test]
+fn shown_address_leads_back_to_the_server() {
+    let users = ["a%2Fb", "a/b", "a\\b", "a%b", "me", ""];
+    let servers: Vec<Server> = users.iter().map(|user| Server { id: format!("id {user}"), ..Database::server(3307, user) }).collect();
+    let servers: Vec<&Server> = servers.iter().collect();
+    for server in &servers {
+        let shown = format!("{SCHEME}{}/firma", encode(&server.label()));
+        let place = Place::parse(Path::new(&shown)).unwrap();
+        assert_eq!(place.database.as_deref(), Some("firma"), "{shown}");
+        assert_eq!(find(&servers, &place.id).unwrap().id, server.id, "{shown}");
+    }
+    // As a user would type it.
+    assert_eq!(find(&servers, "a%b@127.0.0.1:3307").unwrap().user, "a%b");
+    assert_eq!(find(&servers, "127.0.0.1:3307").unwrap().user, "");
+    assert!(find(&servers, "you@127.0.0.1:3307").is_none());
+}
+
+#[test]
+fn texts_in_statements() {
+    assert_eq!(quote("a`b"), "`a``b`");
+    assert_eq!(literal("a'"), "CONVERT(x'6127' USING utf8mb4)");
+}

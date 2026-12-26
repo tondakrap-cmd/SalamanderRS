@@ -15,6 +15,7 @@ use gtk::prelude::*;
 use super::{
     BatchRename, Done,
     cloud_activate, cloud_create, cloud_delete, cloud_edit, cloud_info, cloud_open_external, cloud_rename, cloud_view, CLOUD_UNSUPPORTED,
+    sql_activate, sql_info, sql_view, SQL_UNSUPPORTED,
     absolute_in, edit_file, open_file, run_job, run_path_mutation, set_active_panel, show_error,
     try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
 };
@@ -25,10 +26,11 @@ use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
 use crate::remote::conn::Connection;
-use crate::remote::servers::{self, Server};
+use crate::remote::servers::{self, Protocol, Server};
 use crate::remote::{self, log, transfer};
 use crate::remote_ui;
 use crate::sodium::{Key, Secret};
+use crate::sql;
 use crate::stored::StoredFile;
 use crate::vault::{self, Vault};
 use crate::viewer;
@@ -240,6 +242,80 @@ pub(super) fn install_vault_autolock(state: &Rc<WindowState>) {
 
 // ---- Connecting ----
 
+/// A connection to a server of either kind.
+#[derive(Clone)]
+pub(super) enum Link {
+    Ssh(Arc<Connection>),
+    Sql(Arc<sql::conn::Connection>),
+}
+
+impl Link {
+    fn get(id: &str) -> Option<Link> {
+        remote::conn::get(id).map(Link::Ssh).or_else(|| sql::conn::get(id).map(Link::Sql))
+    }
+
+    /// Not a connection to a database made with other settings, e.g. without verifying the server.
+    fn get_for(server: &Server) -> Option<Link> {
+        remote::conn::get(&server.id).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
+    }
+
+    fn all() -> Vec<Link> {
+        let ssh = remote::conn::all().into_iter().map(Link::Ssh);
+        ssh.chain(sql::conn::all().into_iter().map(Link::Sql)).collect()
+    }
+
+    fn connect(server: Server, handler: remote::conn::PromptHandler) -> Result<Link, String> {
+        match server.protocol {
+            Protocol::MySql => sql::conn::Connection::connect(server, handler).map(Link::Sql),
+            _ => Connection::connect(server, handler).map(Link::Ssh),
+        }
+    }
+
+    fn server(&self) -> &Server {
+        match self {
+            Link::Ssh(connection) => &connection.server,
+            Link::Sql(connection) => &connection.server,
+        }
+    }
+
+    fn disconnect(&self) {
+        match self {
+            Link::Ssh(connection) => connection.disconnect(),
+            Link::Sql(connection) => connection.disconnect(),
+        }
+    }
+
+    /// What to say about a new connection.
+    fn announcement(&self) -> String {
+        let label = self.server().label();
+        match self {
+            Link::Sql(connection) if connection.encryption == sql::conn::Encryption::None => {
+                format!("Připojeno BEZ ŠIFROVÁNÍ: {label}")
+            }
+            _ => format!("Připojeno: {label}"),
+        }
+    }
+
+    /// Where browsing begins.
+    fn start(&self) -> PathBuf {
+        match self {
+            Link::Ssh(connection) => {
+                let dir = if connection.server.initial_dir.is_empty() {
+                    connection.home.clone()
+                } else {
+                    remote::normalize(&connection.home.join(&connection.server.initial_dir))
+                };
+                remote::virtual_path(&connection.server.id, &dir)
+            }
+            Link::Sql(connection) => {
+                let root = sql::Place::root(&connection.server.id);
+                let database = &connection.server.initial_dir;
+                if database.is_empty() { root } else { root.join(database) }.path()
+            }
+        }
+    }
+}
+
 struct PromptRequest {
     kind: PromptKind,
     message: String,
@@ -264,13 +340,19 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                 if forget {
                     vault_forget(server);
                 }
+                // Neither browsing nor a backup may go on with the old settings.
+                if password.is_some() {
+                    sql::conn::forget(&server.id);
+                } else {
+                    sql::conn::get_for(server);
+                }
                 if let (Some(password), Some(state), Some(window)) = (password, saved_state.upgrade(), saved_window.upgrade()) {
                     vault_store(&window, &state, server, password);
                 }
             }),
             deleted: Box::new(|server| {
                 vault_forget(server);
-                if let Some(connection) = remote::conn::get(&server.id) {
+                if let Some(connection) = Link::get(&server.id) {
                     std::thread::spawn(move || connection.disconnect());
                 }
             }),
@@ -280,7 +362,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
 }
 
 pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server: Server, which: WhichPanel) {
-    if let Some(connection) = remote::conn::get(&server.id) {
+    if let Some(connection) = Link::get_for(&server) {
         open_remote_dir(state, which, &connection);
         return;
     }
@@ -298,16 +380,16 @@ pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     start_connection(window, state, server, which, stored);
 }
 
-fn open_remote_dir(state: &Rc<WindowState>, which: WhichPanel, connection: &Connection) {
-    let dir = if connection.server.initial_dir.is_empty() {
-        connection.home.clone()
-    } else {
-        remote::normalize(&connection.home.join(&connection.server.initial_dir))
-    };
+fn open_remote_dir(state: &Rc<WindowState>, which: WhichPanel, link: &Link) {
     let panel = state.panel(which);
-    panel.navigate(&remote::virtual_path(&connection.server.id, &dir));
+    panel.navigate(&link.start());
     set_active_panel(state, which);
     panel.focus();
+}
+
+/// Only the last answer counts: the server has refused those before.
+fn remember(request: &RefCell<Option<Secret>>, secret: &Secret, save: bool) {
+    *request.borrow_mut() = save.then(|| secret.clone_secret());
 }
 
 fn start_connection(
@@ -326,7 +408,7 @@ fn start_connection(
     let progress = dialogs::Progress::new(window, &format!("Připojuji k {}", server.display_name()), move || {
         progress_cancel.store(true, Ordering::Relaxed)
     });
-    progress.update(&format!("ssh {label}"));
+    progress.update(&format!("{} {label}", if server.protocol == Protocol::MySql { "databáze" } else { "ssh" }));
 
     let (prompt_sender, prompt_receiver) = async_channel::unbounded::<PromptRequest>();
     let stored = Arc::new(Mutex::new(stored));
@@ -385,9 +467,7 @@ fn start_connection(
                         let save_request = Rc::clone(&save_request);
                         remote_ui::ask_secret(&window, "Heslo k serveru", &message, Some(save_default), move |answer| {
                             let _ = reply.send(answer.map(|(secret, save)| {
-                                if save {
-                                    *save_request.borrow_mut() = Some(secret.clone_secret());
-                                }
+                                remember(&save_request, &secret, save);
                                 secret
                             }));
                         });
@@ -407,7 +487,7 @@ fn start_connection(
     let (sender, receiver) = async_channel::bounded(1);
     let worker_server = server.clone();
     std::thread::spawn(move || {
-        let _ = sender.send_blocking(Connection::connect(worker_server, handler));
+        let _ = sender.send_blocking(Link::connect(worker_server, handler));
     });
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -422,9 +502,9 @@ fn start_connection(
             }
             Ok(connection) => {
                 open_remote_dir(&state, which, &connection);
-                state.flash(&format!("Připojeno: {}", connection.label()));
+                state.flash(&connection.announcement());
                 if let Some(password) = save_request.borrow_mut().take() {
-                    let mut saved = connection.server.clone();
+                    let mut saved = connection.server().clone();
                     if !saved.save_password {
                         saved.save_password = true;
                         let (file, mut list) = StoredFile::open(servers::default_path(), servers::read);
@@ -443,7 +523,8 @@ fn start_connection(
 }
 
 pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
-    let Some((id, _)) = state.active_panel().remote() else {
+    let panel = state.active_panel();
+    let Some(id) = panel.remote().map(|(id, _)| id).or_else(|| panel.sql().map(|place| place.id)) else {
         show_error(window, "Aktivní panel není připojen k serveru");
         return;
     };
@@ -460,11 +541,11 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
 }
 
 fn disconnect(state: &Rc<WindowState>, id: &str) {
-    let Some(connection) = remote::conn::get(id) else { return };
-    let label = connection.label();
+    let Some(connection) = Link::get(id) else { return };
+    let label = connection.server().label();
     std::thread::spawn(move || connection.disconnect());
     for panel in [&state.left, &state.right] {
-        if panel.remote().is_some_and(|(panel_id, _)| panel_id == id) {
+        if panel.remote().is_some_and(|(panel_id, _)| panel_id == id) || panel.sql().is_some_and(|place| place.id == id) {
             panel.navigate_home();
         }
     }
@@ -473,7 +554,7 @@ fn disconnect(state: &Rc<WindowState>, id: &str) {
 
 /// Closes every connection (application exit).
 pub(super) fn disconnect_all() {
-    for connection in remote::conn::all() {
+    for connection in Link::all() {
         connection.disconnect();
     }
 }
@@ -513,6 +594,9 @@ pub(super) fn remote_activate(window: &gtk::ApplicationWindow, panel: &Panel) {
     if panel.cloud().is_some() {
         return cloud_activate(window, panel);
     }
+    if panel.sql().is_some() {
+        return sql_activate(window, panel);
+    }
     let Some((connection, remote_path, is_dir)) = remote_cursor(panel) else { return };
     if is_dir {
         panel.navigate(&remote::virtual_path(&connection.server.id, &remote_path));
@@ -525,6 +609,9 @@ pub(super) fn remote_view(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
     if state.active_panel().cloud().is_some() {
         return cloud_view(window, state.active_panel());
     }
+    if state.active_panel().sql().is_some() {
+        return sql_view(window, state.active_panel());
+    }
     if let Some((connection, remote_path, false)) = remote_cursor(state.active_panel()) {
         with_download(window, connection, remote_path, |window, path| viewer::open(window, &path));
     }
@@ -533,6 +620,9 @@ pub(super) fn remote_view(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
 pub(super) fn remote_open_external(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     if state.active_panel().cloud().is_some() {
         return cloud_open_external(window, state.active_panel());
+    }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
     }
     if let Some((connection, remote_path, false)) = remote_cursor(state.active_panel()) {
         with_download(window, connection, remote_path, open_file);
@@ -543,6 +633,9 @@ pub(super) fn remote_open_external(window: &gtk::ApplicationWindow, state: &Rc<W
 pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     if state.active_panel().cloud().is_some() {
         return cloud_edit(window, state);
+    }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
     }
     let Some((connection, remote_path, is_dir)) = remote_cursor(state.active_panel()) else { return };
     if is_dir {
@@ -685,6 +778,9 @@ pub(super) fn begin_remote_delete(window: &gtk::ApplicationWindow, state: &Rc<Wi
     if state.active_panel().cloud().is_some() {
         return cloud_delete(window, state);
     }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
+    }
     let panel = state.active_panel();
     let Some((connection, _)) = panel_connection(window, panel) else { return };
     let items = panel.remote_selection();
@@ -722,6 +818,9 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
     if let Some(place) = state.active_panel().cloud() {
         return cloud_create(window, state, &place, file);
     }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
+    }
     let panel = state.active_panel().clone();
     let Some((connection, dir)) = panel_connection(window, &panel) else { return };
     let weak_state = Rc::downgrade(state);
@@ -749,6 +848,9 @@ fn remote_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file:
 pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     if state.active_panel().cloud().is_some() {
         return cloud_rename(window, state);
+    }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
     }
     let panel = state.active_panel().clone();
     let Some((connection, old, _)) = remote_cursor(&panel) else { return };
@@ -779,6 +881,9 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
 pub(super) fn remote_chmod(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     if state.active_panel().cloud().is_some() {
         return show_error(window, "Přístupová práva cloud nemá.");
+    }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
     }
     let panel = state.active_panel().clone();
     let Some((connection, _)) = panel_connection(window, &panel) else { return };
@@ -826,6 +931,9 @@ pub(super) fn remote_info(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
     if state.active_panel().cloud().is_some() {
         return cloud_info(window, state.active_panel());
     }
+    if state.active_panel().sql().is_some() {
+        return sql_info(window, state.active_panel());
+    }
     let panel = state.active_panel();
     let (Some((connection, remote_path, _)), Some(entry)) = (remote_cursor(panel), panel.cursor_entry()) else { return };
     let size = entry.display_size();
@@ -855,6 +963,9 @@ pub(super) fn remote_terminal(window: &gtk::ApplicationWindow, state: &Rc<Window
     if state.active_panel().cloud().is_some() {
         return show_error(window, CLOUD_UNSUPPORTED);
     }
+    if state.active_panel().sql().is_some() {
+        return show_error(window, SQL_UNSUPPORTED);
+    }
     let Some((connection, dir)) = panel_connection(window, state.active_panel()) else { return };
     let command = connection.terminal_command(&dir);
     log::log(&connection.label(), "TERMINAL", &remote::path_text(&dir));
@@ -871,5 +982,21 @@ pub(super) fn show_remote_log(window: &gtk::ApplicationWindow) {
         viewer::open(window, &path);
     } else {
         dialogs::info(window, "Log vzdálených operací", &format!("Log je zatím prázdný.\n{}", path.to_string_lossy()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_password_is_not_saved() {
+        let request = RefCell::new(None);
+        let saved = |request: &RefCell<Option<Secret>>| request.borrow().as_ref().map(|secret| secret.as_bytes().to_vec());
+        remember(&request, &Secret::from_str("wrong"), true);
+        remember(&request, &Secret::from_str("right"), false);
+        assert_eq!(saved(&request), None);
+        remember(&request, &Secret::from_str("right"), true);
+        assert_eq!(saved(&request), Some(b"right".to_vec()));
     }
 }

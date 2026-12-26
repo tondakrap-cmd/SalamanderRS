@@ -15,6 +15,7 @@ use crate::archive::{self, ExtractRequest};
 use crate::document::{self, Document, Failure};
 use crate::model::{format_bytes, EntryKind};
 use crate::pdf_view;
+use crate::sql;
 use crate::sys;
 use crate::text;
 use crate::tree::{Tree, LONG_LIMIT, SHORT_LIMIT};
@@ -44,6 +45,8 @@ pub enum Source {
     Local(PathBuf),
     /// A file or a directory in an archive.
     Member { archive: PathBuf, inner: PathBuf, is_dir: bool, size: u64 },
+    /// A table in a database.
+    Table(sql::Place),
 }
 
 pub enum Content {
@@ -71,8 +74,17 @@ impl Preview {
 
 /// With `patient` a large directory is read for longer, because the user works with it.
 pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &Arc<AtomicBool>) -> Preview {
-    // An archive could have been moved to the cloud since the panel opened it.
-    let (Source::Local(on_disk) | Source::Member { archive: on_disk, .. }) = source;
+    let on_disk = match source {
+        // An archive could have been moved to the cloud since the panel opened it.
+        Source::Local(on_disk) | Source::Member { archive: on_disk, .. } => on_disk,
+        Source::Table(place) => {
+            let limit = document::Limit { rows: sql::SHOWN_ROWS, text: MAX_TEXT };
+            return match sql::read_table(place, limit) {
+                Ok(table) => Preview { content: Content::Text(table.text), status: table.status },
+                Err(error) => Preview::message(format!("Tabulku nelze zobrazit: {error}")),
+            };
+        }
+    };
     // The listing in the panel may be old, so the attributes are read now, before any data.
     if let Some(message) = online_only(on_disk) {
         return Preview::message(message);
@@ -82,6 +94,7 @@ pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &Arc<Atom
         Source::Member { archive, inner, is_dir: true, .. } => load_archive(archive, inner, show_hidden),
         Source::Member { size, .. } if *size > MAX_MEMBER => Ok(large_member()),
         Source::Member { archive, inner, .. } => load_member(archive, inner, cancel),
+        Source::Table(_) => unreachable!("returned above"),
     };
     result.unwrap_or_else(|error| Preview::message(format!("Náhled nelze zobrazit: {error}")))
 }

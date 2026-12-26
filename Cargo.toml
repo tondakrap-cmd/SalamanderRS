@@ -12,7 +12,7 @@ default = ["gui"]
 # The GTK application; the Android library is built without it.
 gui = [
     "dep:gtk", "dep:craft-doc-binary", "dep:craft-docx", "dep:craft-pdf", "dep:craft-sheet", "dep:craft-wordmodel",
-    "dep:craft-xls", "dep:craft-xlsx",
+    "dep:craft-xls", "dep:craft-xlsx", "dep:mysql",
 ]
 
 [[bin]]
@@ -34,6 +34,8 @@ craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccc
 chrono = "0.4"
 getrandom = "0.4"
 libc = "0.2"
+# MariaDB and MySQL servers in the panels.
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "client_ed25519"], optional = true }
 serde_json = "1"
 sha2 = "0.10"
 
@@ -52,6 +54,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",

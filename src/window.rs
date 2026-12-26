@@ -46,6 +46,10 @@ use crate::wait::{self, Dismiss};
 mod remote_actions;
 use remote_actions::*;
 
+#[path = "window_sql.rs"]
+mod sql_actions;
+use sql_actions::*;
+
 #[path = "window_cloud.rs"]
 mod cloud_actions;
 use cloud_actions::*;
@@ -257,6 +261,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     install_vault_autolock(&state);
     install_filter(&window, &state);
     install_update_check(&window, &state);
+    install_dump_program(&window, &state);
 
     // The window owns the shared state for its whole lifetime. Other callbacks
     // use weak references so the panel widgets do not form reference cycles.
@@ -1129,6 +1134,8 @@ fn add_parent_entry_toggle(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
 fn unsupported(panel: &Panel) -> Option<&'static str> {
     if panel.cloud().is_some() {
         Some(CLOUD_UNSUPPORTED)
+    } else if panel.sql().is_some() {
+        Some(SQL_UNSUPPORTED)
     } else {
         panel.remote().map(|_| REMOTE_UNSUPPORTED)
     }
@@ -1304,8 +1311,8 @@ fn install_actions(
     // File operations.
     routed("rename", &["F2"], begin_rename, remote_rename);
     routed("batch-rename", &["<Control>m"], begin_batch_rename, |window, state| {
-        if state.active_panel().cloud().is_some() {
-            show_error(window, CLOUD_UNSUPPORTED);
+        if let Some(message) = unsupported(state.active_panel()).filter(|_| state.active_panel().remote().is_none()) {
+            show_error(window, message);
         } else {
             begin_batch_rename(window, state);
         }
@@ -1527,6 +1534,11 @@ Vzdálené servery (SSH/SFTP)
   F5/F6 — stáhnout nebo nahrát (přesunout); F4 — upravit, uložení se nahraje zpět
   F2, F7, Shift+F4, F8 — přejmenovat, složka, soubor, smazat; Ctrl+F2 — oprávnění
   Ctrl+T — terminál se SSH v aktuálním adresáři; Vzdálené → Odpojit, Log, Trezor
+
+Databáze MariaDB a MySQL (jen pro čtení)
+  Ctrl+K → Nová databáze… přidá server; servery jsou i v Alt+F1/Alt+F2
+  Enter — otevřít databázi; Enter nebo F3 na tabulce — prvních 1000 řádků; Alt+Enter — vlastnosti
+  F5 do složky v druhém panelu — záloha do SQL nebo CSV: databáze = složka, tabulka = soubor
 
 Prohlížeč (F3)
   Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,
@@ -2462,6 +2474,8 @@ fn begin_sync(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             Err("Synchronizovat lze jen složky, ne archivy.".to_owned())
         } else if panel.cloud().is_some() {
             Err("Synchronizace s cloudem zatím není podporována.".to_owned())
+        } else if panel.sql().is_some() {
+            Err("Databáze synchronizovat nejde; F5 je zálohuje do složky.".to_owned())
         } else if let Some((id, path)) = panel.remote() {
             let connection = crate::remote::conn::get(&id).ok_or("Server už není připojen; připojte se znovu (Ctrl+K)")?;
             Ok(sync::Place::Remote { connection, path })
@@ -2922,6 +2936,10 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
     let other_archive = state.other_panel().archive();
     let active_remote = state.active_panel().remote().is_some();
     let other_remote = state.other_panel().remote().is_some();
+    if state.active_panel().sql().is_some() || state.other_panel().sql().is_some() {
+        begin_sql_copy(window, state, kind);
+        return;
+    }
     if state.active_panel().cloud().is_some() || state.other_panel().cloud().is_some() {
         if active_remote || other_remote {
             show_error(window, "Kopírování mezi serverem a cloudem není podporováno; použijte místní adresář");

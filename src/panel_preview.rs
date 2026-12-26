@@ -12,6 +12,7 @@ use gtk::prelude::*;
 use super::{bottom_labels, heading_buttons, EntryObject, Location, Panel};
 use crate::model::{format_modified, EntryKind, FileEntry};
 use crate::preview::{self, Content, Preview, Source};
+use crate::sql;
 use crate::tree_ui::{FolderTree, TreeStep};
 use crate::wait::NOTICE_DELAY;
 
@@ -497,6 +498,12 @@ impl Panel {
                 Location::Cloud(_) => {
                     Err("Soubor je v cloudu a náhled by ho stahoval.\nStáhne a zobrazí ho F3.".to_owned())
                 }
+                Location::Sql(_) => match sql::Place::parse(&item.path) {
+                    // A view can be a long question to the server, and the cursor only passes by.
+                    Some(_) if item.detail == sql::VIEW => Err("Pohled do databáze.\nZobrazí ho F3.".to_owned()),
+                    Some(place) if place.table.is_some() => Ok(Source::Table(place)),
+                    _ => Err("Databáze".to_owned()),
+                },
                 Location::Remote { .. } if item.is_dir_like() => Err("Složka na serveru".to_owned()),
                 Location::Remote { .. } => {
                     Err("Soubor je na serveru a náhled by ho stahoval.\nStáhne a zobrazí ho F3.".to_owned())

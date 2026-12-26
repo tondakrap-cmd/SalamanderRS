@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
-            libgtk-4-dev libarchive13t64 libsodium-dev openssh-client openssh-sftp-server pkg-config samba xvfb
+            libgtk-4-dev libarchive13t64 libsodium-dev mariadb-client mariadb-server-core openssh-client openssh-sftp-server pkg-config samba xvfb
       - name: Unit tests
         run: xvfb-run -a cargo test --locked
       - name: Tests with a Samba server, which needs root

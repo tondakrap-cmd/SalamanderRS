@@ -29,6 +29,8 @@ pub struct Config {
     pub filter_anywhere: bool,
     /// Looks for new versions by itself.
     pub update_check: bool,
+    /// The program for backups of databases; found by itself when not set.
+    pub dump_program: Option<PathBuf>,
     /// Why the stored settings could not be read. They are not replaced then.
     pub unread: Option<String>,
 }
@@ -50,6 +52,7 @@ impl Default for Config {
             hotpaths: Default::default(),
             filter_anywhere: true,
             update_check: true,
+            dump_program: None,
             unread: None,
         }
     }
@@ -216,6 +219,7 @@ impl Config {
                 "parent_entry" => config.show_parent_entry = flag(),
                 "filter_anywhere" => config.filter_anywhere = flag(),
                 "update_check" => config.update_check = flag(),
+                "dump_program" => config.dump_program = path(),
                 _ => {
                     if let Some(index) = key
                         .strip_prefix("hotpath")
@@ -239,6 +243,7 @@ impl Config {
         };
         push_path("left_dir", &self.left_dir);
         push_path("right_dir", &self.right_dir);
+        push_path("dump_program", &self.dump_program);
         for (index, hotpath) in self.hotpaths.iter().enumerate() {
             push_path(&format!("hotpath{index}"), hotpath);
         }
@@ -283,6 +288,7 @@ mod tests {
             hotpaths: Default::default(),
             filter_anywhere: false,
             update_check: false,
+            dump_program: Some(PathBuf::from("/opt/maria db/mariadb-dump")),
             unread: None,
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));

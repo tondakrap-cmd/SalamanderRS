@@ -14,7 +14,7 @@ use gtk::ListBoxRow;
 use crate::drive::Account;
 use crate::model::format_bytes;
 use crate::portable;
-use crate::remote::servers::Server;
+use crate::remote::servers::{Protocol, Server};
 use crate::sys;
 use crate::wait;
 
@@ -193,21 +193,30 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
         sections.push(("Svazky".to_owned(), volumes));
     }
 
-    let servers: Vec<Place> = servers
-        .into_iter()
-        .map(|server| {
-            let connected = crate::remote::conn::get(&server.id).is_some();
+    let (databases, servers): (Vec<_>, Vec<_>) = servers.into_iter().partition(|server| server.protocol == Protocol::MySql);
+    let server_places = |servers: Vec<Server>| -> Vec<Place> {
+        let place = |server: Server| {
+            let is_database = server.protocol == Protocol::MySql;
+            let connected = crate::remote::conn::get(&server.id).is_some() || crate::sql::conn::get(&server.id).is_some();
             Place {
                 icon: "network-server-symbolic",
                 label: server.display_name(),
-                detail: format!("sftp://{}{}", server.label(), if connected { "   ·   připojeno" } else { "" }),
+                detail: format!(
+                    "{}{}{}",
+                    if is_database { crate::sql::SCHEME } else { crate::remote::SCHEME },
+                    server.label(),
+                    if connected { "   ·   připojeno" } else { "" }
+                ),
                 target: Target::Server(server),
                 check: Check::Nothing,
             }
-        })
-        .collect();
-    if !servers.is_empty() {
-        sections.push(("Servery SSH (Ctrl+K spravuje)".to_owned(), servers));
+        };
+        servers.into_iter().map(place).collect()
+    };
+    for (title, servers) in [("Servery SSH (Ctrl+K spravuje)", servers), ("Databáze (Ctrl+K spravuje)", databases)] {
+        if !servers.is_empty() {
+            sections.push((title.to_owned(), server_places(servers)));
+        }
     }
 
     let accounts: Vec<Place> = accounts
@@ -256,11 +265,12 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
         .take(15)
         .map(|path| Place {
             icon: "document-open-recent-symbolic",
-            label: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".to_owned()),
-            detail: path.to_string_lossy().into_owned(),
+            label: match crate::sql::Place::parse(&path) {
+                Some(place) if place.database.is_none() => "Databáze".to_owned(),
+                Some(place) => place.name().to_owned(),
+                None => path.file_name().map_or_else(|| "/".to_owned(), |name| name.to_string_lossy().into_owned()),
+            },
+            detail: crate::sql::Place::parse(&path).map_or_else(|| path.to_string_lossy().into_owned(), |place| place.pretty()),
             target: Target::Path(path),
             check: Check::Nothing,
         })

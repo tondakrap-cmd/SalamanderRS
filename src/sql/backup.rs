@@ -368,10 +368,12 @@ impl Job<'_> {
                 let more: &[&str] = if file == VIEWS { &[] } else { &no_tables };
                 let options = [options, more].concat();
                 let request = Request { database, tables: &[], ignored, options: &options };
+                let known = errors.len();
                 self.dump_whole(&request, file, &staging, &mut files, errors)?;
-                // Old definitions need not fit the new tables, so the earlier backup stays whole.
+                // Old definitions need not fit the new tables, so the earlier backup stays whole,
+                // also when only some of the views could not be read.
                 let is_there = |name: &str| fs::symlink_metadata(directory.join(name)).is_ok();
-                if !files.iter().any(|name| name == file) && (is_there(file) || files.iter().any(|name| is_there(name))) {
+                if errors.len() > known && (is_there(file) || files.iter().any(|name| is_there(name))) {
                     return Err(KEPT.to_owned());
                 }
             }

@@ -517,6 +517,11 @@ fn check(database: &Database) {
     let views = &files(&temp.join("d/sal_kopie"))["_2_pohledy.sql"];
     assert!(views.contains("`prehled`") && views.contains("`a_prehled`"));
 
+    // But it does not replace a backup that has all views.
+    let before = raw("f/sal_kopie");
+    let result = run(&[root.join("sal_kopie")], &options(&temp.join("f"), Format::Sql, true));
+    assert!(result.done == 0 && result.errors[0].error.contains("b_rozbity") && raw("f/sal_kopie") == before, "{result:?}");
+
     // CSV.
     let result = run(std::slice::from_ref(&firma), &options(&temp.join("c"), Format::Csv, false));
     assert!(result.errors.is_empty(), "{:?}", result.errors);

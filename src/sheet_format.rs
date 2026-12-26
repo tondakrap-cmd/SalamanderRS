@@ -140,7 +140,9 @@ impl SheetNumber {
     }
 
     fn show_time(&self, code: &Code) -> Option<String> {
-        let seconds = (self.value * 86_400.0).round();
+        // A day without its time does not become the next one before midnight.
+        let only_date = code.date && !code.time;
+        let seconds = if only_date { self.value.floor() * 86_400.0 } else { (self.value * 86_400.0).round() };
         if let Some(unit) = code.elapsed {
             let total = seconds.abs();
             if total > 1e12 {
@@ -245,6 +247,9 @@ mod tests {
         for (value, format, expected) in [
             (46380.0, "dd.mm.yyyy", "24.12.2026"),
             (46380.0, "mm-dd-yy", "24.12.2026"),
+            (46380.999_999, "dd.mm.yyyy", "24.12.2026"),
+            (46380.999_999, "dd.mm.yyyy hh:mm", "25.12.2026 00:00"),
+            (59.999_999, "dd.mm.yyyy", "28.02.1900"),
             (46380.0, "[$-405]d\\. mmmm yyyy;@", "24.12.2026"),
             (46380.604_166_666_7, "m/d/yy h:mm", "24.12.2026 14:30"),
             (0.604_166_666_7, "h:mm", "14:30"),

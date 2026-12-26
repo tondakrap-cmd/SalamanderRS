@@ -241,16 +241,18 @@ impl WordWriter<'_> {
                         let cells: Vec<_> = row
                             .cells
                             .iter()
-                            .map(|cell| {
+                            .enumerate()
+                            .map(|(column, cell)| {
                                 let mut text = String::new();
                                 self.blocks(&cell.blocks, depth + 1, &mut text);
-                                CellText { text: one_line(&text), right: false }
+                                (column, CellText { text: one_line(&text), right: false })
                             })
+                            .filter(|(_, cell)| !cell.text.is_empty())
                             .collect();
-                        size += cells.iter().map(|cell| cell.text.len()).sum::<usize>();
+                        size += cells.iter().map(|(_, cell)| cell.text.len()).sum::<usize>();
                         rows.push(cells);
                     }
-                    write_table(&rows, output);
+                    self.truncated |= !write_table(&rows, self.limit, output);
                 }
                 Block::Table(_) => {}
             }
@@ -278,36 +280,49 @@ fn one_line(text: &str) -> String {
 
 // ---- Tables ----
 
-#[derive(Default)]
 struct CellText {
     text: String,
     /// Numbers are aligned to the right.
     right: bool,
 }
 
+/// Cells of a row that show something, with their columns in ascending order.
+type RowText = Vec<(usize, CellText)>;
+
 /// Writes the rows as columns of the same width. Long cells stay whole and only move the rest
-/// of their row.
-fn write_table(rows: &[Vec<CellText>], output: &mut String) {
+/// of their row. False when the output has reached the limit before the last row; in a table with
+/// few cells it is mostly space, which has to count too.
+fn write_table(rows: &[RowText], limit: usize, output: &mut String) -> bool {
     let mut widths = Vec::new();
-    for row in rows {
-        widths.resize(widths.len().max(row.len()), 0);
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = cell.text.chars().count().min(MAX_COLUMN_WIDTH).max(*width);
+    for (column, cell) in rows.iter().flatten() {
+        if widths.len() <= *column {
+            widths.resize(column + 1, 0);
         }
+        widths[*column] = cell.text.chars().count().min(MAX_COLUMN_WIDTH).max(widths[*column]);
     }
     for row in rows {
+        if output.len() >= limit {
+            return false;
+        }
         let start = output.len();
-        for (index, cell) in row.iter().enumerate() {
-            if index > 0 {
+        let mut next = 0;
+        for (column, cell) in row {
+            if next > 0 {
                 output.push_str(" │ ");
             }
-            let space = " ".repeat(widths[index].saturating_sub(cell.text.chars().count()));
+            for width in &widths[next..*column] {
+                output.extend(std::iter::repeat_n(' ', *width));
+                output.push_str(" │ ");
+            }
+            let space = " ".repeat(widths[*column].saturating_sub(cell.text.chars().count()));
             let (before, after) = if cell.right { (space.as_str(), "") } else { ("", space.as_str()) };
             output.extend([before, &cell.text, after]);
+            next = column + 1;
         }
         output.truncate(start + output[start..].trim_end().len());
         output.push('\n');
     }
+    true
 }
 
 // ---- Excel ----
@@ -336,12 +351,15 @@ impl SheetWriter {
             self.truncated = true;
             return false;
         }
-        let cells: Vec<_> = cells
+        let mut cells: Vec<_> = cells
             .filter_map(|(column, value, format)| {
                 let cell = cell_text(&value, &format, date_1904);
                 (!cell.text.is_empty()).then_some((column, cell))
             })
             .collect();
+        // A damaged file can have them in any order, or some twice.
+        cells.sort_by_key(|(column, _)| *column);
+        cells.dedup_by_key(|(column, _)| *column);
         if let Some((_, rows)) = self.sheets.last_mut().filter(|_| !cells.is_empty()) {
             self.rows += 1;
             self.size += cells.iter().map(|(_, cell)| cell.text.len() + 3).sum::<usize>();
@@ -358,6 +376,10 @@ impl SheetWriter {
             self.sheets.pop_if(|(_, rows)| rows.is_empty());
         }
         for (heading, rows) in self.sheets {
+            if text.len() >= self.limit.text {
+                self.truncated = true;
+                break;
+            }
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -371,19 +393,15 @@ impl SheetWriter {
             let mut columns: Vec<u32> = rows.iter().flat_map(|(_, cells)| cells.iter().map(|(column, _)| *column)).collect();
             columns.sort_unstable();
             columns.dedup();
-            let mut table = vec![std::iter::once(CellText::default())
-                .chain(columns.iter().map(|column| CellText { text: col_letters(*column), right: false }))
-                .collect::<Vec<_>>()];
-            for (index, cells) in rows {
-                let mut row = vec![CellText { text: (index + 1).to_string(), right: true }];
-                for (column, cell) in cells {
-                    let position = 1 + columns.binary_search(&column).unwrap_or_default();
-                    row.resize_with(position.max(row.len()), CellText::default);
-                    row.push(cell);
-                }
-                table.push(row);
-            }
-            write_table(&table, &mut text);
+            let letters = columns.iter().map(|column| CellText { text: col_letters(*column), right: false });
+            let heading = CellText { text: String::new(), right: false };
+            let mut table: Vec<RowText> = vec![std::iter::once(heading).chain(letters).enumerate().collect()];
+            table.extend(rows.into_iter().map(|(index, cells)| {
+                let number = CellText { text: (index + 1).to_string(), right: true };
+                let cells = cells.into_iter().filter_map(|(column, cell)| Some((1 + columns.binary_search(&column).ok()?, cell)));
+                std::iter::once((0, number)).chain(cells).collect()
+            }));
+            self.truncated |= !write_table(&table, self.limit.text, &mut text);
         }
         let sheets = match count {
             1 => "1 list".to_owned(),
@@ -641,6 +659,38 @@ pub mod tests {
             assert!(text.status.ends_with("5 listů"));
         }
         assert!(!files.text("a.xlsx", &data, Limit { rows: 250, text: 100_000 }).truncated);
+    }
+
+    /// Every cell in its own column, so nearly all of the table is only space.
+    #[test]
+    fn space_in_tables_counts_too() {
+        let files = Files::new();
+        let rows: String = (0..1000)
+            .map(|index| format!(r#"<row r="{0}"><c r="{1}{0}"><v>7</v></c></row>"#, index + 1, col_letters(index)))
+            .collect();
+        let data = craft_xlsx::testing::workbook(&[("a", &rows), ("b", &rows)], &[]).unwrap();
+        let text = files.text("a.xlsx", &data, Limit { rows: 100_000, text: 100_000 });
+        // One row more may be there.
+        assert!(text.truncated && text.text.len() < 110_000, "{}", text.text.len());
+        assert!(!text.text.contains("List b"));
+        assert!(text.text.lines().any(|line| line.ends_with(" 7")));
+
+        let mut table = Table::new(500, 20, 400.0);
+        for (index, row) in table.rows.iter_mut().enumerate() {
+            let paragraph = Paragraph::with_text("dlouhý text buňky", CharProps::default());
+            row.cells[index % 20].blocks = vec![craft_wordmodel::para_block(paragraph)];
+        }
+        let mut document = WordDocument::new();
+        document.body = vec![Arc::new(Block::Table(table))];
+        let text = files.text("a.docx", &craft_docx::write(&document).unwrap(), LIMIT);
+        assert!(text.truncated && text.text.len() < 11_000, "{}", text.text.len());
+    }
+
+    #[test]
+    fn cells_out_of_order() {
+        let rows = r#"<row r="1"><c r="C1"><v>3</v></c><c r="A1"><v>1</v></c><c r="C1"><v>4</v></c></row>"#;
+        let data = craft_xlsx::testing::workbook(&[("a", rows)], &[]).unwrap();
+        assert_eq!(Files::new().text("a.xlsx", &data, LIMIT).text, "List a\n\n  │ A │ C\n1 │ 1 │ 3\n");
     }
 
     #[test]

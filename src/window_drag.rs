@@ -25,6 +25,8 @@ pub(super) struct Dragged {
     paths: Vec<PathBuf>,
     /// An item that is not marked is dragged alone, whatever else is marked.
     alone: bool,
+    /// Shift was held when the dragging began.
+    shift: bool,
 }
 
 /// A dragging as a panel under the pointer sees it.
@@ -79,12 +81,57 @@ fn highlight(state: &WindowState, row: Option<gtk::Widget>) {
     }
 }
 
-/// Shift allows only moving; otherwise the items are copied.
+/// What dropping does when only some actions are left; without Shift there are both.
 fn kind(actions: gdk::DragAction) -> OpKind {
     if actions.contains(gdk::DragAction::COPY) {
         OpKind::Copy
     } else {
         OpKind::Move
+    }
+}
+
+fn kind_by_shift(shift: bool) -> OpKind {
+    if shift {
+        OpKind::Move
+    } else {
+        OpKind::Copy
+    }
+}
+
+/// Whether Shift is held now. While dragging, Wayland tells it only to the compositor.
+fn is_shift_held(display: &gdk::Display) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // GTK does not know the state of the keyboard there.
+        let _ = display;
+        unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) < 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let keyboard = display.default_seat().and_then(|seat| seat.keyboard());
+        keyboard.is_some_and(|keyboard| keyboard.modifier_state().contains(gdk::ModifierType::SHIFT_MASK))
+    }
+}
+
+/// What the pointer should promise about our own items.
+fn promised(backend: &gdk::Backend, actions: gdk::DragAction, at_start: bool, now: bool) -> OpKind {
+    match backend {
+        // Shift does not change the actions there.
+        gdk::Backend::Win32 => kind_by_shift(now),
+        // The compositor prefers what we say, unless keys pressed later say something else. Repeating
+        // its choice would keep it after the keys are released.
+        gdk::Backend::Wayland => kind_by_shift(at_start),
+        _ => kind(actions),
+    }
+}
+
+/// What to do with our own items that were dropped.
+fn chosen(backend: &gdk::Backend, actions: gdk::DragAction, now: bool) -> OpKind {
+    match backend {
+        // The actions change only when the pointer moves, not with the key.
+        gdk::Backend::X11 => kind_by_shift(now),
+        _ => kind(actions),
     }
 }
 
@@ -94,7 +141,12 @@ fn moved(state: &WindowState, which: WhichPanel, drop: &gdk::Drop, x: f64, y: f6
     let own = dragged.as_ref().filter(|_| drop.drag().is_some());
     let coming = own.map_or(Coming::Files, Coming::Own);
     let found = target(state, which, &coming, x, y);
-    let action = match (&found, kind(drop.actions()), own) {
+    let display = drop.display();
+    let kind = own.map_or_else(
+        || kind(drop.actions()),
+        |own| promised(&display.backend(), drop.actions(), own.shift, is_shift_held(&display)),
+    );
+    let action = match (&found, kind, own) {
         (None, ..) => gdk::DragAction::empty(),
         (_, OpKind::Copy, _) => gdk::DragAction::COPY,
         (_, OpKind::Move, Some(_)) => gdk::DragAction::MOVE,
@@ -110,7 +162,6 @@ type Work = Box<dyn FnOnce(&gtk::ApplicationWindow, &Rc<WindowState>)>;
 
 fn dropped(state: &WindowState, which: WhichPanel, drop: &gdk::Drop, value: &glib::Value, x: f64, y: f64) -> Option<Work> {
     let dragged = state.dragged.borrow();
-    let kind = kind(drop.actions());
     let Some(dragged) = dragged.as_ref().filter(|_| drop.drag().is_some()) else {
         let files = value.get::<gdk::FileList>().ok()?.files();
         let paths: Vec<PathBuf> = files.iter().filter_map(|file| file.path()).collect();
@@ -126,6 +177,8 @@ fn dropped(state: &WindowState, which: WhichPanel, drop: &gdk::Drop, value: &gli
     };
     let (destination, _) = target(state, which, &Coming::Own(dragged), x, y)?;
     let (source, paths, alone) = (dragged.source, dragged.paths.clone(), dragged.alone);
+    let display = drop.display();
+    let kind = chosen(&display.backend(), drop.actions(), is_shift_held(&display));
     let is_plain = is_local(state.panel(source)) && is_local(state.panel(which));
     Some(Box::new(move |window, state| {
         set_active_panel(state, source);
@@ -159,7 +212,8 @@ fn prepare(state: &WindowState, which: WhichPanel, x: f64, y: f64) -> Option<gdk
         let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
         content.push(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()));
     }
-    state.dragged.replace(Some(Dragged { source: which, paths, alone }));
+    let shift = is_shift_held(&panel.view().display());
+    state.dragged.replace(Some(Dragged { source: which, paths, alone, shift }));
     Some(gdk::ContentProvider::new_union(&content))
 }
 
@@ -232,7 +286,7 @@ mod tests {
     #[test]
     fn destinations() {
         let path = |path: &str| PathBuf::from(path);
-        let dragged = Dragged { source: WhichPanel::Left, paths: vec![path("/a/x"), path("/a/dir")], alone: false };
+        let dragged = Dragged { source: WhichPanel::Left, paths: vec![path("/a/x"), path("/a/dir")], alone: false, shift: false };
         let own = Coming::Own(&dragged);
         let shown = Path::new("/b");
         assert_eq!(destination(&own, false, shown, None), Some(path("/b")));
@@ -245,7 +299,23 @@ mod tests {
 
     #[test]
     fn shift_moves() {
-        assert!(kind(gdk::DragAction::COPY | gdk::DragAction::MOVE) == OpKind::Copy);
-        assert!(kind(gdk::DragAction::MOVE) == OpKind::Move);
+        use gdk::Backend::{Wayland, Win32, X11};
+        const COPY: gdk::DragAction = gdk::DragAction::COPY;
+        const MOVE: gdk::DragAction = gdk::DragAction::MOVE;
+        let both = COPY | MOVE;
+        // Held all the time, as the actions come from GTK.
+        assert!(promised(&X11, MOVE, true, true) == OpKind::Move && chosen(&X11, MOVE, true) == OpKind::Move);
+        assert!(promised(&Wayland, both, true, true) == OpKind::Move && chosen(&Wayland, MOVE, false) == OpKind::Move);
+        assert!(promised(&Win32, both, true, true) == OpKind::Move && chosen(&Win32, MOVE, true) == OpKind::Move);
+        // Pressed only over the target, without moving the pointer.
+        assert!(chosen(&X11, both, true) == OpKind::Move);
+        // Released there.
+        assert!(chosen(&X11, MOVE, false) == OpKind::Copy);
+        assert!(promised(&Wayland, MOVE, false, false) == OpKind::Copy);
+        assert!(promised(&Win32, both, true, false) == OpKind::Copy);
+        // Not at all.
+        for backend in &[X11, Wayland, Win32] {
+            assert!(promised(backend, both, false, false) == OpKind::Copy && chosen(backend, COPY, false) == OpKind::Copy);
+        }
     }
 }

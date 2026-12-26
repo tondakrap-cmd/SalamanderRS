@@ -1,6 +1,7 @@
 //! Browsing and backups of real servers. MariaDB is started here when it is installed. Another
 //! server can be tested, too: `SALAMANDER_TEST_DATABASE=address:port:user:password` with a user
-//! that may do anything. The tests delete its databases `sal_firma` and `sal_kopie`.
+//! that may do anything. The tests touch only databases and accounts that they have created, and
+//! delete them at the end. They fail when there already is a database with a name they need.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::backup::{Format, Options};
 use super::*;
-use crate::remote::servers::{Protocol, Server, Tls};
+use crate::remote::servers::{Protocol, Tls};
 use crate::sodium::Secret;
 
 const PASSWORD: &str = "tajné;heslo \"#";
@@ -119,7 +120,10 @@ impl Database {
             let options = options.prefer_socket(false).user(Some(self.server.user.as_str())).pass(Some(self.password.as_str()));
             mysql::Conn::new(options.ssl_opts(tls))
         };
-        open(Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true))).or_else(|_| open(None)).unwrap()
+        match open(Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true))) {
+            Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => open(None).unwrap(),
+            result => result.unwrap(),
+        }
     }
 
     fn fill(&self) {
@@ -218,6 +222,34 @@ impl Relay {
     }
 }
 
+/// Databases of the test alone, which end with it even when the test fails.
+struct Created<'a> {
+    database: &'a Database,
+    names: Vec<String>,
+}
+
+impl Created<'_> {
+    fn new<'a>(database: &'a Database, names: &[&str]) -> Created<'a> {
+        let mut created = Created { database, names: Vec::new() };
+        let mut admin = database.admin();
+        for name in names {
+            // Fails when there is one of somebody else.
+            admin.query_drop(format!("CREATE DATABASE {name} CHARACTER SET utf8mb4")).unwrap();
+            created.names.push((*name).to_owned());
+        }
+        created
+    }
+}
+
+impl Drop for Created<'_> {
+    fn drop(&mut self) {
+        let mut admin = self.database.admin();
+        for name in &self.names {
+            let _ = admin.query_drop(format!("DROP DATABASE {name}"));
+        }
+    }
+}
+
 /// An account of the test alone, which ends with it even when the test fails.
 struct Account<'a> {
     database: &'a Database,
@@ -228,6 +260,14 @@ struct Account<'a> {
 impl Account<'_> {
     /// Has only `rights` to `sal_firma`. Its name also has what is special in the options of programs.
     fn with<'a>(database: &'a Database, rights: &str) -> Account<'a> {
+        // Alone, the underscore usually means any letter.
+        let mode = database.admin().query_first::<(String, String), _>("SHOW GLOBAL VARIABLES LIKE 'partial_revokes'").unwrap();
+        let is_literal = mode.is_some_and(|(_, value)| value == "ON");
+        Account::granted(database, &[(rights, if is_literal { "sal_firma" } else { "sal\\_firma" })])
+    }
+
+    /// With rights to databases like the patterns.
+    fn granted<'a>(database: &'a Database, grants: &[(&str, &str)]) -> Account<'a> {
         let random = crate::sodium::random_hex;
         let account = Account { database, name: format!("sal \"#\\{}", random(8)), password: random(16) };
         let mut admin = database.admin();
@@ -236,7 +276,9 @@ impl Account<'_> {
             std::mem::forget(account);
             panic!("{error}");
         }
-        admin.query_drop(format!("GRANT {rights} ON sal_firma.* TO {}", account.quoted())).unwrap();
+        for (rights, pattern) in grants {
+            admin.query_drop(format!("GRANT {rights} ON `{pattern}`.* TO {}", account.quoted())).unwrap();
+        }
         account
     }
 
@@ -257,10 +299,7 @@ impl Drop for Account<'_> {
     }
 }
 
-const SEED: [&str; 19] = [
-    "DROP DATABASE IF EXISTS sal_firma",
-    "DROP DATABASE IF EXISTS sal_kopie",
-    "CREATE DATABASE sal_firma CHARACTER SET utf8mb4",
+const SEED: [&str; 15] = [
     "USE sal_firma",
     "CREATE TABLE zakaznici (id INT PRIMARY KEY AUTO_INCREMENT, jmeno VARCHAR(80), poznamka TEXT, sleva DECIMAL(8,2), \
      od DATE, logo BLOB, aktivni BIT(1), misto POINT) COMMENT='Zákazníci firmy'",
@@ -282,7 +321,6 @@ const SEED: [&str; 19] = [
     "CREATE PROCEDURE soucet(IN kdo INT) BEGIN SELECT SUM(castka) FROM objednavky WHERE zakaznik = kdo; END",
     "CREATE FUNCTION dvakrat(x INT) RETURNS INT DETERMINISTIC RETURN x * 2",
     "CREATE EVENT uklid ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' DO DELETE FROM prazdna",
-    "CREATE DATABASE sal_kopie CHARACTER SET utf8mb4",
 ];
 const TABLES: [&str; 5] = ["%2E%2E.sql", "divná%2Ftabulka%25%3F.x.sql", "objednavky.sql", "prazdna.sql", "zakaznici.sql"];
 
@@ -298,6 +336,7 @@ fn files(directory: &Path) -> BTreeMap<String, String> {
 }
 
 fn check(database: &Database) {
+    let _created = Created::new(database, &["sal_firma", "sal_kopie", "sal1firma"]);
     database.fill();
     let connection = database.connect(Tls::Auto, None).unwrap();
     let root = Place::root(&connection.server.id);
@@ -361,27 +400,46 @@ fn check(database: &Database) {
     let result = run(&[root.join("information_schema")], &options(&temp.join("a"), Format::Sql, false));
     assert!(result.errors.len() == 1 && result.done == 0);
 
-    // What could not be read, does not replace what is there.
+    // When a part could not be read, the earlier backup stays whole, although the data are newer.
+    let mut admin = database.admin();
+    admin.query_drop("INSERT INTO sal_firma.prazdna VALUES (5)").unwrap();
+    let raw = |directory: &str| -> BTreeMap<PathBuf, Vec<u8>> {
+        let paths = fs::read_dir(temp.join(directory)).unwrap().map(|entry| entry.unwrap().path());
+        paths.map(|path| (path.clone(), fs::read(&path).unwrap())).collect()
+    };
     #[cfg(unix)]
-    for (failing, keeps_all) in [("--force", false), ("--skip-triggers", true)] {
+    for part in ["--force", "--routines", "--triggers", "--events", "--opt"] {
         use std::os::unix::fs::PermissionsExt;
-        let before = files(&temp.join("a/sal_firma"));
+        let before = raw("a/sal_firma");
         let broken = temp.join("broken");
-        // The options with this one end in the middle.
-        let only = if keeps_all { r#"case "$*" in *--routines*|*--events*|*--force*) ;; *"# } else { r#"case "$*" in *"# };
-        let script = format!("#!/bin/sh\n{only}{failing}*) echo '-- cut'; echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n", program.path.display());
+        // The last one stands for the tables.
+        let condition = if part == "--opt" { "*--no-data*|*--force*|*--version*) ;; *)".to_owned() } else { format!("*{part}*)") };
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in {condition} echo '-- cut'; echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n",
+            program.path.display()
+        );
         fs::write(&broken, script).unwrap();
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
         let options = Options { program: Some(broken), ..options(&temp.join("a"), Format::Sql, true) };
         let result = run(std::slice::from_ref(&firma), &options);
-        assert!(result.errors.len() == 1 && result.errors[0].error.contains("lost"), "{:?}", result.errors);
-        assert_eq!(result.done, if keeps_all { 0 } else { 9 });
-        let after = files(&temp.join("a/sal_firma"));
-        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-        assert!(after["_2_pohledy.sql"] == before["_2_pohledy.sql"] && after["_0_databaze.sql"].contains("--   _2_pohledy.sql"));
-        assert!(!keeps_all || after == before);
+        assert!(result.done == 0 && result.errors[0].error.contains("lost"), "{part}: {result:?}");
+        assert!(raw("a/sal_firma") == before, "{part}");
         assert_eq!(fs::read_dir(temp.join("a")).unwrap().count(), 2);
     }
+    // Neither when its list of files is damaged.
+    let list = temp.join("a/sal_firma/_0_databaze.sql");
+    let whole = fs::read(&list).unwrap();
+    let text = String::from_utf8(whole.clone()).unwrap();
+    // Without its end, or also without the last file.
+    let cuts = [text.rfind("-- ").unwrap(), text.rfind("--   ").unwrap()];
+    for cut in cuts {
+        fs::write(&list, &text[..cut]).unwrap();
+        let before = raw("a/sal_firma");
+        let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, true));
+        assert!(result.done == 0 && result.errors[0].error.contains("poškozený") && raw("a/sal_firma") == before, "{result:?}");
+    }
+    fs::write(&list, whole).unwrap();
+    admin.query_drop("DELETE FROM sal_firma.prazdna").unwrap();
 
     // Chosen tables.
     let chosen = [firma.join("objednavky"), firma.join("prehled"), firma.join("..")];
@@ -390,9 +448,49 @@ fn check(database: &Database) {
     let found = files(&temp.join("b"));
     assert_eq!(found.keys().collect::<Vec<_>>(), ["%2E%2E.sql", "objednavky.sql", "objednavky.triggery.sql", "prehled.sql"]);
     assert_eq!(found["objednavky.sql"], first["objednavky.sql"]);
+    // Triggers of an older table must not stay next to a new one.
+    fs::write(temp.join("b/prazdna.triggery.sql"), "old").unwrap();
+    let before = raw("b");
+    let result = run(&[firma.join("prazdna")], &options(&temp.join("b"), Format::Sql, true));
+    assert!(result.done == 0 && result.errors[0].error.contains("prazdna.triggery.sql") && raw("b") == before, "{result:?}");
+    let result = run(&chosen, &options(&temp.join("b"), Format::Sql, true));
+    assert!(result.done == 4 && result.errors.is_empty(), "{result:?}");
+    // Neither a new table next to an old view or old triggers, not even when it had none before.
+    #[cfg(unix)]
+    for part in ["sal_firma prehled", "--triggers"] {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = temp.join("h");
+        let chosen = [firma.join("objednavky"), firma.join("prehled")];
+        let _ = fs::remove_dir_all(&dest);
+        assert!(run(&chosen, &options(&dest, Format::Sql, false)).errors.is_empty());
+        if part == "--triggers" {
+            fs::remove_file(dest.join("objednavky.triggery.sql")).unwrap();
+        }
+        let before = raw("h");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka + 1").unwrap();
+        let broken = temp.join("broken");
+        let script = format!("#!/bin/sh\ncase \"$*\" in *'{part}'*) echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n", program.path.display());
+        fs::write(&broken, script).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options { program: Some(broken), ..options(&dest, Format::Sql, true) };
+        let result = run(&chosen, &options);
+        assert!(result.done == 0 && result.errors[0].error.contains("lost"), "{part}: {result:?}");
+        assert!(raw("h") == before, "{part}");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka - 1").unwrap();
+    }
+    // A table whose name looks like triggers of another one.
+    admin.query_drop("CREATE TABLE sal_firma.`prazdna.triggery` (a INT)").unwrap();
+    let similar = [firma.join("prazdna"), firma.join("prazdna.triggery")];
+    for overwrite in [false, true] {
+        let result = run(&similar, &options(&temp.join("i"), Format::Sql, overwrite));
+        assert!(result.done == 2 && result.errors.is_empty(), "{result:?}");
+    }
+    let before = raw("i");
+    let result = run(&similar[..1], &options(&temp.join("i"), Format::Sql, true));
+    assert!(result.done == 0 && !result.errors[0].error.contains("smažte") && raw("i") == before, "{result:?}");
+    admin.query_drop("DROP TABLE sal_firma.`prazdna.triggery`").unwrap();
 
     // Overwriting a backup of the whole database leaves nothing obsolete there, only files of others.
-    let mut admin = database.admin();
     for statement in ["CREATE TABLE sal_kopie.zrusena (a INT)", "CREATE TRIGGER sal_kopie.zr BEFORE INSERT ON sal_kopie.zrusena FOR EACH ROW SET NEW.a = 1"] {
         admin.query_drop(statement).unwrap();
     }
@@ -418,6 +516,11 @@ fn check(database: &Database) {
     assert!(result.errors.len() == 1 && result.errors[0].error.contains("b_rozbity"), "{:?}", result.errors);
     let views = &files(&temp.join("d/sal_kopie"))["_2_pohledy.sql"];
     assert!(views.contains("`prehled`") && views.contains("`a_prehled`"));
+
+    // But it does not replace a backup that has all views.
+    let before = raw("f/sal_kopie");
+    let result = run(&[root.join("sal_kopie")], &options(&temp.join("f"), Format::Sql, true));
+    assert!(result.done == 0 && result.errors[0].error.contains("b_rozbity") && raw("f/sal_kopie") == before, "{result:?}");
 
     // CSV.
     let result = run(std::slice::from_ref(&firma), &options(&temp.join("c"), Format::Csv, false));
@@ -463,6 +566,9 @@ fn check(database: &Database) {
     let account = Account::with(database, "SELECT, SHOW VIEW, TRIGGER, EVENT");
     let reader = account.connect();
     let place = Place::root(&reader.server.id).join("sal_firma");
+    let visible = read_directory(&Place::root(&reader.server.id)).unwrap();
+    let visible: Vec<&str> = visible.entries.iter().filter_map(|entry| entry.name.to_str()).filter(|name| name.starts_with("sal")).collect();
+    assert_eq!(visible, ["sal_firma"]);
     let result = backup::run(&reader, &[place], &options(&temp.join("e"), Format::Sql, false), &AtomicBool::new(false), &mut |_| {});
     let found = files(&temp.join("e/sal_firma"));
     for name in TABLES.iter().chain(&["_2_pohledy.sql", "_3_triggery.sql", "_4_udalosti.sql"]) {
@@ -494,16 +600,44 @@ fn check(database: &Database) {
     reader.disconnect();
     drop(account);
 
-    settings(database);
-    cancel(database, &connection, &mut admin);
-    for name in ["sal_firma", "sal_kopie"] {
-        admin.query_drop(format!("DROP DATABASE {name}")).unwrap();
+    hidden_triggers(database, &connection);
+    if database.process.is_some() {
+        settings(database);
     }
+    cancel(database, &connection, &mut admin);
     connection.disconnect();
     assert!(read_directory(&root).is_err());
 }
 
-/// The session is always as the settings of the server and the panel say.
+/// A right that only seems to be to the database does not let the account replace a backup with
+/// triggers, which the server hides from it.
+fn hidden_triggers(database: &Database, connection: &Connection) {
+    // Patterns with it fit only databases of this test.
+    let prefix = format!("sal{}", crate::sodium::random_hex(6));
+    let (first, second) = (format!("{prefix}1eu"), format!("{prefix}b"));
+    let _created = Created::new(database, &[&first, &second]);
+    let mut admin = database.admin();
+    for (name, patterns) in [(&first, [first.clone(), format!("{prefix}_eu")]), (&second, [format!("{prefix}_"), format!("{prefix}%")])] {
+        admin.query_drop(format!("CREATE TABLE {name}.t (a INT)")).unwrap();
+        admin.query_drop(format!("CREATE TRIGGER {name}.tr BEFORE INSERT ON {name}.t FOR EACH ROW SET NEW.a = 1")).unwrap();
+        let options = Options { dest: database.temp.path().join("hidden"), format: Format::Sql, overwrite: true, program: None };
+        let run = |connection: &Connection| {
+            backup::run(connection, &[Place::root(&connection.server.id).join(name)], &options, &AtomicBool::new(false), &mut |_| {})
+        };
+        assert!(run(connection).errors.is_empty());
+        let before = files(&options.dest.join(name));
+        assert!(before.contains_key("_3_triggery.sql"));
+        let account = Account::granted(database, &[("SELECT, SHOW VIEW", &patterns[0]), ("TRIGGER", &patterns[1])]);
+        let reader = account.connect();
+        let result = run(&reader);
+        assert!(result.done == 0 && result.errors.len() == 1, "{result:?}");
+        assert!(files(&options.dest.join(name)) == before);
+        reader.disconnect();
+    }
+}
+
+/// The session is always as the settings of the server and the panel say. Only for a server
+/// started here: some of the sessions are not encrypted.
 fn settings(database: &Database) {
     let relay = Relay::to(&database.server);
     let through = Database { process: None, server: Server { port: relay.port, ..database.server.clone() }, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
@@ -636,11 +770,10 @@ fn login_file(database: &Database) {
     admin.query_drop(format!("GRANT ALL ON *.* TO '{user}'@'%'")).unwrap();
     let server = Database::server(other.server.port, &database.server.user);
     let wrong = Database { process: None, server, password: database.password.clone(), authority: None, temp: tempfile::tempdir().unwrap() };
+    let _created = [database, &wrong].map(|server| Created::new(server, &["sal_firma"]));
     for (server, value) in [(database, "right"), (&wrong, "wrong")] {
         let mut admin = server.admin();
-        for statement in ["DROP DATABASE IF EXISTS sal_firma", "CREATE DATABASE sal_firma", "CREATE TABLE sal_firma.t (a CHAR(5))"] {
-            admin.query_drop(statement).unwrap();
-        }
+        admin.query_drop("CREATE TABLE sal_firma.t (a CHAR(5))").unwrap();
         admin.query_drop(format!("INSERT INTO sal_firma.t VALUES ('{value}')")).unwrap();
     }
     let file = other.temp.path().join("login.cnf");
@@ -651,7 +784,6 @@ fn login_file(database: &Database) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "sql::tests::dump_with_a_login_file"]).env("SALAMANDER_TEST_LOGIN", "1").env("MYSQL_TEST_LOGIN_FILE", &file);
     let output = command.output().unwrap();
-    database.admin().query_drop("DROP DATABASE sal_firma").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
 }
 
@@ -685,6 +817,23 @@ fn paths_of_databases_and_tables() {
     assert_eq!(parse("mysql:///a"), None);
     assert_eq!(parse("sftp://ab12/a"), None);
     assert!(!place.path().is_absolute());
+}
+
+#[test]
+fn shown_address_leads_back_to_the_server() {
+    let users = ["a%2Fb", "a/b", "a\\b", "a%b", "me", ""];
+    let servers: Vec<Server> = users.iter().map(|user| Server { id: format!("id {user}"), ..Database::server(3307, user) }).collect();
+    let servers: Vec<&Server> = servers.iter().collect();
+    for server in &servers {
+        let shown = format!("{SCHEME}{}/firma", encode(&server.label()));
+        let place = Place::parse(Path::new(&shown)).unwrap();
+        assert_eq!(place.database.as_deref(), Some("firma"), "{shown}");
+        assert_eq!(find(&servers, &place.id).unwrap().id, server.id, "{shown}");
+    }
+    // As a user would type it.
+    assert_eq!(find(&servers, "a%b@127.0.0.1:3307").unwrap().user, "a%b");
+    assert_eq!(find(&servers, "127.0.0.1:3307").unwrap().user, "");
+    assert!(find(&servers, "you@127.0.0.1:3307").is_none());
 }
 
 #[test]

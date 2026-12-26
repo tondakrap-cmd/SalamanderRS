@@ -19,6 +19,7 @@ use mysql::Value;
 
 use crate::document;
 use crate::model::{count, format_bytes_exact, DirectoryListing, EntryKind, FileEntry};
+use crate::remote::servers::Server;
 use crate::remote::{log, wire_path};
 use conn::{Connection, Encryption};
 
@@ -140,9 +141,9 @@ impl Place {
         names.next().is_none().then_some(place)
     }
 
-    /// Human readable location, e.g. `mysql://me@host/database`.
+    /// Human readable location, e.g. `mysql://me@host/database`, which [`Place::resolve`] understands.
     pub fn pretty(&self) -> String {
-        let label = conn::get(&self.id).map(|connection| connection.label()).unwrap_or_else(|| self.id.clone());
+        let label = conn::get(&self.id).map(|connection| encode(&connection.label())).unwrap_or_else(|| self.id.clone());
         format!("{SCHEME}{label}{}", self.inner())
     }
 
@@ -150,14 +151,19 @@ impl Place {
     pub fn resolve(path: &Path) -> Option<Place> {
         let mut place = Place::parse(path)?;
         if conn::get(&place.id).is_none() {
-            let known = conn::all().into_iter().find(|connection| {
-                let server = &connection.server;
-                connection.label() == place.id || server.host == place.id || server.name == place.id
-            })?;
-            place.id = known.server.id.clone();
+            let connections = conn::all();
+            let servers: Vec<_> = connections.iter().map(|connection| &connection.server).collect();
+            place.id = find(&servers, &place.id)?.id.clone();
         }
         Some(place)
     }
+}
+
+/// The server that is called so in a path. What the panel shows goes before what a user could type.
+fn find<'a>(servers: &[&'a Server], authority: &str) -> Option<&'a Server> {
+    let shown = servers.iter().find(|server| encode(&server.label()) == authority);
+    let typed = || servers.iter().find(|server| server.label() == authority || server.host == authority || server.name == authority);
+    shown.or_else(typed).copied()
 }
 
 /// An identifier in a statement.

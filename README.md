@@ -192,7 +192,8 @@ složka, tím větší plocha
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
     procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí
     `_0_`, tabulky, `_1_` až `_4_`, např. `mariadb --comments --default-character-set=utf8mb4 -u já -p firma < zakaznici.sql`
-    Nové soubory nahradí starší zálohu až hotové a všechny najednou, jinak zůstane původní.
+    Nové soubory nahradí starší zálohu až hotové a všechny najednou; když se některou část nepodaří
+    přečíst, zůstane původní.
     Při přepsání starší zálohy celé databáze zmizí i její soubory, které už v databázi nic nemají;
     jejich seznam je na konci `_0_databaze.sql` a jiných souborů ve složce se to netýká
   - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí. Text, který by
@@ -477,9 +478,9 @@ potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
 
 Testy databází spustí vlastní `mariadbd` (balíčky `mariadb-server-core` a `mariadb-client`), jinak
 se přeskočí. Jiný server, např. MySQL, se zkouší s proměnnou
-`SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm mažou
-databáze `sal_firma` a `sal_kopie` a na chvíli založí vlastní účet s náhodným jménem; cizích účtů a spojení
-se nedotknou.
+`SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm na chvíli založí
+databáze `sal_firma`, `sal_kopie`, `sal1firma` a několik databází a účtů s náhodným jménem. Když některá
+databáze už existuje, test skončí chybou a nechá ji být; cizích účtů a spojení se nedotkne.
 
 ## Licence
 

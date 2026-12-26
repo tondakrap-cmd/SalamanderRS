@@ -21,6 +21,8 @@ const EVENTS: &str = "_4_udalosti.sql";
 /// The list of all files at the end of [`DATABASE`].
 const FILES: &str = "-- Soubory zálohy:\n";
 const FILE: &str = "--   ";
+/// Before the number of files at the very end, so that a list that was cut is recognized.
+const FILES_END: &str = "-- Konec seznamu, souborů: ";
 /// The server makes their content itself.
 const VIRTUAL: [&str; 3] = ["information_schema", "performance_schema", "sys"];
 
@@ -79,12 +81,27 @@ fn file_name(name: &str) -> String {
     output
 }
 
+/// After the name of a table chosen alone.
+const TABLE_TRIGGERS: &str = ".triggery.sql";
+
 /// Files of an earlier backup by its [`DATABASE`]. Other files in the directory are not ours.
-fn listed(path: &Path) -> Vec<String> {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let Some((_, list)) = text.rsplit_once(FILES) else { return Vec::new() };
-    let names = list.lines().map_while(|line| line.strip_prefix(FILE));
-    names.filter(|name| name.ends_with(".sql") && !name.contains(['/', '\\', ':'])).map(str::to_owned).collect()
+/// When the list cannot be understood, it is not known what to replace.
+fn listed(path: &Path) -> Result<Vec<String>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("seznam souborů dřívější zálohy {} nejde přečíst: {error}; zvolte jinou složku", path.to_string_lossy())),
+    };
+    let list = text.rsplit_once(FILES).and_then(|(_, list)| {
+        let (list, end) = list.rsplit_once(FILES_END)?;
+        let names: Vec<_> = list.lines().map(|line| line.strip_prefix(FILE)).collect();
+        (end == format!("{}\n", names.len())).then_some(names)
+    });
+    let is_ours = |name: &&str| name.ends_with(".sql") && !name.contains(['/', '\\', ':']);
+    let names = list.and_then(|lines| lines.into_iter().map(|name| name.filter(is_ours).map(str::to_owned)).collect::<Option<Vec<_>>>());
+    names
+        .filter(|names| names.iter().any(|name| name == DATABASE))
+        .ok_or_else(|| format!("v {} chybí seznam souborů dřívější zálohy, nebo je poškozený; zvolte jinou složku", path.to_string_lossy()))
 }
 
 /// Whether the pattern of a grant, where `_` and `%` can be escaped, fits the name of a database.
@@ -99,25 +116,33 @@ fn is_like(name: &[u8], pattern: &[u8]) -> bool {
 }
 
 /// Whether the account has one of the rights to the whole database, by its `SHOW GRANTS`. What is
-/// not understood is not a proof.
-fn is_granted(grants: &[String], database: &str, rights: &[&str], global: &[&str]) -> bool {
-    let parse = |line: &str, verb: &str| -> Option<(Vec<String>, bool)> {
-        let (list, rest) = line.strip_prefix(verb)?.split_once(" ON ")?;
-        let is_global = rest.starts_with("*.* ");
-        if !is_global {
-            let (pattern, _) = rest.strip_prefix('`')?.split_once("`.* ")?;
-            if !is_like(database.as_bytes(), pattern.replace("``", "`").as_bytes()) {
-                return None;
-            }
-        }
-        Some((list.split(',').map(|right| right.trim().to_uppercase()).collect(), is_global))
+/// not understood is not a proof. With `literal` patterns, as with `partial_revokes` of MySQL,
+/// `_`, `%` and also a backslash stand only for themselves.
+fn is_granted(grants: &[String], literal: bool, database: &str, rights: &[&str], global: &[&str]) -> bool {
+    let is_ours = |pattern: &str| match literal {
+        true => pattern == database,
+        false => is_like(database.as_bytes(), pattern.as_bytes()),
     };
-    let fits = |(list, is_global): &(Vec<String>, bool)| {
-        list.iter().any(|right| right.starts_with("ALL PRIVILEGES") || rights.contains(&&**right) || *is_global && global.contains(&&**right))
+    let has = |list: &str, more: &[&str]| {
+        let mut list = list.split(',').map(|right| right.trim().to_uppercase());
+        list.any(|right| right.starts_with("ALL PRIVILEGES") || rights.contains(&&*right) || more.contains(&&*right))
+    };
+    // Rights to everything and to databases with a name like this.
+    let parse = |line: &str, verb: &str| {
+        let (list, place) = line.strip_prefix(verb)?.split_once(" ON ")?;
+        if place.starts_with("*.* ") {
+            return Some((has(list, global), true));
+        }
+        let (pattern, _) = place.strip_prefix('`')?.split_once("`.* ")?;
+        is_ours(&pattern.replace("``", "`")).then(|| (has(list, &[]), false))
     };
     // MySQL can take a right to one database from a global one.
-    let has = |verb: &str| grants.iter().filter_map(|line| parse(line, verb)).any(|grant| fits(&grant));
-    has("GRANT ") && !has("REVOKE ")
+    if grants.iter().filter_map(|line| parse(line, "REVOKE ")).any(|(has, _)| has) {
+        return false;
+    }
+    let (everywhere, here): (Vec<_>, Vec<_>) = grants.iter().filter_map(|line| parse(line, "GRANT ")).partition(|(_, is_global)| *is_global);
+    // The server uses only one of the patterns that fit, so each of them has to have the right.
+    everywhere.iter().any(|(has, _)| *has) || !here.is_empty() && here.iter().all(|(has, _)| *has)
 }
 
 /// Names of files that do not collide even where the case of letters does not matter.
@@ -282,6 +307,7 @@ pub fn run(connection: &Connection, places: &[Place], options: &Options, cancel:
 }
 
 const CANCELLED: &str = "zrušeno";
+const KEPT: &str = "novou zálohu se nepodařilo dokončit, takže dřívější záloha zůstala beze změny";
 
 impl Job<'_> {
     fn check(&self) -> Result<(), String> {
@@ -309,10 +335,10 @@ impl Job<'_> {
         let staging = self.staging()?;
         let mut names = Names([DATABASE, ROUTINES, VIEWS, TRIGGERS, EVENTS].map(str::to_owned).to_vec());
         let (mut files, mut obsolete) = (Vec::new(), Vec::new());
-        let earlier = if self.options.overwrite { listed(&directory.join(DATABASE)) } else { Vec::new() };
         if self.options.format == Format::Csv {
             self.export(database, &tables, &staging, &mut names, &mut files)?;
         } else {
+            let earlier = if self.options.overwrite { listed(&directory.join(DATABASE))? } else { Vec::new() };
             self.check_rights(database, &earlier)?;
             let counts = self.counts(database)?;
             let mut statement = self.create_statement(database)?;
@@ -335,7 +361,6 @@ impl Job<'_> {
                 (TRIGGERS, counts[1], &["--triggers"], &views),
                 (EVENTS, counts[2], &["--skip-triggers", "--events"], &everything),
             ];
-            let mut failed = Vec::new();
             for (file, count, options, ignored) in parts {
                 if count == 0 {
                     continue;
@@ -343,19 +368,22 @@ impl Job<'_> {
                 let more: &[&str] = if file == VIEWS { &[] } else { &no_tables };
                 let options = [options, more].concat();
                 let request = Request { database, tables: &[], ignored, options: &options };
+                let known = errors.len();
                 self.dump_whole(&request, file, &staging, &mut files, errors)?;
-                if !files.iter().any(|name| name == file) {
-                    failed.push(file.to_owned());
+                // Old definitions need not fit the new tables, so the earlier backup stays whole,
+                // also when only some of the views could not be read.
+                let is_there = |name: &str| fs::symlink_metadata(directory.join(name)).is_ok();
+                if errors.len() > known && (is_there(file) || files.iter().any(|name| is_there(name))) {
+                    return Err(KEPT.to_owned());
                 }
             }
-            // What the database does not have any more must not be restored with the rest. Only
-            // what could not be read now, stays from the earlier backup.
-            let (kept, gone): (Vec<_>, Vec<_>) = earlier.into_iter().filter(|file| !files.contains(file)).partition(|file| failed.contains(file));
-            obsolete = gone;
+            // What the database does not have any more must not be restored with the rest.
+            obsolete = earlier.into_iter().filter(|file| !files.contains(file)).collect();
             statement += FILES;
-            for file in files.iter().chain(&kept) {
+            for file in &files {
                 statement += &format!("{FILE}{file}\n");
             }
+            statement += &format!("{FILES_END}{}\n", files.len());
             fs::write(staging.directory.join(DATABASE), statement).map_err(|error| error.to_string())?;
         }
         self.publish(database, staging, &files, &obsolete, directory)
@@ -366,36 +394,58 @@ impl Job<'_> {
         let objects = self.objects(database)?;
         let is_view = |name: &str| objects.iter().any(|object| object.name == name && object.kind == ObjectKind::View);
         let (views, tables): (Vec<&str>, Vec<&str>) = chosen.iter().partition(|name| is_view(name));
-        if !self.options.overwrite {
-            // Rather now than after an hour of reading.
-            let mut names = Names::default();
-            let ordered = if self.options.format == Format::Csv { chosen.to_vec() } else { [&tables[..], &views].concat() };
-            for name in ordered {
-                let path = self.options.dest.join(names.add(name, &format!(".{}", self.options.format.extension())));
-                if fs::symlink_metadata(&path).is_ok() {
-                    return Err(exists(&path));
+        // The files are known from the beginning, so what is wrong with them is found out rather now
+        // than after an hour of reading.
+        let mut planned = Names::default();
+        let exists_there = |file: &String| fs::symlink_metadata(self.options.dest.join(file)).is_ok();
+        let is_csv = self.options.format == Format::Csv;
+        let extension = format!(".{}", self.options.format.extension());
+        let mut plan = |names: &[&str]| -> Vec<String> { names.iter().map(|name| planned.add(name, &extension)).collect() };
+        let (mut expected, view_files) = if is_csv { (plan(chosen), Vec::new()) } else { (plan(&tables), plan(&views)) };
+        expected.extend_from_slice(&view_files);
+        let mut triggers = Vec::new();
+        if !is_csv {
+            let with_triggers = self.with_triggers(database)?;
+            for table in &tables {
+                let file = planned.add(table, TABLE_TRIGGERS);
+                if with_triggers.iter().any(|name| name == table) {
+                    expected.push(file.clone());
+                    triggers.push((*table, file));
+                } else if exists_there(&file) {
+                    // Whose the file is, cannot be told for sure.
+                    return Err(format!(
+                        "ve složce je {file}, což mohou být triggery tabulky „{table}“ z dřívější zálohy; teď je tabulka nemá, \
+                         nebo je účet nevidí, takže by k nové záloze nepatřily; zvolte jinou složku"
+                    ));
                 }
             }
         }
+        let earlier = expected.iter().find(|file| exists_there(file));
+        if let Some(file) = earlier.filter(|_| !self.options.overwrite) {
+            return Err(exists(&self.options.dest.join(file)));
+        }
+
         let staging = self.staging()?;
         let (mut names, mut files) = (Names::default(), Vec::new());
-        if self.options.format == Format::Csv {
+        if is_csv {
             self.export(database, chosen, &staging, &mut names, &mut files)?;
         } else {
             if !tables.is_empty() {
                 self.dump_tables(database, &tables, &tables, &[], &staging, &mut names, &mut files)?;
             }
-            for view in views {
-                let file = names.add(view, ".sql");
+            for (view, file) in views.iter().zip(&view_files) {
                 let request = Request { database, tables: &[view], ignored: &[], options: &["--skip-triggers"] };
-                self.dump_whole(&request, &file, &staging, &mut files, errors)?;
+                self.dump_whole(&request, file, &staging, &mut files, errors)?;
             }
-            for table in self.with_triggers(database)?.iter().filter(|table| tables.contains(&table.as_str())) {
-                let file = names.add(table, ".triggery.sql");
+            for (table, file) in &triggers {
                 let options = ["--triggers", "--no-data", "--no-create-info"];
                 let request = Request { database, tables: &[table], ignored: &[], options: &options };
-                self.dump_whole(&request, &file, &staging, &mut files, errors)?;
+                self.dump_whole(&request, file, &staging, &mut files, errors)?;
             }
+        }
+        // Files from different moments need not fit together.
+        if earlier.is_some() && files.len() != expected.len() {
+            return Err(KEPT.to_owned());
         }
         self.publish(database, staging, &files, &[], &self.options.dest)
     }
@@ -435,6 +485,8 @@ impl Job<'_> {
             return Ok(());
         }
         let grants: Vec<String> = self.connection.browse(|session| rows(session, "SHOW GRANTS"))?.into_iter().flatten().flatten().collect();
+        let modes = self.connection.browse(|session| rows(session, "SHOW GLOBAL VARIABLES LIKE 'partial_revokes'"))?;
+        let literal = modes.first().and_then(|row| row.get(1)?.as_deref()).is_some_and(|value| value.eq_ignore_ascii_case("on"));
         let special = [ROUTINES, TRIGGERS, EVENTS];
         let has = |file: &str| earlier.iter().any(|name| name == file);
         let has_data = earlier.iter().any(|name| !special.contains(&name.as_str()) && name != DATABASE);
@@ -445,7 +497,7 @@ impl Job<'_> {
             (has(TRIGGERS), "triggery", &["TRIGGER"], &[]),
             (has(EVENTS), "události", &["EVENT"], &[]),
         ] {
-            if is_there && !is_granted(&grants, database, rights, global) {
+            if is_there && !is_granted(&grants, literal, database, rights, global) {
                 return Err(format!(
                     "dřívější záloha má {what}, ale tento účet je nemusí vidět všechny (chybí mu právo {} k celé databázi), \
                      takže by z ní mohly zmizet; zvolte jinou složku nebo jiný účet",
@@ -576,7 +628,7 @@ mod tests {
     #[test]
     fn rights_to_the_whole_database() {
         let is_granted = |grants: &[&str], rights: &[&str], global: &[&str]| {
-            is_granted(&grants.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>(), "sal_firma", rights, global)
+            is_granted(&grants.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>(), false, "sal_firma", rights, global)
         };
         for grant in [
             "GRANT ALL PRIVILEGES ON *.* TO `a`@`%` WITH GRANT OPTION",
@@ -599,6 +651,47 @@ mod tests {
             assert!(!is_granted(&[grant], &["TRIGGER"], &["SELECT"]), "{grant}");
         }
         assert!(is_granted(&["GRANT SELECT ON *.* TO `a`@`%`"], &["EXECUTE"], &["SELECT"]));
+
+        let trigger = |grants: [&str; 2], literal: bool, database: &str| super::is_granted(&grants.map(str::to_owned), literal, database, &["TRIGGER"], &[]);
+        // `_` can be only itself.
+        let grants = ["GRANT SELECT ON `sales1eu`.* TO `a`@`%`", "GRANT TRIGGER ON `sales_eu`.* TO `a`@`%`"];
+        assert!(!trigger(grants, true, "sales1eu") && trigger(grants, true, "sales_eu"));
+        assert!(!trigger(["GRANT USAGE ON *.* TO `a`@`%`", "GRANT TRIGGER ON `sales%`.* TO `a`@`%`"], true, "sales1eu"));
+        let grants = ["GRANT USAGE ON *.* TO `a`@`%`", "GRANT TRIGGER ON `sales\\_eu`.* TO `a`@`%`"];
+        assert!(!trigger(grants, true, "sales_eu") && trigger(grants, false, "sales_eu"));
+        // Rights of two patterns do not add up.
+        let grants = ["GRANT SELECT ON `d_`.* TO `a`@`%`", "GRANT TRIGGER ON `d%`.* TO `a`@`%`"];
+        assert!(!trigger(grants, false, "db") && trigger(grants, false, "dbb"));
+        assert!(trigger(["GRANT TRIGGER ON *.* TO `a`@`%`", "GRANT SELECT ON `d%`.* TO `a`@`%`"], false, "db"));
+    }
+
+    #[test]
+    fn list_of_an_earlier_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(DATABASE);
+        assert_eq!(listed(&path), Ok(Vec::new()));
+        let list = |names: &[&str]| -> String {
+            let lines: String = names.iter().map(|name| format!("{FILE}{name}\n")).collect();
+            format!("CREATE;\n{FILES}{lines}{FILES_END}{}\n", names.len())
+        };
+        let whole = list(&[DATABASE, "a.sql", TRIGGERS]);
+        fs::write(&path, &whole).unwrap();
+        assert_eq!(listed(&path).unwrap(), [DATABASE, "a.sql", TRIGGERS]);
+        // Wherever it is cut, also after a whole line.
+        for end in (0..whole.len()).filter(|end| whole.is_char_boundary(*end)) {
+            fs::write(&path, &whole[..end]).unwrap();
+            assert!(listed(&path).unwrap_err().contains("poškozený"), "{}", &whole[..end]);
+        }
+        let missing = whole.replace(&format!("{FILE}a.sql\n"), "");
+        for broken in [missing, list(&[DATABASE, "../b.sql"]), list(&["a.sql"]), list(&[]), format!("{whole}DROP;\n"), whole.replace(FILES_END, &format!("DROP;\n{FILES_END}"))] {
+            fs::write(&path, &broken).unwrap();
+            assert!(listed(&path).unwrap_err().contains("poškozený"), "{broken}");
+        }
+        fs::write(&path, b"\xff").unwrap();
+        assert!(listed(&path).unwrap_err().contains("nejde přečíst"));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(listed(&path).is_err());
     }
 
     #[test]

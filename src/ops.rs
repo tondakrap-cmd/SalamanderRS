@@ -822,7 +822,7 @@ where
             self.fail(top, source, Some(target), error.to_string());
             return false;
         }
-        let mut ok = self.copy_directory_children(source, target, top);
+        let mut ok = self.copy_directory_children(source, target, false, top);
         if !self.is_cancelled() {
             if let Err(error) = preserve_mode_and_times(metadata, target) {
                 self.fail(top, source, Some(target), error);
@@ -835,13 +835,14 @@ where
     }
 
     fn merge_directory(&mut self, source: &Path, target: &Path, top: &mut TopState) -> bool {
-        self.copy_directory_children(source, target, top)
+        self.copy_directory_children(source, target, true, top)
     }
 
     fn copy_directory_children(
         &mut self,
         source: &Path,
         target: &Path,
+        merged: bool,
         top: &mut TopState,
     ) -> bool {
         let entries = match fs::read_dir(source) {
@@ -869,6 +870,10 @@ where
             let child_target = target.join(entry.file_name());
             if !self.copy_item(&child_source, &child_target, None, top) {
                 ok = false;
+            }
+            // Nobody will be able to undo this one.
+            if let Some(target) = top.placed.take().filter(|_| merged) {
+                overwritten::anew(&target);
             }
         }
         ok
@@ -953,7 +958,7 @@ where
         };
         let mut ok = true;
         if metadata.is_dir() {
-            ok = self.copy_directory_children(source, &staging, top);
+            ok = self.copy_directory_children(source, &staging, false, top);
             if ok && !self.is_cancelled() {
                 if let Err(error) = preserve_mode_and_times(metadata, &staging) {
                     self.fail(top, source, Some(target), error);
@@ -1446,12 +1451,13 @@ pub fn delete_permanently(paths: Vec<PathBuf>) -> Vec<OpError> {
             Ok(_) => portable::remove_file(&path),
             Err(error) => Err(error),
         };
-        if let Err(error) = result {
-            errors.push(OpError {
+        match result {
+            Ok(()) => overwritten::anew(&path),
+            Err(error) => errors.push(OpError {
                 source: path,
                 target: None,
                 error: error.to_string(),
-            });
+            }),
         }
     }
     errors

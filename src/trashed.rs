@@ -9,15 +9,11 @@ use trash::os_limited;
 pub use trash::TrashItem;
 
 use crate::model::OpError;
-use crate::{ops, portable};
+use crate::{ops, overwritten};
 
 /// The path as the trash remembers it: the directory without links.
 pub fn remembered(path: &Path) -> PathBuf {
-    let directory = path.parent().and_then(|directory| portable::canonicalize(directory).ok());
-    match (directory, path.file_name()) {
-        (Some(directory), Some(name)) => directory.join(name),
-        _ => path.to_path_buf(),
-    }
+    overwritten::real(path)
 }
 
 pub fn now() -> i64 {
@@ -67,13 +63,17 @@ pub fn restore_deleted(paths: &[PathBuf], since: i64) -> Vec<OpError> {
             None => errors.push(fail(path, "v koši už není")),
         }
     }
-    errors.extend(restore(found));
+    errors.extend(put_back(found, |_| {}));
     errors
 }
 
 /// Returns items to where they were deleted. What is there under the same name stays, the
 /// restored item gets another one and is reported.
 pub fn restore(items: Vec<TrashItem>) -> Vec<OpError> {
+    put_back(items, overwritten::anew)
+}
+
+fn put_back(items: Vec<TrashItem>, restored: impl Fn(&Path)) -> Vec<OpError> {
     let mut errors = Vec::new();
     for item in items {
         let original = item.original_path();
@@ -88,7 +88,8 @@ pub fn restore(items: Vec<TrashItem>) -> Vec<OpError> {
         };
         let result = fs::create_dir_all(&item.original_parent)
             .map_err(|error| error.to_string())
-            .and_then(|()| system::restore(item, &target));
+            .and_then(|()| system::restore(item, &target))
+            .map(|()| restored(&target));
         let error = match result {
             Ok(()) if !taken => continue,
             Ok(()) => format!("jméno už je obsazené, obnoveno jako {}", target.file_name().unwrap_or_default().to_string_lossy()),
@@ -159,6 +160,7 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable;
 
     #[test]
     fn name_in_the_record_of_windows() {
@@ -193,8 +195,11 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 
+        let before = overwritten::now();
         let errors = restore_deleted(&paths, since);
         assert!(errors.is_empty(), "{errors:?}");
+        // An earlier operation with the same items can still be undone.
+        assert!(!paths.iter().any(|path| overwritten::since(path, before)));
         assert_eq!(fs::read_to_string(&file).unwrap(), "první");
         assert!(directory.join("uvnitř").exists());
         assert_eq!(link.is_symlink(), paths.len() == 3);
@@ -212,6 +217,10 @@ mod tests {
         assert!(ops::trash_paths(vec![file.clone()]).is_empty());
         let ours = || list().unwrap().into_iter().filter(|item| item.original_path() == file).collect::<Vec<_>>();
         assert_eq!(ours().len(), 1);
+        // This may be anything that had once been there.
+        assert!(restore(ours()).is_empty());
+        assert!(overwritten::itself_since(&file, before));
+        assert!(ops::trash_paths(vec![file.clone()]).is_empty());
         assert!(purge(ours()).is_empty());
         assert!(ours().is_empty());
     }

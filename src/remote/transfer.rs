@@ -107,6 +107,7 @@ impl Job<'_> {
                     if let Err(error) = fs::create_dir(local) {
                         return self.fail(remote, Some(local), error);
                     }
+                    overwritten::anew(local);
                 }
             }
             let entries = match self.sftp.read_dir(remote) {
@@ -192,6 +193,8 @@ impl Job<'_> {
                     self.arrived.add(local);
                     if replace {
                         overwritten::note(local);
+                    } else {
+                        overwritten::anew(local);
                     }
                     self.copied.add(remote, remote_stamp(&attrs));
                     self.result.done += 1;
@@ -440,7 +443,10 @@ impl Job<'_> {
 
 fn prepare_local_target(local: &Path, overwrite: bool) -> Result<(), String> {
     match fs::symlink_metadata(local) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            overwritten::anew(local);
+            Ok(())
+        }
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
@@ -740,7 +746,8 @@ mod tests {
         let since = overwritten::now();
         let replaced = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir/a.txt")], &local.join("dir"), true, &no, &mut |_| {});
         assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
-        assert!(overwritten::itself_since(&local.join("dir/a.txt"), since) && !overwritten::itself_since(&local.join("dir"), since));
+        let changed = |path: &Path| overwritten::itself_since(&overwritten::real(path), since);
+        assert!(changed(&local.join("dir/a.txt")) && !changed(&local.join("dir")));
         assert_eq!(fs::read_to_string(local.join("dir/a.txt")).unwrap(), "third");
         let leftovers = |dir: &Path| {
             fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(".salamander-part")).count()
@@ -750,7 +757,8 @@ mod tests {
         let since = overwritten::now();
         let down = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir")], &back, false, &no, &mut |_| {});
         assert!(down.errors.is_empty(), "{:?}", down.errors);
-        assert!(!overwritten::since(&back, since));
+        let back_there = overwritten::real(&back);
+        assert!(!overwritten::since(&back_there, since) && overwritten::since(&back_there.join("dir/a.txt"), since));
         assert_eq!(fs::read_to_string(back.join("dir/a.txt")).unwrap(), "third");
         assert_eq!(fs::read(back.join("dir/sub/b.bin")).unwrap(), vec![7u8; 100_000]);
         assert_eq!(fs::read_link(back.join("dir/link")).unwrap(), Path::new("a.txt"));

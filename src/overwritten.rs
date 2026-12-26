@@ -21,6 +21,8 @@ struct Last {
     itself: Moment,
     /// To anything in the directory.
     inside: Moment,
+    /// It has gone, with everything in it.
+    gone: Moment,
 }
 
 /// Only hashes of the paths, there may be very many of them.
@@ -43,12 +45,16 @@ impl Log {
         Log { now: Moment(0), paths: HashMap::new(), limit, known_since: Moment(0) }
     }
 
-    fn note(&mut self, path: &Path) {
+    fn begin(&mut self) {
         if self.paths.len() >= self.limit {
             self.paths = HashMap::new();
             self.known_since = self.now;
         }
         self.now.0 += 1;
+    }
+
+    fn note(&mut self, path: &Path) {
+        self.begin();
         let key = path_key(path);
         let mut ancestors = Path::new(&key).ancestors();
         if let Some(path) = ancestors.next() {
@@ -59,12 +65,22 @@ impl Log {
         }
     }
 
+    fn anew(&mut self, path: &Path) {
+        self.begin();
+        self.paths.entry(hash(Path::new(&path_key(path)))).or_default().gone = self.now;
+    }
+
     fn last(&self, path: &Path) -> Last {
-        self.paths.get(&hash(Path::new(&path_key(path)))).copied().unwrap_or_default()
+        let key = path_key(path);
+        let mut ancestors = Path::new(&key).ancestors().map(|path| self.paths.get(&hash(path)).copied().unwrap_or_default());
+        let mut last = ancestors.next().unwrap_or_default();
+        last.gone = ancestors.map(|directory| directory.gone).fold(last.gone, Moment::max);
+        last
     }
 
     fn itself_since(&self, path: &Path, since: Moment) -> bool {
-        since < self.known_since || self.last(path).itself > since
+        let last = self.last(path);
+        since < self.known_since || last.itself.max(last.gone) > since
     }
 
     fn since(&self, path: &Path, since: Moment) -> bool {
@@ -88,6 +104,13 @@ pub fn real(path: &Path) -> PathBuf {
 pub fn note(path: &Path) {
     let path = real(path);
     log().note(&path);
+}
+
+/// What an operation has put to `path` or into it is not there any more: it was deleted for good,
+/// or the place was empty and now has something that cannot be undone, such as a downloaded file.
+pub fn anew(path: &Path) {
+    let path = real(path);
+    log().anew(&path);
 }
 
 /// To be asked for before an item is put to its place.
@@ -140,6 +163,12 @@ mod tests {
             assert_eq!((log.itself_since(path, start), log.since(path, start)), (itself, any), "{path:?}");
             assert!(!log.since(path, after));
         }
+        // What has gone took everything in it along.
+        log.anew(Path::new("/dest/tree"));
+        for (path, gone) in [("/dest/tree", true), ("/dest/Tree/y/z", true), ("/dest", false), ("/dest/tree2", false)] {
+            assert_eq!((log.itself_since(Path::new(path), after), log.since(Path::new(path), after)), (gone, gone), "{path}");
+        }
+        let after = log.now;
         // When there is too much of it, the old is not known any more.
         for name in 0..4 {
             log.note(&Path::new("/other").join(name.to_string()));

@@ -829,7 +829,10 @@ const NOT_THERE: &str = "rozpracovaný soubor mezitím někdo smazal, přejmenov
 
 fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            overwritten::anew(path);
+            Ok(true)
+        }
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
@@ -919,7 +922,7 @@ pub fn extract_within(
                     Ok(())
                 }
                 Ok(_) => Err("cíl existuje a není adresář".to_owned()),
-                Err(_) => fs::create_dir(&target).map_err(|error| error.to_string()),
+                Err(_) => fs::create_dir(&target).map(|()| overwritten::anew(&target)).map_err(|error| error.to_string()),
             }
             .map(|()| directories.push((target.clone(), info.mode, info.modified))),
             EntryKind::Symlink => remove_existing(&target, request.overwrite).and_then(|_| {
@@ -1567,7 +1570,7 @@ pub mod tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
         for (path, replaced) in [("a.txt", true), ("sub/b.txt", true), ("new", false)] {
-            assert_eq!(overwritten::itself_since(&dest.join(path), since), replaced, "{path}");
+            assert_eq!(overwritten::itself_since(&overwritten::real(&dest.join(path)), since), replaced, "{path}");
         }
     }
 

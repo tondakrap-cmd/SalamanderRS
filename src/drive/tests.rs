@@ -689,7 +689,7 @@ impl Test {
             assert_eq!(conflicts.len(), 1);
             assert_eq!(fs::read_to_string(right.join("tree/a.txt")).unwrap(), content);
             // Ctrl+Z has to know that something else is there.
-            assert_eq!(overwritten::since(&right.join("tree"), since), action == ConflictAction::Overwrite);
+            assert_eq!(overwritten::since(&overwritten::real(&right.join("tree")), since), action == ConflictAction::Overwrite);
         }
 
         // A cancelled upload leaves the old file alone and what is moved stays.

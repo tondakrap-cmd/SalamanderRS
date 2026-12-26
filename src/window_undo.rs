@@ -398,6 +398,45 @@ mod tests {
         assert_eq!(history.valid().len(), 1);
     }
 
+    /// Something else can then come to the empty place.
+    #[test]
+    fn deleted_items_are_not_undone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::portable::canonicalize(temp.path()).unwrap();
+        for name in ["a/tree", "b/dir", "dest/dir"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["a/x", "a/y", "a/z", "a/tree/1", "b/dir/x"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let history = History::default();
+        let run = |sources: &[&str], dest: &str| {
+            let sources = sources.iter().map(|name| root.join(name)).collect();
+            let op = Op { kind: OpKind::Move, sources, dest_dir: root.join(dest) };
+            let result = ops::execute(op, |_| true, |_| ops::ConflictAction::Overwrite, &AtomicBool::new(false));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            history.add_placed(OpKind::Move, result.placed);
+        };
+        let left = || {
+            let names = |done: &Arc<Done>| match &**done {
+                Done::Moved(items) => items.iter().map(|item| wait::name(&item.to)).collect::<Vec<_>>(),
+                _ => panic!(),
+            };
+            history.valid().iter().map(names).collect::<Vec<_>>()
+        };
+        run(&["a/y", "a/tree"], "dest");
+        run(&["a/z"], "dest/tree");
+        run(&["a/x"], "dest/dir");
+        assert_eq!(left(), [vec!["y", "tree"], vec!["z"], vec!["x"]]);
+        assert!(ops::delete_permanently(vec![root.join("dest/tree")]).is_empty());
+        assert_eq!(left(), [["y"], ["x"]]);
+        // Another program makes the place empty and merging puts there something else.
+        fs::remove_file(root.join("dest/dir/x")).unwrap();
+        run(&["b/dir"], "dest");
+        assert_eq!(fs::read_to_string(root.join("dest/dir/x")).unwrap(), "b/dir/x");
+        assert_eq!(left(), [["y"]]);
+    }
+
     #[test]
     fn questions() {
         let paths = |names: &[&str]| names.iter().map(|name| Path::new("/a").join(name)).collect::<Vec<_>>();

@@ -388,8 +388,8 @@ impl<'a> Job<'a> {
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
                 self.arrived.add(Path::new(&target.text()));
-                if let (End::Disk(path), true) = (target, present.is_some()) {
-                    overwritten::note(path);
+                if let End::Disk(path) = target {
+                    if present.is_some() { overwritten::note(path) } else { overwritten::anew(path) }
                 }
                 if let Some(version) = version {
                     self.delete_source(source, &version)?;
@@ -409,7 +409,7 @@ impl<'a> Job<'a> {
         }
         if new {
             match target {
-                End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
+                End::Disk(path) => fs::create_dir(path).map(|()| overwritten::anew(path)).map_err(disk_error)?,
                 End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
             self.arrived.add(Path::new(&target.text()));

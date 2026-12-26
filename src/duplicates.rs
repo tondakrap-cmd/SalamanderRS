@@ -83,7 +83,9 @@ pub fn search(query: &Query, cancel: &AtomicBool, mut progress: impl FnMut(Progr
             }
             let mut finer = Vec::new();
             for copies in groups {
-                let mut same: Vec<(u64, Vec<Copy>)> = Vec::new();
+                let mut same: Vec<Vec<Copy>> = Vec::new();
+                // There may be very many files of one size, all of them different.
+                let mut known: HashMap<u64, usize> = HashMap::new();
                 for copy in copies {
                     let mut read = |bytes| {
                         if limit == u64::MAX {
@@ -104,12 +106,13 @@ pub fn search(query: &Query, cancel: &AtomicBool, mut progress: impl FnMut(Progr
                     if limit == u64::MAX {
                         done += size;
                     }
-                    match same.iter_mut().find(|(other, _)| *other == hash) {
-                        Some((_, copies)) => copies.push(copy),
-                        None => same.push((hash, vec![copy])),
+                    let at = *known.entry(hash).or_insert(same.len());
+                    match same.get_mut(at) {
+                        Some(copies) => copies.push(copy),
+                        None => same.push(vec![copy]),
                     }
                 }
-                finer.extend(same.into_iter().map(|(_, copies)| copies).filter(|copies| copies.len() > 1));
+                finer.extend(same.into_iter().filter(|copies| copies.len() > 1));
             }
             groups = finer;
             if found.cancelled {
@@ -277,6 +280,17 @@ mod tests {
             }
         });
         assert!(stopped.cancelled && stopped.groups.is_empty());
+    }
+
+    #[test]
+    fn groups_keep_their_order() {
+        let temp = tempfile::tempdir().unwrap();
+        for number in 0..60 {
+            fs::write(temp.path().join(format!("{number:02}")), format!("{:02}", number % 20)).unwrap();
+        }
+        let found = run(&[temp.path()], 0, false);
+        let expected: Vec<_> = (0..20).map(|first| [0, 20, 40].map(|more| format!("{:02}", first + more))).collect();
+        assert_eq!(found.groups.iter().map(names).collect::<Vec<_>>(), expected);
     }
 
     #[test]

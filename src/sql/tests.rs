@@ -429,10 +429,15 @@ fn check(database: &Database) {
     // Neither when its list of files is damaged.
     let list = temp.join("a/sal_firma/_0_databaze.sql");
     let whole = fs::read(&list).unwrap();
-    fs::write(&list, "CREATE DATABASE sal_firma;\n").unwrap();
-    let before = raw("a/sal_firma");
-    let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, true));
-    assert!(result.done == 0 && result.errors[0].error.contains("poškozený") && raw("a/sal_firma") == before, "{result:?}");
+    let text = String::from_utf8(whole.clone()).unwrap();
+    // Without its end, or also without the last file.
+    let cuts = [text.rfind("-- ").unwrap(), text.rfind("--   ").unwrap()];
+    for cut in cuts {
+        fs::write(&list, &text[..cut]).unwrap();
+        let before = raw("a/sal_firma");
+        let result = run(std::slice::from_ref(&firma), &options(&temp.join("a"), Format::Sql, true));
+        assert!(result.done == 0 && result.errors[0].error.contains("poškozený") && raw("a/sal_firma") == before, "{result:?}");
+    }
     fs::write(&list, whole).unwrap();
     admin.query_drop("DELETE FROM sal_firma.prazdna").unwrap();
 
@@ -450,6 +455,40 @@ fn check(database: &Database) {
     assert!(result.done == 0 && result.errors[0].error.contains("prazdna.triggery.sql") && raw("b") == before, "{result:?}");
     let result = run(&chosen, &options(&temp.join("b"), Format::Sql, true));
     assert!(result.done == 4 && result.errors.is_empty(), "{result:?}");
+    // Neither a new table next to an old view or old triggers, not even when it had none before.
+    #[cfg(unix)]
+    for part in ["sal_firma prehled", "--triggers"] {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = temp.join("h");
+        let chosen = [firma.join("objednavky"), firma.join("prehled")];
+        let _ = fs::remove_dir_all(&dest);
+        assert!(run(&chosen, &options(&dest, Format::Sql, false)).errors.is_empty());
+        if part == "--triggers" {
+            fs::remove_file(dest.join("objednavky.triggery.sql")).unwrap();
+        }
+        let before = raw("h");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka + 1").unwrap();
+        let broken = temp.join("broken");
+        let script = format!("#!/bin/sh\ncase \"$*\" in *'{part}'*) echo lost >&2; exit 2;; esac\nexec '{}' \"$@\"\n", program.path.display());
+        fs::write(&broken, script).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options { program: Some(broken), ..options(&dest, Format::Sql, true) };
+        let result = run(&chosen, &options);
+        assert!(result.done == 0 && result.errors[0].error.contains("lost"), "{part}: {result:?}");
+        assert!(raw("h") == before, "{part}");
+        admin.query_drop("UPDATE sal_firma.objednavky SET castka = castka - 1").unwrap();
+    }
+    // A table whose name looks like triggers of another one.
+    admin.query_drop("CREATE TABLE sal_firma.`prazdna.triggery` (a INT)").unwrap();
+    let similar = [firma.join("prazdna"), firma.join("prazdna.triggery")];
+    for overwrite in [false, true] {
+        let result = run(&similar, &options(&temp.join("i"), Format::Sql, overwrite));
+        assert!(result.done == 2 && result.errors.is_empty(), "{result:?}");
+    }
+    let before = raw("i");
+    let result = run(&similar[..1], &options(&temp.join("i"), Format::Sql, true));
+    assert!(result.done == 0 && !result.errors[0].error.contains("smažte") && raw("i") == before, "{result:?}");
+    admin.query_drop("DROP TABLE sal_firma.`prazdna.triggery`").unwrap();
 
     // Overwriting a backup of the whole database leaves nothing obsolete there, only files of others.
     for statement in ["CREATE TABLE sal_kopie.zrusena (a INT)", "CREATE TRIGGER sal_kopie.zr BEFORE INSERT ON sal_kopie.zrusena FOR EACH ROW SET NEW.a = 1"] {

@@ -1,5 +1,7 @@
 //! Undoing the last operations (Ctrl+Z).
 
+use std::ops::RangeInclusive;
+
 use super::*;
 use crate::copied::Contents;
 use crate::model::count_items;
@@ -16,8 +18,8 @@ pub(super) enum Done {
     Renamed(BatchRename, Moment),
     Moved(Vec<Placed>),
     Copied(Vec<Placed>),
-    /// Paths as the trash remembers them and when it was.
-    Trashed(Vec<PathBuf>, i64),
+    /// Paths as the trash remembers them and when it began and ended.
+    Trashed(Vec<PathBuf>, RangeInclusive<i64>),
     /// A file, or directories from the deepest one.
     Created(Vec<PathBuf>),
 }
@@ -207,7 +209,7 @@ fn undo(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, done: Done) {
             return show_operation(window, state, None, "Přesouvání zpět", start, finished);
         }
         Done::Copied(copies) => Box::new(move || remove_copies(copies.into_iter().map(|item| (item.to, item.contents)).collect())),
-        Done::Trashed(paths, since) => Box::new(move || trashed::restore_deleted(&paths, since)),
+        Done::Trashed(paths, deleted) => Box::new(move || trashed::restore_deleted(&paths, &deleted)),
         Done::Created(paths) => Box::new(move || remove_empty(&paths)),
     };
     run_quietly(window, state, "Vracím poslední operaci…", work, |window, state, errors| {
@@ -440,9 +442,9 @@ mod tests {
     #[test]
     fn questions() {
         let paths = |names: &[&str]| names.iter().map(|name| Path::new("/a").join(name)).collect::<Vec<_>>();
-        let (text, _) = question(&Done::Trashed(paths(&["x.txt"]), 0));
+        let (text, _) = question(&Done::Trashed(paths(&["x.txt"]), 0..=0));
         assert_eq!(text.lines().next(), Some("Obnovit z koše „x.txt“?"));
-        let (text, _) = question(&Done::Trashed(paths(&["b/x", "b/y", "c/x"]), 0));
+        let (text, _) = question(&Done::Trashed(paths(&["b/x", "b/y", "c/x"]), 0..=0));
         assert_eq!(text.replace('\\', "/"), "Obnovit z koše 3 položky?\n\n/a/b a další složky (1)");
         let moved = paths(&["x", "y"]).into_iter().map(|from| Placed { from, to: "/b/x".into(), contents: Contents::default(), since: overwritten::now() }).collect();
         assert_eq!(question(&Done::Moved(moved)).0.replace('\\', "/"), "Přesunout 2 položky zpět?\n\nZ: /b\nDo: /a");

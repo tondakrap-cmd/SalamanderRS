@@ -2824,7 +2824,7 @@ fn move_to_trash(paths: Vec<PathBuf>, history: &History) -> Vec<OpError> {
     let errors = ops::trash_paths(paths);
     let deleted = |path: &PathBuf| errors.iter().all(|error| error.source != *path);
     let done = remembered.into_iter().filter(|(path, _)| deleted(path)).map(|(_, remembered)| remembered);
-    history.add(Done::Trashed(done.collect(), since));
+    history.add(Done::Trashed(done.collect(), since..=trashed::now()));
     errors
 }
 

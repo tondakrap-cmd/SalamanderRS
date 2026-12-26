@@ -81,7 +81,7 @@ object Received {
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
-                        callback.progress(file.path, 0, 0)
+                        callback.progress(file.path, "", 0, 0)
                     }
                 }
             }

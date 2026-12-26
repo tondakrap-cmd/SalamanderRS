@@ -7,14 +7,20 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod archive;
+mod arrived;
 #[cfg(any(windows, test))]
 mod cloud;
+mod copied;
 // The desktop application uses only the cloud services, its servers are in `remote`.
 #[cfg(any(feature = "gui", target_os = "android", test))]
 #[cfg_attr(feature = "gui", allow(dead_code))]
 mod drive;
 mod model;
+mod names;
+mod needle;
 mod ops;
+mod overwritten;
+mod pace;
 mod portable;
 mod rename;
 mod search;
@@ -22,6 +28,8 @@ mod search;
 mod textfile;
 #[cfg(any(target_os = "android", test))]
 mod trashcan;
+mod stored;
+mod text;
 mod treemap;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]
@@ -44,17 +52,29 @@ mod archive_ui;
 #[cfg(any(feature = "gui", target_os = "android", test))]
 mod attrs;
 #[cfg(feature = "gui")]
+mod checksum;
+#[cfg(feature = "gui")]
 mod clipboard;
 #[cfg(feature = "gui")]
 mod cloud_drives;
 #[cfg(feature = "gui")]
 mod cloud_ui;
 #[cfg(feature = "gui")]
+mod compare_ui;
+#[cfg(feature = "gui")]
 mod config;
 #[cfg(feature = "gui")]
 mod dialogs;
+#[cfg(any(feature = "gui", test))]
+mod duplicates;
+#[cfg(feature = "gui")]
+mod duplicates_ui;
+#[cfg(any(feature = "gui", test))]
+mod filediff;
 #[cfg(feature = "gui")]
 mod find;
+#[cfg(feature = "gui")]
+mod holders;
 #[cfg(feature = "gui")]
 mod panel;
 #[cfg(feature = "gui")]
@@ -79,12 +99,14 @@ mod sync;
 mod sync_ui;
 #[cfg(feature = "gui")]
 mod terminal;
-#[cfg(any(feature = "gui", target_os = "android", test))]
-mod text;
 #[cfg(feature = "gui")]
 mod tree;
 #[cfg(feature = "gui")]
 mod tree_ui;
+#[cfg(feature = "gui")]
+mod trash_ui;
+#[cfg(feature = "gui")]
+mod trashed;
 #[cfg(feature = "gui")]
 mod treemap_ui;
 #[cfg(feature = "gui")]

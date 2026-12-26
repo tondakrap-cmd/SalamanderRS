@@ -1,0 +1,42 @@
+# Runs the tests on Linux. A release runs them again and also tries the packages.
+# A change of this file is tried on push.
+name: Linux
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths: [.github/workflows/linux.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libgtk-4-dev libarchive13t64 libsodium-dev openssh-client openssh-sftp-server pkg-config samba xvfb
+      - name: Unit tests
+        run: xvfb-run -a cargo test --locked
+      - name: Tests with a Samba server, which needs root
+        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked --lib smb
+      - name: Start the application
+        run: |
+          sudo chown -R "$USER" target
+          cargo build --locked
+          code=0
+          GSK_RENDERER=cairo timeout 10 xvfb-run -a target/debug/salamander-rs "$PWD" || code=$?
+          [ $code = 124 ] || { echo "the application ended: $code"; exit 1; }

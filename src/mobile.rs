@@ -17,13 +17,16 @@ use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind, Outcome};
 use crate::drive::servers::{AuthMethod, Protocol, Server};
 use crate::drive::{self, transfer, Drives, ItemKind, Place};
 use crate::attrs::{self, AttrChange, ModeChange};
+use crate::pace::{remaining_text, Pace};
 use crate::{portable, search, textfile, trashcan};
 
 /// What a running job needs from the application.
 pub trait Ui {
-    /// `done` and `total` are bytes; `total` is 0 when unknown.
-    fn progress(&mut self, path: &str, done: u64, total: u64);
+    /// `done` and `total` are bytes; `total` is 0 when unknown. `remaining` may be empty.
+    fn progress(&mut self, path: &str, done: u64, total: u64, remaining: &str);
     fn conflict(&mut self, source: &str, target: &str) -> ConflictAction;
+    /// Whether to go on, although the data does not seem to fit.
+    fn low_space(&mut self, needed: u64, available: u64) -> bool;
 }
 
 fn text(path: &Path) -> String {
@@ -138,15 +141,36 @@ pub fn error_text(error: &io::Error) -> String {
 struct Reporter<'a> {
     ui: RefCell<&'a mut dyn Ui>,
     last: std::cell::Cell<Option<Instant>>,
+    started: Instant,
+    pace: RefCell<Pace>,
 }
 
-impl Reporter<'_> {
+impl<'a> Reporter<'a> {
+    fn new(ui: &'a mut dyn Ui) -> Self {
+        Reporter { ui: RefCell::new(ui), last: Default::default(), started: Instant::now(), pace: RefCell::default() }
+    }
+
     fn progress(&self, path: &Path, done: u64, total: u64) {
+        self.progress_of_files(path, (done, total), (0, 0));
+    }
+
+    fn progress_of_files(&self, path: &Path, (done, total): (u64, u64), (files, total_files): (u64, u64)) {
         let now = Instant::now();
         if self.last.get().is_none_or(|last| now - last >= Duration::from_millis(100)) {
             self.last.set(Some(now));
-            self.ui.borrow_mut().progress(&path.to_string_lossy(), done, total);
+            let mut pace = self.pace.borrow_mut();
+            pace.record(self.started.elapsed(), files, done);
+            let remaining = pace.remaining(total_files, total).map(remaining_text).unwrap_or_default();
+            self.ui.borrow_mut().progress(&path.to_string_lossy(), done, total, &remaining);
         }
+    }
+
+    fn conflict(&self, source: &str, target: &str) -> ConflictAction {
+        let action = self.ui.borrow_mut().conflict(source, target);
+        // Time spent over the question is no reason to be silent after it.
+        self.last.set(None);
+        self.pace.borrow_mut().interrupt();
+        action
     }
 }
 
@@ -156,9 +180,7 @@ impl transfer::Listener for Reporter<'_> {
     }
 
     fn conflict(&mut self, source: &str, target: &str) -> ConflictAction {
-        // Time spent over the question is no reason to be silent after it.
-        self.last.set(None);
-        self.ui.borrow_mut().conflict(source, target)
+        Reporter::conflict(self, source, target)
     }
 }
 
@@ -209,13 +231,13 @@ pub fn run(
 ) -> String {
     let in_cloud = |path: &PathBuf| Place::parse(path).is_some();
     if sources.iter().any(in_cloud) || Place::parse(target).is_some() {
-        let mut reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
+        let mut reporter = Reporter::new(ui);
         return match drive::global() {
             Ok(drives) => run_cloud(drives, job, &sources, target, option, cancel, &mut reporter),
             Err(error) => failed(target, error.to_string()),
         };
     }
-    let reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
+    let reporter = Reporter::new(ui);
     let mut progress = |path: &Path| reporter.progress(path, 0, 0);
     let overwrite = option == "overwrite";
     let into_archive = archive::split_virtual(target);
@@ -246,14 +268,16 @@ pub fn run(
                 match event {
                     OpEvent::Preparing { current } => reporter.progress(&current, 0, 0),
                     OpEvent::Progress(state) => {
-                        reporter.progress(&state.current, state.done_bytes, state.total_bytes);
+                        let (bytes, files) = ((state.done_bytes, state.total_bytes), (state.done_files, state.total_files));
+                        reporter.progress_of_files(&state.current, bytes, files);
                     }
+                    OpEvent::LowSpace { needed, available } => return reporter.ui.borrow_mut().low_space(needed, available),
                     OpEvent::Conflict(_) | OpEvent::Finished(_) => {}
                 }
                 true
             };
             let resolver = |conflict: ops::Conflict| {
-                reporter.ui.borrow_mut().conflict(&text(&conflict.source), &text(&conflict.target))
+                reporter.conflict(&text(&conflict.source), &text(&conflict.target))
             };
             let result = ops::execute(op, events, resolver, cancel);
             answer(result.outcome == Outcome::Cancelled, result.errors)
@@ -598,12 +622,12 @@ pub fn find(root: &Path, mask: &str, content: &str, show_hidden: bool, cancel: &
     let query = search::Query {
         root: root.to_path_buf(),
         mask: Mask::parse(mask),
-        content: content.as_bytes().to_vec(),
+        content: content.to_owned(),
         case_sensitive: false,
         include_hidden: show_hidden,
         include_dirs: content.is_empty(),
     };
-    let reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
+    let reporter = Reporter::new(ui);
     let mut fields = vec![String::new(), String::new()];
     let mut count = 0;
     search::search(&query, cancel, |event| {
@@ -633,14 +657,14 @@ fn find_cloud(place: &Place, mask: &str, content: &str, show_hidden: bool, cance
         return "0\0Ve vzdáleném úložišti lze hledat jen podle jména.".to_owned();
     }
     let mask = Mask::parse(mask);
-    let reporter = Reporter { ui: RefCell::new(ui), last: Default::default() };
+    let reporter = Reporter::new(ui);
     let (mut fields, mut count, mut errors) = (vec![String::new(), String::new()], 0, 0);
     let result = drive::global().and_then(|drives| {
         let service = drives.service_of(place)?;
         transfer::walk(&*service, place, show_hidden, cancel, &mut |place, item| {
             reporter.progress(Path::new(&place.text()), count as u64, 0);
             match item {
-                Ok(item) if mask.matches(&item.name) => {
+                Ok(item) if mask.finds(&item.name) => {
                     count += 1;
                     fields.extend([place.text(), cloud_kind(item).to_owned(), item.size.to_string(), optional(item.modified)]);
                 }
@@ -799,7 +823,11 @@ mod tests {
     }
 
     impl Ui for Script {
-        fn progress(&mut self, _path: &str, _done: u64, _total: u64) {}
+        fn progress(&mut self, _path: &str, _done: u64, _total: u64, _remaining: &str) {}
+
+        fn low_space(&mut self, _needed: u64, _available: u64) -> bool {
+            false
+        }
 
         fn conflict(&mut self, _source: &str, _target: &str) -> ConflictAction {
             self.conflicts += 1;

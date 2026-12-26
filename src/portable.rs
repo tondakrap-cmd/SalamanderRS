@@ -45,6 +45,35 @@ mod imp {
         fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
     }
 
+    pub fn open_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
+        file.metadata().map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+
+    /// Tells a file from another one that has got its name, size and time of modification.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Mark {
+        file: (u64, u64),
+        changed: (i64, i64),
+        linked: bool,
+    }
+
+    impl Mark {
+        pub fn of(_path: &Path, metadata: &fs::Metadata) -> Option<Mark> {
+            Some(Mark {
+                file: (metadata.dev(), metadata.ino()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+                linked: metadata.nlink() > 1,
+            })
+        }
+
+        /// Numbers of files say little: a new file may get the one of a deleted file, and on FAT
+        /// they change by themselves. The time of the last change cannot be set, but deleting
+        /// another link to the same file changes it too.
+        pub fn is_same(&self, now: &Mark) -> bool {
+            self.changed == now.changed || self.linked && self.file == now.file
+        }
+    }
+
     pub fn canonicalize(path: &Path) -> io::Result<std::path::PathBuf> {
         fs::canonicalize(path)
     }
@@ -231,6 +260,24 @@ mod imp {
             .access_mode(0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        open_file_identity(&file)
+    }
+
+    /// Tells a file from another one that has got its name, size and time of modification.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Mark((u64, u64));
+
+    impl Mark {
+        pub fn of(path: &Path, _metadata: &Metadata) -> Option<Mark> {
+            file_identity(path).ok().map(Mark)
+        }
+
+        pub fn is_same(&self, now: &Mark) -> bool {
+            self.0 == now.0
+        }
+    }
+
+    pub fn open_file_identity(file: &File) -> io::Result<(u64, u64)> {
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
             return Err(io::Error::last_os_error());
@@ -398,6 +445,33 @@ pub fn fix_link_types(links: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf
     }
 }
 
+/// Whether the open file is still what is at `path`: it may have been renamed and something else
+/// put there.
+pub fn is_at(file: &std::fs::File, path: &std::path::Path) -> bool {
+    let same = |(own, there): ((u64, u64), (u64, u64))| own == there && own.1 != 0;
+    if open_file_identity(file).ok().zip(file_identity(path).ok()).is_some_and(same) {
+        return true;
+    }
+    // Some network file systems do not tell files from each other.
+    let state = |metadata: std::fs::Metadata| (metadata.len(), metadata.modified().ok(), metadata.created().ok());
+    let there = std::fs::symlink_metadata(path).ok().map(state);
+    there.is_some() && there == file.metadata().ok().map(state)
+}
+
+/// Gives a complete temporary file its name. Unless `replace`, fails when something has appeared
+/// there meanwhile. Shared storage of Android can neither rename without replacing nor make hard
+/// links, so the name is first taken by an empty file.
+pub fn put_in_place(part: &std::path::Path, path: &std::path::Path, replace: bool) -> std::io::Result<()> {
+    if !replace {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    }
+    std::fs::rename(part, path).inspect_err(|_| {
+        if !replace {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+}
+
 /// Removes a file or a symbolic link. Windows has directory links and junctions, which only
 /// `remove_dir` can delete; it never touches their target.
 pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
@@ -405,7 +479,35 @@ pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| is_directory_link(&metadata)) {
         return std::fs::remove_dir(path);
     }
-    std::fs::remove_file(path)
+    even_read_only(path, std::fs::remove_file(path), |path| std::fs::remove_file(path))
+}
+
+/// Removes an empty directory.
+pub fn remove_dir(path: &std::path::Path) -> std::io::Result<()> {
+    even_read_only(path, std::fs::remove_dir(path), |path| std::fs::remove_dir(path))
+}
+
+/// Windows refuses to delete what is marked as read-only, which `remove_dir_all` ignores as well.
+fn even_read_only(
+    path: &std::path::Path,
+    result: std::io::Result<()>,
+    again: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if cfg!(not(windows)) || !matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied) {
+        return result;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return result };
+    let old = metadata.permissions();
+    if !old.readonly() {
+        return result;
+    }
+    let mut writable = old.clone();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(path, writable)?;
+    again(path).inspect_err(|_| {
+        let _ = std::fs::set_permissions(path, old);
+    })
 }
 
 #[cfg(all(test, windows))]

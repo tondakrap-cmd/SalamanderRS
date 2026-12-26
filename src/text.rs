@@ -36,6 +36,23 @@ impl Encoding {
             Encoding::Iso8859_2 => "ISO 8859-2",
         }
     }
+
+    /// `None` when the encoding does not have the character.
+    pub fn encode(self, ch: char) -> Option<Vec<u8>> {
+        let one_byte = |table: &str, first: u8| match ch {
+            '\0'..='\x7f' => Some(vec![ch as u8]),
+            '\u{fffd}' => None,
+            _ => table.chars().position(|known| known == ch).map(|at| vec![first + at as u8]),
+        };
+        let units = |bytes: fn(u16) -> [u8; 2]| ch.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| bytes(*unit)).collect();
+        match self {
+            Encoding::Utf8 => Some(ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec()),
+            Encoding::Utf16Le => Some(units(u16::to_le_bytes)),
+            Encoding::Utf16Be => Some(units(u16::to_be_bytes)),
+            Encoding::Windows1250 => one_byte(WINDOWS_1250, 0x80),
+            Encoding::Iso8859_2 => one_byte(ISO_8859_2, 0xa0),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -210,31 +227,27 @@ fn is_iso_8859_2(data: &[u8]) -> bool {
 
 /// Lines with the offset, 16 bytes and what they are in ASCII.
 pub fn hex_dump(data: &[u8]) -> String {
-    let mut output = String::new();
-    for (line, bytes) in data.chunks(16).enumerate() {
-        use std::fmt::Write;
+    data.chunks(16).enumerate().map(|(line, bytes)| hex_line(line as u64 * 16, bytes) + "\n").collect()
+}
 
-        let _ = write!(output, "{:08x}  ", line * 16);
-        for index in 0..16 {
-            if let Some(byte) = bytes.get(index) {
-                let _ = write!(output, "{byte:02x} ");
-            } else {
-                output.push_str("   ");
-            }
-            if index == 7 {
-                output.push(' ');
-            }
+/// One line of [`hex_dump`], without its end.
+pub fn hex_line(offset: u64, bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut output = format!("{offset:08x}  ");
+    for index in 0..16 {
+        if let Some(byte) = bytes.get(index) {
+            let _ = write!(output, "{byte:02x} ");
+        } else {
+            output.push_str("   ");
         }
-        output.push_str(" |");
-        for byte in bytes {
-            output.push(if (0x20..=0x7e).contains(byte) {
-                char::from(*byte)
-            } else {
-                '.'
-            });
+        if index == 7 {
+            output.push(' ');
         }
-        output.push_str("|\n");
     }
+    output.push_str(" |");
+    output.extend(bytes.iter().map(|byte| if (0x20..=0x7e).contains(byte) { char::from(*byte) } else { '.' }));
+    output.push('|');
     output
 }
 

@@ -10,11 +10,12 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::{EntryKind, OpError};
+use crate::overwritten;
 use crate::portable::{self, MetadataExt, OsStrExt, OsStringExt};
 use crate::sys;
 
@@ -824,13 +825,22 @@ impl JobResult {
 
 const OVER_LIMIT: &str = "rozbalená data jsou větší než povolený limit";
 
+const NOT_THERE: &str = "rozpracovaný soubor mezitím někdo smazal, přejmenoval nebo nahradil, proto není úplný";
+
 fn remove_existing(path: &Path, overwrite: bool) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            overwritten::anew(path);
+            Ok(true)
+        }
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => portable::remove_file(path).map(|()| true).map_err(|error| error.to_string()),
+        Ok(_) => {
+            portable::remove_file(path).map_err(|error| error.to_string())?;
+            overwritten::note(path);
+            Ok(true)
+        }
     }
 }
 
@@ -907,9 +917,12 @@ pub fn extract_within(
         let hardlink = unsafe { opt_bytes(names::hardlink(entry)) };
         let outcome: Result<(), String> = match info.kind {
             EntryKind::Directory => match fs::symlink_metadata(&target) {
-                Ok(metadata) if metadata.is_dir() => Ok(()),
+                Ok(metadata) if metadata.is_dir() => {
+                    overwritten::note(&target);
+                    Ok(())
+                }
                 Ok(_) => Err("cíl existuje a není adresář".to_owned()),
-                Err(_) => fs::create_dir(&target).map_err(|error| error.to_string()),
+                Err(_) => fs::create_dir(&target).map(|()| overwritten::anew(&target)).map_err(|error| error.to_string()),
             }
             .map(|()| directories.push((target.clone(), info.mode, info.modified))),
             EntryKind::Symlink => remove_existing(&target, request.overwrite).and_then(|_| {
@@ -963,11 +976,15 @@ pub fn extract_within(
                         Err(error) => break Err(error),
                     }
                 };
-                drop(output);
+                // Panels can be used meanwhile, see the same in `ops`.
+                if !portable::is_at(&output, &target) {
+                    return Err(NOT_THERE.to_owned());
+                }
                 if let Err(error) = copied {
                     let _ = fs::remove_file(&target);
                     return Err(error);
                 }
+                drop(output);
                 // Never recreate setuid/setgid bits from untrusted archives.
                 portable::if_supported(portable::set_mode(&target, info.mode & 0o1777))
                     .and_then(|()| portable::if_supported(sys::set_times(&target, None, info.modified)))
@@ -1243,16 +1260,18 @@ fn add_tree(
     Ok(())
 }
 
+/// Different each time, two archives of the same name may be packed at once.
 fn temporary_sibling(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
     let name = path.file_name().unwrap_or(OsStr::new("archive"));
     let mut temporary = OsString::from(".");
     temporary.push(name);
-    temporary.push(format!(".salamander-{}.tmp", std::process::id()));
+    temporary.push(format!(".salamander-{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     path.with_file_name(temporary)
 }
 
-/// Finishes writing into `temporary` and moves it over `target`, or cleans up.
-fn commit(writer: Writer, temporary: &Path, target: &Path, mode: Option<u32>, result: &mut JobResult) {
+/// Finishes writing into `temporary` and gives it the name `target`, or cleans up.
+fn commit(writer: Writer, temporary: &Path, target: &Path, replace: bool, mode: Option<u32>, result: &mut JobResult) {
     if result.cancelled {
         drop(writer);
         let _ = fs::remove_file(temporary);
@@ -1266,11 +1285,14 @@ fn commit(writer: Writer, temporary: &Path, target: &Path, mode: Option<u32>, re
     if let Some(mode) = mode {
         let _ = portable::set_mode(temporary, mode & 0o7777);
     }
-    if let Err(error) = fs::rename(temporary, target) {
-        result.fail(target, None, error.to_string());
+    if let Err(error) = portable::put_in_place(temporary, target, replace) {
+        let error = if error.kind() == io::ErrorKind::AlreadyExists { EXISTS.to_owned() } else { error.to_string() };
+        result.fail(target, None, error);
         let _ = fs::remove_file(temporary);
     }
 }
+
+const EXISTS: &str = "archiv již existuje";
 
 /// Creates a new archive from `sources`, each stored under its own file name.
 pub fn create(
@@ -1282,7 +1304,7 @@ pub fn create(
 ) -> JobResult {
     let mut result = JobResult::default();
     if target.exists() {
-        result.fail(target, None, "archiv již existuje");
+        result.fail(target, None, EXISTS);
         return result;
     }
     let temporary = temporary_sibling(target);
@@ -1310,7 +1332,7 @@ pub fn create(
             break;
         }
     }
-    commit(writer, &temporary, target, None, &mut result);
+    commit(writer, &temporary, target, false, None, &mut result);
     result
 }
 
@@ -1425,7 +1447,7 @@ pub fn modify(
             return result;
         }
     }
-    commit(writer, &temporary, archive, original_mode, &mut result);
+    commit(writer, &temporary, archive, true, original_mode, &mut result);
     result
 }
 
@@ -1449,6 +1471,27 @@ pub mod tests {
         let result = create(&archive, format, &[temp.join("src/dir")], &AtomicBool::new(false), &mut |_| {});
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         (archive, linked)
+    }
+
+    /// The other one may be in the background.
+    #[test]
+    fn two_archives_of_the_same_name_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first, second) = (temp.path().join("first.txt"), temp.path().join("second.txt"));
+        fs::write(&first, vec![b'1'; 300_000]).unwrap();
+        fs::write(&second, "2").unwrap();
+        let archive = temp.path().join("a.zip");
+        let idle = AtomicBool::new(false);
+        let mut inner = None;
+        let outer = create(&archive, PackFormat::Zip, &[first], &idle, &mut |_| {
+            inner.get_or_insert_with(|| create(&archive, PackFormat::Zip, &[second.clone()], &idle, &mut |_| {}));
+        });
+        assert!(inner.unwrap().errors.is_empty());
+        assert_eq!(outer.errors.len(), 1);
+        assert_eq!(outer.errors[0].error, EXISTS);
+        let names: Vec<_> = index(&archive).unwrap().children(Path::new("")).unwrap().iter().map(|entry| entry.path.clone()).collect();
+        assert_eq!(names, [Path::new("second.txt")]);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
     }
 
     #[test]
@@ -1522,9 +1565,13 @@ pub mod tests {
         assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "beta");
         assert!(!dest.join("link").exists());
 
+        let since = overwritten::now();
         let result = extract(&request(true), &AtomicBool::new(false), &mut |_| {});
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
+        for (path, replaced) in [("a.txt", true), ("sub/b.txt", true), ("new", false)] {
+            assert_eq!(overwritten::itself_since(&overwritten::real(&dest.join(path)), since), replaced, "{path}");
+        }
     }
 
     pub const REGULAR: u32 = AE_IFREG;

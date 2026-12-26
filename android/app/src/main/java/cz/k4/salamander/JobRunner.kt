@@ -6,6 +6,7 @@ import android.text.TextUtils
 import android.text.format.Formatter
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -94,17 +95,23 @@ class JobRunner(private val activity: Activity) {
         OperationService.start(activity)
 
         val callback = object : Core.Callback {
-            override fun progress(path: String, done: Long, total: Long): Int {
+            override fun progress(path: String, remaining: String, done: Long, total: Long): Int {
                 activity.runOnUiThread {
                     if (closed) return@runOnUiThread
                     current.text = nameOf(path)
                     bar.isIndeterminate = total <= 0
                     if (total > 0) {
                         bar.progress = (done * 1000.0 / total).toInt()
-                        amount.text = "${Formatter.formatFileSize(activity, done)} z ${Formatter.formatFileSize(activity, total)}"
+                        val size = "${Formatter.formatFileSize(activity, done)} z ${Formatter.formatFileSize(activity, total)}"
+                        amount.text = if (remaining.isEmpty()) size else "$size, $remaining"
                     }
                 }
                 return 0
+            }
+
+            override fun lowSpace(needed: Long, available: Long): Int {
+                activity.runOnUiThread { askSpace(needed, available) }
+                return replies.take()
             }
 
             override fun conflict(source: String, target: String): Int {
@@ -140,21 +147,42 @@ class JobRunner(private val activity: Activity) {
         return true
     }
 
+    private fun askSpace(needed: Long, available: Long) {
+        if (closed) {
+            reply(0)
+            return
+        }
+        val sizes = listOf(needed, available).map { Formatter.formatFileSize(activity, it) }
+        AlertDialog.Builder(activity)
+            .setTitle("Málo místa")
+            .setMessage("Data mají ${sizes[0]}, ale v cíli je volných jen ${sizes[1]}. Operace nejspíš skončí v polovině.")
+            .setCancelable(false)
+            .setPositiveButton("Přesto pokračovat") { _, _ -> reply(1) }
+            .setNegativeButton("Ukončit") { _, _ -> reply(0) }
+            .show()
+    }
+
     private fun askConflict(target: String, merge: Boolean, details: String) {
         if (closed) {
             reply(Core.ABORT)
             return
         }
         val all = CheckBox(activity).apply { text = if (merge) "Použít pro všechny další složky" else "Použít pro všechny další" }
+        // The dialog has room for three buttons only.
+        val both = Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
+            text = if (merge) "Ponechat obě složky" else "Ponechat oba soubory"
+        }
         val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
             addView(all)
+            addView(both, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
         fun answer(one: Int, every: Int) {
             if (merge && all.isChecked) directories = one
             reply(if (all.isChecked && !merge) every else one)
         }
-        AlertDialog.Builder(activity)
+        val question = AlertDialog.Builder(activity)
             .setTitle(if (merge) "Složka již existuje" else "Soubor již existuje")
             .setMessage("${nameOf(target)}\n\n$details")
             .setView(content)
@@ -163,6 +191,10 @@ class JobRunner(private val activity: Activity) {
             .setNegativeButton("Přeskočit") { _, _ -> answer(Core.SKIP, Core.SKIP_ALL) }
             .setNeutralButton("Ukončit") { _, _ -> reply(Core.ABORT) }
             .show()
+        both.setOnClickListener {
+            question.dismiss()
+            answer(Core.KEEP_BOTH, Core.KEEP_BOTH_ALL)
+        }
     }
 
     /** Asks the disk or a remote drive, so not for the UI thread. */

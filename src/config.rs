@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::stored;
 use crate::sys;
 
 pub const HOTPATH_COUNT: usize = 10;
@@ -28,6 +29,8 @@ pub struct Config {
     pub filter_anywhere: bool,
     /// Looks for new versions by itself.
     pub update_check: bool,
+    /// Why the stored settings could not be read. They are not replaced then.
+    pub unread: Option<String>,
 }
 
 impl Default for Config {
@@ -47,21 +50,13 @@ impl Default for Config {
             hotpaths: Default::default(),
             filter_anywhere: true,
             update_check: true,
+            unread: None,
         }
     }
 }
 
 fn config_dir() -> PathBuf {
     gtk::glib::user_config_dir().join("salamander-rs")
-}
-
-/// Replaces a file in `dir`, through a temporary one so that a crash never leaves it truncated.
-fn replace(dir: &Path, name: &str, text: &str) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, text)?;
-    fs::rename(temporary, path)
 }
 
 /// Keeps other instances from changing the settings until the result is dropped. They hold the
@@ -112,7 +107,7 @@ impl UpdateCheck {
     }
 
     fn save_to(&self, dir: &Path) -> io::Result<()> {
-        replace(dir, Self::FILE, &format!("time={}\nfound={}\n", self.time, self.found))
+        stored::write(&dir.join(Self::FILE), &format!("time={}\nfound={}\n", self.time, self.found))
     }
 }
 
@@ -127,16 +122,15 @@ impl Config {
     }
 
     fn load_from(dir: &Path) -> Config {
-        Config::stored(dir).ok().flatten().unwrap_or_default()
+        match Config::stored(dir) {
+            Ok(stored) => stored.unwrap_or_default(),
+            Err(error) => Config { unread: Some(stored::unread(&dir.join("config"), &error.to_string())), ..Config::default() },
+        }
     }
 
-    /// The settings on the disk; `None` when there are none, or something else than text.
+    /// The settings on the disk; `None` when there are none.
     fn stored(dir: &Path) -> io::Result<Option<Config>> {
-        match fs::read_to_string(dir.join("config")) {
-            Ok(text) => Ok(Some(Config::parse(&text))),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(stored::read_lines(&dir.join("config"))?.map(|text| Config::parse(&text)))
     }
 
     /// Saves everything but the hot paths. Those are saved at once when they change, so the disk
@@ -147,8 +141,12 @@ impl Config {
 
     fn save_to(&mut self, dir: &Path) -> io::Result<()> {
         let _lock = lock(dir)?;
-        self.refresh_hotpaths_from(dir)?;
-        replace(dir, "config", &self.serialize())
+        let found = Config::stored(dir)?;
+        if let (Some(unread), true) = (&self.unread, found.is_some()) {
+            return Err(io::Error::other(unread.clone()));
+        }
+        self.hotpaths = found.map_or_else(|| self.hotpaths.clone(), |stored| stored.hotpaths);
+        stored::write(&dir.join("config"), &self.serialize())
     }
 
     /// Takes over the hot paths changed by other instances.
@@ -184,7 +182,7 @@ impl Config {
         let unchanged = stored.hotpaths[index].as_deref() == expected;
         if unchanged {
             stored.hotpaths[index] = path;
-            replace(dir, "config", &stored.serialize())?;
+            stored::write(&dir.join("config"), &stored.serialize())?;
         }
         self.hotpaths = stored.hotpaths;
         Ok(unchanged)
@@ -285,6 +283,7 @@ mod tests {
             hotpaths: Default::default(),
             filter_anywhere: false,
             update_check: false,
+            unread: None,
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));
         config.hotpaths[0] = Some(PathBuf::from("/etc"));
@@ -346,6 +345,37 @@ mod tests {
         // And a hot path does not return old settings.
         assert!(second.change_hotpath_in(&dir, 4, None, path("/c")).unwrap());
         assert!(Config::load_from(&dir).show_hidden);
+    }
+
+    #[test]
+    fn unread_settings_are_not_replaced_by_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config");
+        // A directory can be read as little as a file without permissions, even by root.
+        fs::create_dir(&file).unwrap();
+        let mut config = Config::load_from(temp.path());
+        assert!(config.unread.is_some());
+        fs::remove_dir(&file).unwrap();
+        let text = "width=1500\nshow_hidden=true\nhotpath1=/srv\n";
+        fs::write(&file, text).unwrap();
+        assert!(config.save_to(temp.path()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        // A hot path goes to what is stored.
+        assert!(config.change_hotpath_in(temp.path(), 2, None, Some(PathBuf::from("/x"))).unwrap());
+        let stored = Config::load_from(temp.path());
+        assert_eq!((stored.width, stored.show_hidden, stored.hotpaths[1].is_some()), (1500, true, true));
+    }
+
+    #[test]
+    fn one_damaged_line_keeps_the_other_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config");
+        fs::write(&file, b"left_dir=/caf\xe9\nwidth=1500\nhotpath1=/srv\n").unwrap();
+        let mut config = Config::load_from(temp.path());
+        assert_eq!((config.left_dir.clone(), config.width), (None, 1500));
+        config.save_to(temp.path()).unwrap();
+        assert_eq!(Config::load_from(temp.path()).hotpaths[1], Some(PathBuf::from("/srv")));
+        assert!(fs::read(temp.path().join("config.bak")).unwrap().starts_with(b"left_dir=/caf\xe9"));
     }
 
     #[test]

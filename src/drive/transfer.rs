@@ -6,13 +6,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use super::{Control, Drives, Error, Item, ItemKind, Place, Result, Service};
 use crate::attrs::AttrChange;
 use crate::archive::{self, JobResult};
+use crate::arrived::{self, Arrived};
+use crate::copied::Original;
 use crate::model::OpError;
-use crate::ops::ConflictAction;
+use crate::ops::{self, ConflictAction};
+use crate::overwritten;
 use crate::portable;
 
 /// What a transfer needs from the application.
@@ -42,6 +45,17 @@ impl End {
         }
     }
 
+    /// Another name in the same directory.
+    fn renamed(&self, name: &str) -> End {
+        match self {
+            End::Disk(path) => End::Disk(path.with_file_name(name)),
+            End::Cloud(service, place) => {
+                let path = super::join(super::split(&place.path).0, name);
+                End::Cloud(Arc::clone(service), Place { path, ..place.clone() })
+            }
+        }
+    }
+
     fn text(&self) -> String {
         match self {
             End::Disk(path) => path.to_string_lossy().into_owned(),
@@ -56,6 +70,11 @@ struct Job<'a> {
     listener: &'a mut dyn Listener,
     /// The answer for all further conflicts.
     all: Option<ConflictAction>,
+    /// The directory everything goes to.
+    root: PathBuf,
+    arrived: Arrived,
+    /// The answer applies also to what has arrived.
+    overwrite_arrived: bool,
     result: JobResult,
 }
 
@@ -92,17 +111,9 @@ fn disk_item(path: &Path) -> Result<Option<Item>> {
 }
 
 /// Tells whether a file is still the one that was transferred.
-#[derive(Eq, PartialEq)]
 enum Version {
-    /// Identity of the file, its size and time of modification.
-    Disk((u64, u64), u64, Option<SystemTime>),
+    Disk(Original),
     Cloud(String),
-}
-
-fn disk_version(path: &Path) -> Result<Version> {
-    let metadata = fs::symlink_metadata(path).map_err(disk_error)?;
-    let identity = portable::file_identity(path).map_err(disk_error)?;
-    Ok(Version::Disk(identity, metadata.len(), metadata.modified().ok()))
 }
 
 /// What is in the target directory, asked for once instead of for every file.
@@ -121,7 +132,20 @@ impl Existing {
     }
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
+    fn new(moving: bool, root: &Path, cancel: &'a AtomicBool, listener: &'a mut dyn Listener) -> Job<'a> {
+        Job {
+            moving,
+            cancel,
+            listener,
+            all: None,
+            root: root.to_path_buf(),
+            arrived: Arrived::default(),
+            overwrite_arrived: false,
+            result: JobResult::default(),
+        }
+    }
+
     fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
     }
@@ -177,21 +201,45 @@ impl Job<'_> {
         Ok(Some(existing))
     }
 
-    /// Asks whether to replace a file.
-    fn replace(&mut self, source: &End, target: &End) -> Result<bool> {
+    /// Whether the target is there, or could be, because this job has put it there.
+    fn has_arrived(&self, target: &End) -> bool {
+        self.arrived.has(Path::new(&target.text()), &self.root, |directory, name| match target {
+            End::Disk(_) => arrived::listed(directory, name),
+            End::Cloud(service, _) => !service.ignores_case(),
+        })
+    }
+
+    /// Asks what to do with a file that exists; the answer is about this one only.
+    fn replace(&mut self, source: &End, target: &End) -> Result<ConflictAction> {
+        let arrived = self.has_arrived(target);
         let action = match self.all {
-            Some(action) => action,
-            None => self.listener.conflict(&source.text(), &target.text()),
-        };
-        match action {
-            ConflictAction::Overwrite => Ok(true),
-            ConflictAction::Skip => Ok(false),
-            ConflictAction::OverwriteAll | ConflictAction::SkipAll => {
-                self.all = Some(action);
-                Ok(action == ConflictAction::OverwriteAll)
+            Some(action) if !arrived || self.overwrite_arrived || action != ConflictAction::OverwriteAll => action,
+            _ => {
+                let action = self.listener.conflict(&source.text(), &target.text());
+                self.overwrite_arrived |= arrived && action == ConflictAction::OverwriteAll;
+                action
             }
-            ConflictAction::Abort => Err(Error::Cancelled),
+        };
+        let one = match action {
+            ConflictAction::Overwrite | ConflictAction::Skip | ConflictAction::KeepBoth => return Ok(action),
+            ConflictAction::OverwriteAll => ConflictAction::Overwrite,
+            ConflictAction::SkipAll => ConflictAction::Skip,
+            ConflictAction::KeepBothAll => ConflictAction::KeepBoth,
+            ConflictAction::Abort => return Err(Error::Cancelled),
+        };
+        self.all = Some(action);
+        Ok(one)
+    }
+
+    /// The first unused name like `name (2).txt` next to `target`.
+    fn unused(&self, target: &End, item: &Item) -> Result<End> {
+        for name in ops::numbered_names(&item.name, item.kind == ItemKind::Directory) {
+            let other = target.renamed(&name);
+            if self.item(&other)?.is_none() {
+                return Ok(other);
+            }
         }
+        super::other("nenašlo se volné jméno")
     }
 
     /// Two accounts may lead to the same drive. A file moved onto itself would then be lost,
@@ -267,10 +315,13 @@ impl Job<'_> {
                 return super::other("jméno není v tomto systému povolené");
             }
         }
-        let present = match (existing, target) {
-            (Some(existing), _) => existing.get(&item.name),
-            (None, target) => self.item(target)?.map(|item| item.kind),
+        let mut present = match existing {
+            // The list is from the beginning.
+            Some(existing) if !self.arrived.may_be(Path::new(&target.text())) => existing.get(&item.name),
+            _ => self.item(target)?.map(|item| item.kind),
         };
+        let mut target = target;
+        let another;
         let same_account = match (source, target) {
             (End::Cloud(service, from), End::Cloud(_, to)) if from.same_account(to) => Some((service, from, to)),
             _ => None,
@@ -280,7 +331,12 @@ impl Job<'_> {
             let canonical = |path: &str, follow| service.canonical(path, follow, self.cancel).map(|path| key(&path));
             let (from_key, to_key) = (canonical(&from.path, false)?, canonical(&to.path, false)?);
             if from_key == to_key {
-                return super::other("zdroj a cíl jsou stejné");
+                if self.moving {
+                    return super::other("zdroj a cíl jsou stejné");
+                }
+                // A copy next to the original.
+                another = self.unused(target, item)?;
+                return self.put(source, item, &another, None);
             }
             // An upload goes through a link, which may lead to the source.
             if (item.kind, present) == (ItemKind::File, Some(ItemKind::File)) && canonical(&from.path, true)? == canonical(&to.path, true)? {
@@ -293,6 +349,7 @@ impl Job<'_> {
             if self.moving && present.is_none() {
                 match service.rename(&from.path, &to.path, self.cancel) {
                     Ok(()) => {
+                        self.arrived.add(Path::new(&target.text()));
                         self.result.done += 1;
                         return Ok(true);
                     }
@@ -302,6 +359,22 @@ impl Job<'_> {
                 }
             }
         }
+        if item.kind == ItemKind::File && present == Some(ItemKind::File) {
+            match self.replace(source, target)? {
+                ConflictAction::Overwrite => {}
+                ConflictAction::KeepBoth => {
+                    another = self.unused(target, item)?;
+                    target = &another;
+                    present = None;
+                }
+                _ => return Ok(false),
+            }
+        }
+        self.put(source, item, target, present)
+    }
+
+    /// The user has already agreed to replace what is `present`.
+    fn put(&mut self, source: &End, item: &Item, target: &End, present: Option<ItemKind>) -> Result<bool> {
         match (item.kind, present) {
             (ItemKind::Directory, None | Some(ItemKind::Directory)) => self.directory(source, item, target, present.is_none()),
             (ItemKind::Directory, Some(_)) => super::other("cíl existuje a není složka"),
@@ -309,14 +382,15 @@ impl Job<'_> {
             (_, Some(ItemKind::Directory | ItemKind::DirectoryLink)) => super::other("cíl je složka"),
             (ItemKind::Special, _) => super::other("tuto položku nejde kopírovat"),
             (ItemKind::File, present) => {
-                if present.is_some() && !self.replace(source, target)? {
-                    return Ok(false);
-                }
                 if self.moving && present.is_some() {
                     self.check_servers(source, item, target)?;
                 }
                 let version = if self.moving { Some(self.version(source)?) } else { None };
                 self.file(source, item, target, present.is_some())?;
+                self.arrived.add(Path::new(&target.text()));
+                if let End::Disk(path) = target {
+                    if present.is_some() { overwritten::note(path) } else { overwritten::anew(path) }
+                }
                 if let Some(version) = version {
                     self.delete_source(source, &version)?;
                 }
@@ -335,9 +409,12 @@ impl Job<'_> {
         }
         if new {
             match target {
-                End::Disk(path) => fs::create_dir(path).map_err(disk_error)?,
+                End::Disk(path) => fs::create_dir(path).map(|()| overwritten::anew(path)).map_err(disk_error)?,
                 End::Cloud(service, place) => service.create_directory(&place.path, item.mode, self.cancel)?,
             }
+            self.arrived.add(Path::new(&target.text()));
+        } else if let End::Disk(path) = target {
+            overwritten::note(path);
         }
         let children = self.children(source)?;
         let existing = self.existing(target, new)?;
@@ -354,7 +431,7 @@ impl Job<'_> {
 
     fn version(&self, source: &End) -> Result<Version> {
         match source {
-            End::Disk(path) => disk_version(path),
+            End::Disk(path) => Original::at(path).map(Version::Disk).map_err(disk_error),
             End::Cloud(service, place) => service.version(&place.path, self.cancel).map(Version::Cloud),
         }
     }
@@ -363,7 +440,9 @@ impl Job<'_> {
     fn delete_source(&self, source: &End, version: &Version) -> Result<()> {
         match (source, version) {
             (End::Cloud(service, place), Version::Cloud(version)) => service.delete(&place.path, Some(version), self.cancel),
-            (End::Disk(path), version) if disk_version(path)? == *version => fs::remove_file(path).map_err(disk_error),
+            (End::Disk(path), Version::Disk(version)) if version.is_same(&Original::at(path).map_err(disk_error)?) => {
+                fs::remove_file(path).map_err(disk_error)
+            }
             _ => super::other(super::CHANGED),
         }
     }
@@ -399,15 +478,7 @@ impl Job<'_> {
                     if let Some(modified) = item.modified.and_then(|seconds| u64::try_from(seconds).ok()) {
                         let _ = crate::sys::set_times(&part, None, Some(UNIX_EPOCH + Duration::from_secs(modified)));
                     }
-                    if !replace {
-                        reserve(path)?;
-                    }
-                    fs::rename(&part, path).map_err(|error| {
-                        if !replace {
-                            let _ = fs::remove_file(path);
-                        }
-                        disk_error(error)
-                    })
+                    portable::put_in_place(&part, path, replace).map_err(disk_error)
                 });
                 if finished.is_err() {
                     let _ = fs::remove_file(&part);
@@ -487,13 +558,6 @@ impl Job<'_> {
     }
 }
 
-/// Creates the empty file `path`, which only then may be replaced by a downloaded one. Fails when
-/// something has appeared there meanwhile. Shared storage of Android can neither rename without
-/// replacing nor make hard links.
-fn reserve(path: &Path) -> Result<()> {
-    fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop).map_err(disk_error)
-}
-
 /// An unused hidden name in the directory of `target`.
 fn partial(target: &Path) -> Result<PathBuf> {
     let mut random = [0; 6];
@@ -510,7 +574,7 @@ pub fn run(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job::new(moving, directory, cancel, listener);
     let mut body = || -> Result<()> {
         let start = End::new(drives, directory).and_then(|end| match job.item(&end)?.map(|item| item.kind) {
             Some(ItemKind::Directory | ItemKind::DirectoryLink) => Ok((job.existing(&end, false)?, end)),
@@ -580,7 +644,7 @@ pub fn save(
 
 /// Deletes `sources`, all of them on remote drives.
 pub fn delete(drives: &Arc<Drives>, sources: &[PathBuf], cancel: &AtomicBool, listener: &mut dyn Listener) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job::new(false, Path::new(""), cancel, listener);
     let mut body = || -> Result<()> {
         for path in sources {
             job.check_cancel()?;
@@ -610,7 +674,7 @@ pub fn set_attributes(
     cancel: &AtomicBool,
     listener: &mut dyn Listener,
 ) -> JobResult {
-    let mut job = Job { moving: false, cancel, listener, all: None, result: JobResult::default() };
+    let mut job = Job::new(false, Path::new(""), cancel, listener);
     let mut body = || -> Result<()> {
         for path in sources {
             let found = End::new(drives, path).and_then(|end| {

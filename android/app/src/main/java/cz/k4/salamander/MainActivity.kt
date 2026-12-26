@@ -39,6 +39,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -187,6 +188,7 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     override fun onStart() {
         super.onStart()
         for (panel in listOf(leftPanel, rightPanel)) panel.watch(true)
+        sizeMap?.changedMeanwhile()
     }
 
     override fun onStop() {
@@ -427,11 +429,15 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     private val showCurrent = Runnable { active.current?.let { preview?.show(it, active.inArchive) } }
 
     override fun onCursorMoved(panel: PanelView) {
-        if (panel === active) sizeMap?.select(panel.current?.name)
+        if (panel === active) followSizes()
         if (preview == null || panel !== active) return
         // Not every file that a held key passes.
         leftPanel.removeCallbacks(showCurrent)
         leftPanel.postDelayed(showCurrent, 150)
+    }
+
+    override fun onFilesChanged(panel: PanelView, since: Long) {
+        sizeMap?.changed(panel.path, since)
     }
 
     // Mouse
@@ -984,10 +990,14 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
 
     /** The user may have gone elsewhere before a slow change was finished. */
     private fun showChanged(panel: PanelView, directory: String, name: String) {
+        if (panel.lasting != directory || panel.isOpening) {
+            panel.refresh()
+        } else {
+            panel.clearMarks()
+            panel.open(directory, name)
+        }
+        // After the panel, which would otherwise ask for the same once more.
         sizeMap?.rescan()
-        if (panel.lasting != directory || panel.isOpening) return panel.refresh()
-        panel.clearMarks()
-        panel.open(directory, name)
     }
 
     private fun create(directory: Boolean) {
@@ -1057,7 +1067,60 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
                 if (entries.any { it.isDirectory } || single == null) lines.add("Souborů: ${numbers[0]}, podsložek: ${numbers[1]}")
                 if (numbers[3] > 0) lines.add("Nečitelných: ${numbers[3]}")
             }
-            showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
+            if (single == null || single.isDirectory || isRemote(single.path)) {
+                showText(if (single != null) single.name else title(entries), lines.joinToString("\n"))
+                return@start
+            }
+            AlertDialog.Builder(this).setTitle(single.name).setMessage(lines.joinToString("\n"))
+                .setPositiveButton("Zavřít", null)
+                .setNeutralButton("Kontrolní součty") { _, _ -> checksums(File(single.path)) }
+                .show()
+        }
+    }
+
+    private fun checksums(file: File) {
+        val cancelled = AtomicBoolean()
+        val compute = { callback: Core.Callback ->
+            try {
+                val total = file.length()
+                var shown = 0L
+                val sums = file.inputStream().use { input ->
+                    Checksums.compute(input) { done ->
+                        val now = System.currentTimeMillis()
+                        if (now - shown >= 100) {
+                            shown = now
+                            callback.progress(file.path, "", done, total)
+                        }
+                        !cancelled.get()
+                    }
+                }
+                (listOf("") + sums.orEmpty()).joinToString("\u0000")
+            } catch (error: IOException) {
+                error.message ?: "Soubor nelze přečíst."
+            }
+        }
+        jobs.start("Kontrolní součty", compute, { cancelled.set(true) }) { answer ->
+            if (answer[0].isNotEmpty()) return@start showText(file.name, answer[0])
+            val sums = answer.drop(1).ifEmpty { return@start }
+            val text = TextView(this).apply {
+                text = Checksums.KINDS.zip(sums).joinToString("\n\n") { (kind, sum) -> "$kind\n$sum" }
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                setTextIsSelectable(true)
+            }
+            val verdict = TextView(this)
+            val typed = input("").apply { hint = "Porovnat se součtem z webu" }
+            typed.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(text: Editable?) {
+                    verdict.text = Checksums.verdict(text.toString(), sums)
+                }
+            })
+            AlertDialog.Builder(this).setTitle(file.name)
+                .setView(ScrollView(this).apply { addView(form(text, typed, verdict)) })
+                .setPositiveButton("Zavřít", null)
+                .show()
         }
     }
 
@@ -1276,11 +1339,13 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
     private fun followSizes() {
         val map = sizeMap ?: return
         map.follow(active.path)
-        map.select(active.current?.name)
+        map.select(active.selection().mapTo(HashSet()) { it.name })
     }
 
     override fun onPicked(name: String): Boolean {
         val isShown = active.select(name)
+        // A tap chooses this entry only, as it does on a computer. Otherwise the marked ones would be deleted.
+        if (isShown && active.marked.isNotEmpty()) active.clearMarks()
         if (!isShown) toast(if (name.startsWith(".")) "„$name“ patří mezi skryté soubory. Nejdřív je zobrazte klávesami Ctrl+H nebo v nabídce." else "„$name“ v panelu není, obnovte ho.")
         return isShown
     }
@@ -1369,7 +1434,7 @@ open class MainActivity : Activity(), PanelView.Host, SizeMapPane.Host {
             add(if (settings.hidden) "Nezobrazovat skryté soubory" else "Zobrazit skryté soubory") { toggleHidden() }
             if (bothVisible) add(if (sizeMap == null) "Mapa velikostí" else "Zavřít mapu velikostí") { toggleSizeMap() }
             if (bothVisible) add(if (preview == null) "Náhled v druhém panelu" else "Zavřít náhled") { togglePreview() }
-            add("Obnovit") { refresh(false) }
+            add("Obnovit") { run(Command.REFRESH) }
         }
         add("Cloudové účty") { cloud.show() }
         add("Servery a síťové disky") { servers.show() }

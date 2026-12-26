@@ -50,8 +50,12 @@ impl JavaUi<'_, '_> {
 }
 
 impl Ui for JavaUi<'_, '_> {
-    fn progress(&mut self, path: &str, done: u64, total: u64) {
-        self.call("progress", "(Ljava/lang/String;JJ)I", &[path], &[done as i64, total as i64]);
+    fn progress(&mut self, path: &str, done: u64, total: u64, remaining: &str) {
+        self.call("progress", "(Ljava/lang/String;Ljava/lang/String;JJ)I", &[path, remaining], &[done as i64, total as i64]);
+    }
+
+    fn low_space(&mut self, needed: u64, available: u64) -> bool {
+        self.call("lowSpace", "(JJ)I", &[], &[needed as i64, available as i64]) == Some(1)
     }
 
     fn conflict(&mut self, source: &str, target: &str) -> ConflictAction {
@@ -60,6 +64,8 @@ impl Ui for JavaUi<'_, '_> {
             Some(1) => ConflictAction::Overwrite,
             Some(2) => ConflictAction::SkipAll,
             Some(3) => ConflictAction::OverwriteAll,
+            Some(5) => ConflictAction::KeepBoth,
+            Some(6) => ConflictAction::KeepBothAll,
             _ => ConflictAction::Abort,
         }
     }

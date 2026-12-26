@@ -263,7 +263,7 @@ impl FindUi {
         let query = Query {
             root,
             mask: Mask::parse(&self.mask_entry.text()),
-            content: self.content_entry.text().as_bytes().to_vec(),
+            content: self.content_entry.text().to_string(),
             case_sensitive: self.case_check.is_active(),
             include_hidden: self.hidden_check.is_active(),
             include_dirs: self.dirs_check.is_active(),

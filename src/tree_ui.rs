@@ -884,6 +884,19 @@ impl FolderTree {
         true
     }
 
+    /// The lists of the directories and of the files.
+    pub fn lists(&self) -> [gtk::ListView; 2] {
+        [self.0.list.clone(), self.0.files_list.clone()]
+    }
+
+    /// Selects the item under a point of one of the lists; false when there is none.
+    pub fn pick_at(&self, list: &gtk::ListView, x: f64, y: f64) -> bool {
+        let Some(row) = row_widget_at(list, x, y) else { return false };
+        // The row does not tell its position, but it can select itself: (modify, extend).
+        row.grab_focus();
+        row.activate_action("listitem.select", Some(&(false, false).to_variant())).is_ok()
+    }
+
     pub fn focus(&self) {
         let inner = &self.0;
         if inner.in_files.get() && inner.files.n_items() > 0 {
@@ -986,6 +999,14 @@ fn file_factory() -> gtk::SignalListItemFactory {
         child::<gtk::Label>(&line, 2).set_text(&format_bytes(*size));
     });
     factory
+}
+
+/// The row of a list under a point of the list.
+pub fn row_widget_at(list: &impl IsA<gtk::Widget>, x: f64, y: f64) -> Option<gtk::Widget> {
+    let picked = list.pick(x, y, gtk::PickFlags::DEFAULT)?;
+    std::iter::successors(Some(picked), |widget| widget.parent())
+        .take_while(|widget| widget != list.upcast_ref())
+        .find(|widget| widget.css_name() == "row")
 }
 
 /// What a key does in the tree; `None` leaves it to the list.

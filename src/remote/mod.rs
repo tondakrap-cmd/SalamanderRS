@@ -150,6 +150,7 @@ pub fn read_directory(id: &str, dir: &Path, show_hidden: bool) -> io::Result<Dir
         files.push(FileEntry {
             path: virtual_path(id, &remote),
             name: entry.name.clone(),
+            sort_key: crate::names::sort_key(&folded_name),
             folded_name,
             kind,
             size: attrs.size.unwrap_or(0),

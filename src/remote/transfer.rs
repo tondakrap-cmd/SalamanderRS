@@ -10,7 +10,10 @@ use super::conn::Connection;
 use super::{log, path_text};
 use super::sftp::{self, Attrs, Sftp, SftpError};
 use crate::archive::JobResult;
+use crate::arrived::{self, Arrived};
+use crate::copied::{self, Copied, Original, Stamp};
 use crate::model::format_bytes;
+use crate::overwritten;
 use crate::portable::{self, MetadataExt, OpenOptionsExt};
 
 struct Job<'a> {
@@ -20,6 +23,28 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
     progress: &'a mut dyn FnMut(&Path),
     result: JobResult,
+    /// What a move may delete from the source in the end.
+    copied: Copied,
+    /// The directory everything goes to.
+    root: PathBuf,
+    arrived: Arrived,
+}
+
+/// How often the progress of one file is reported; tests need to get in between.
+const REPORTED: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
+
+const ARRIVED: &str = "pod tímto jménem tam už tento přenos uložil jinou položku, proto se druhá nepřenesla";
+
+/// Times have whole seconds on the server.
+fn remote_stamp(attrs: &Attrs) -> Stamp {
+    if attrs.is_symlink() {
+        Stamp::Link
+    } else if attrs.is_dir() {
+        Stamp::Directory
+    } else {
+        let modified = attrs.mtime.map(|seconds| UNIX_EPOCH + Duration::from_secs(u64::from(seconds)));
+        Stamp::File { size: attrs.size.unwrap_or(0), modified }
+    }
 }
 
 impl Job<'_> {
@@ -48,6 +73,19 @@ impl Job<'_> {
         });
     }
 
+    /// With `overwrite` nobody asks, and a move would then delete both sources of one file. The
+    /// other disk may also ignore the case, where this one has two names.
+    fn check_arrived(&mut self, target: &Path, download: bool) -> Result<(), &'static str> {
+        let sftp = &mut *self.sftp;
+        let again = self.arrived.has(target, &self.root, |directory, name| {
+            if download {
+                return arrived::listed(directory, name);
+            }
+            sftp.read_dir(directory).is_ok_and(|entries| entries.iter().any(|entry| entry.name == name))
+        });
+        if again { Err(ARRIVED) } else { Ok(()) }
+    }
+
     fn download(&mut self, remote: &Path, local: &Path) {
         if self.cancelled() {
             return;
@@ -63,12 +101,13 @@ impl Job<'_> {
         };
         if attrs.is_dir() {
             match fs::symlink_metadata(local) {
-                Ok(metadata) if metadata.is_dir() => {}
+                Ok(metadata) if metadata.is_dir() => overwritten::note(local),
                 Ok(_) => return self.fail(remote, Some(local), "cíl existuje a není adresář"),
                 Err(_) => {
                     if let Err(error) = fs::create_dir(local) {
                         return self.fail(remote, Some(local), error);
                     }
+                    overwritten::anew(local);
                 }
             }
             let entries = match self.sftp.read_dir(remote) {
@@ -89,30 +128,38 @@ impl Job<'_> {
                 let _ = portable::set_mode(local, (permissions & 0o1777) | 0o700);
             }
             set_local_times(local, &attrs);
+            self.copied.add(remote, remote_stamp(&attrs));
             self.result.done += 1;
         } else if attrs.is_symlink() {
             let target = match self.sftp.readlink(remote) {
                 Ok(target) => target,
                 Err(error) => return self.fail(remote, Some(local), error),
             };
-            if let Err(error) = prepare_local_target(local, self.overwrite) {
+            let ready = self.check_arrived(local, true).map_err(str::to_owned).and_then(|()| prepare_local_target(local, self.overwrite));
+            if let Err(error) = ready {
                 return self.fail(remote, Some(local), error);
             }
             // Only Windows needs to know, and the target may be downloaded later or not at all.
             let directory = cfg!(windows) && self.sftp.stat(remote).is_ok_and(|attrs| attrs.is_dir());
             match portable::symlink_typed(&target, local, directory) {
                 Ok(()) => {
+                    self.arrived.add(local);
+                    self.copied.add(remote, remote_stamp(&attrs));
                     self.result.done += 1;
                     log::log(&self.label, "DOWNLOAD", &format!("{} -> {} (symlink)", path_text(remote), local.to_string_lossy()));
                 }
                 Err(error) => self.fail(remote, Some(local), error),
             }
         } else if attrs.is_file() {
-            match fs::symlink_metadata(local) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return self.fail(remote, Some(local), error),
+            let replace = match fs::symlink_metadata(local) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return self.fail(remote, Some(local), error),
                 Ok(_) if !self.overwrite => return self.fail(remote, Some(local), "cíl již existuje"),
                 Ok(metadata) if metadata.is_dir() => return self.fail(remote, Some(local), "cíl je adresář"),
-                _ => {}
+                Ok(_) => true,
+            };
+            if let Some(error) = replace.then(|| self.check_arrived(local, true).err()).flatten() {
+                return self.fail(remote, Some(local), error);
             }
             // The data goes to a temporary file next to the target, which replaces the target
             // only when complete: a failed transfer never destroys an existing file.
@@ -124,7 +171,7 @@ impl Job<'_> {
             let progress = &mut self.progress;
             let mut last = std::time::Instant::now();
             let outcome = self.sftp.download(remote, &file, self.cancel, &mut |_| {
-                if last.elapsed() > Duration::from_millis(200) {
+                if last.elapsed() >= REPORTED {
                     last = std::time::Instant::now();
                     progress(remote);
                 }
@@ -135,10 +182,21 @@ impl Job<'_> {
                 let mode = attrs.permissions.unwrap_or(0o644) & 0o1777;
                 let _ = portable::set_mode(&part, mode);
                 set_local_times(&part, &attrs);
-                fs::rename(&part, local).map(|()| bytes).map_err(|error| SftpError::Io(error.to_string()))
+                let placed = portable::put_in_place(&part, local, replace).map(|()| bytes);
+                placed.map_err(|error| SftpError::Local(match error.kind() {
+                    io::ErrorKind::AlreadyExists => "cíl mezitím vznikl".to_owned(),
+                    _ => error.to_string(),
+                }))
             });
             match outcome {
                 Ok(bytes) => {
+                    self.arrived.add(local);
+                    if replace {
+                        overwritten::note(local);
+                    } else {
+                        overwritten::anew(local);
+                    }
+                    self.copied.add(remote, remote_stamp(&attrs));
                     self.result.done += 1;
                     log::log(&self.label, "DOWNLOAD", &format!("{} -> {} ({})", path_text(remote), local.to_string_lossy(), format_bytes(bytes)));
                 }
@@ -166,10 +224,16 @@ impl Job<'_> {
             Ok(metadata) => metadata,
             Err(error) => return self.fail(local, Some(remote), error),
         };
+        let original = Original::of(local, &metadata);
         let existing = match self.sftp.try_lstat(remote) {
             Ok(existing) => existing,
             Err(error) => return self.fail(local, Some(remote), error),
         };
+        if existing.is_some() && !metadata.is_dir() {
+            if let Err(error) = self.check_arrived(remote, false) {
+                return self.fail(local, Some(remote), error);
+            }
+        }
         if metadata.is_dir() {
             match existing {
                 Some(attrs) if attrs.is_dir() => {}
@@ -180,8 +244,9 @@ impl Job<'_> {
                     }
                 }
             }
-            let mut children: Vec<_> = match fs::read_dir(local) {
-                Ok(entries) => entries.filter_map(|entry| entry.ok().map(|entry| entry.file_name())).collect(),
+            let children = fs::read_dir(local).and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect::<io::Result<Vec<_>>>());
+            let mut children = match children {
+                Ok(children) => children,
                 Err(error) => return self.fail(local, Some(remote), error),
             };
             children.sort();
@@ -192,6 +257,7 @@ impl Job<'_> {
                 }
             }
             let _ = self.sftp.setstat(remote, &times_of(&metadata));
+            self.copied.add(local, original);
             self.result.done += 1;
             log::log(&self.label, "MKDIR", &path_text(remote));
         } else if metadata.file_type().is_symlink() {
@@ -209,6 +275,8 @@ impl Job<'_> {
             };
             match self.sftp.symlink(&target, remote) {
                 Ok(()) => {
+                    self.arrived.add(remote);
+                    self.copied.add(local, original);
                     self.result.done += 1;
                     log::log(&self.label, "UPLOAD", &format!("{} -> {} (symlink)", local.to_string_lossy(), path_text(remote)));
                 }
@@ -238,13 +306,14 @@ impl Job<'_> {
                 .and_then(|existing| self.stage_upload(remote, existing.permissions.unwrap_or(0o644) & 0o7777));
             let (target, flags) = match &staged {
                 Some(part) => (part.as_path(), sftp::OPEN_WRITE | sftp::OPEN_TRUNCATE),
+                // It is removed again when it cannot be completed.
                 None if fresh => (remote, sftp::OPEN_WRITE | sftp::OPEN_CREATE | sftp::OPEN_EXCLUSIVE),
                 None => (remote, sftp::OPEN_WRITE | sftp::OPEN_CREATE | sftp::OPEN_TRUNCATE),
             };
             let progress = &mut self.progress;
             let mut last = std::time::Instant::now();
             let mut outcome = self.sftp.upload(&mut file, target, flags, &attrs, self.cancel, &mut |_| {
-                if last.elapsed() > Duration::from_millis(200) {
+                if last.elapsed() >= REPORTED {
                     last = std::time::Instant::now();
                     progress(local);
                 }
@@ -260,14 +329,14 @@ impl Job<'_> {
             }
             match outcome {
                 Ok(bytes) => {
+                    self.arrived.add(remote);
+                    self.copied.add(local, original);
                     self.result.done += 1;
                     log::log(&self.label, "UPLOAD", &format!("{} -> {} ({})", local.to_string_lossy(), path_text(remote), format_bytes(bytes)));
                 }
                 Err(error) => {
                     if let Some(part) = &staged {
                         let _ = self.sftp.remove(part);
-                    } else if fresh {
-                        let _ = self.sftp.remove(remote);
                     }
                     if matches!(error, SftpError::Cancelled) {
                         self.result.cancelled = true;
@@ -279,6 +348,20 @@ impl Job<'_> {
             }
         } else {
             self.fail(local, Some(remote), "nepodporovaný typ souboru");
+        }
+    }
+
+    fn download_all(&mut self, items: &[PathBuf], dest: &Path) {
+        for item in items {
+            let Some(name) = item.file_name() else { continue };
+            self.download(item, &dest.join(name));
+        }
+    }
+
+    fn upload_all(&mut self, sources: &[PathBuf], remote_dir: &Path) {
+        for source in sources {
+            let Some(name) = source.file_name() else { continue };
+            self.upload(source, &remote_dir.join(name));
         }
     }
 
@@ -306,7 +389,8 @@ impl Job<'_> {
         Some(part)
     }
 
-    fn delete(&mut self, remote: &Path) {
+    /// With `only_copied` whatever was not copied before stays.
+    fn delete(&mut self, remote: &Path, only_copied: bool) {
         if self.cancelled() {
             return;
         }
@@ -315,20 +399,28 @@ impl Job<'_> {
             Ok(attrs) => attrs,
             Err(error) => return self.fail(remote, None, error),
         };
+        if only_copied && !self.copied.contains(remote, remote_stamp(&attrs)) {
+            return self.fail(remote, None, copied::LEFT);
+        }
         if attrs.is_dir() {
             let entries = match self.sftp.read_dir(remote) {
                 Ok(entries) => entries,
                 Err(error) => return self.fail(remote, None, error),
             };
+            let errors = self.result.errors.len();
             for entry in entries {
                 if !entry.is_safe_name() {
                     self.fail(remote, None, format!("server poslal neplatné jméno „{}“ — přeskočeno", entry.name.to_string_lossy()));
                     continue;
                 }
-                self.delete(&remote.join(&entry.name));
+                self.delete(&remote.join(&entry.name), only_copied);
                 if self.result.cancelled {
                     return;
                 }
+            }
+            // The reason why it is not empty has been reported already.
+            if only_copied && self.result.errors.len() > errors {
+                return;
             }
             match self.sftp.rmdir(remote) {
                 Ok(()) => {
@@ -351,11 +443,14 @@ impl Job<'_> {
 
 fn prepare_local_target(local: &Path, overwrite: bool) -> Result<(), String> {
     match fs::symlink_metadata(local) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            overwritten::anew(local);
+            Ok(())
+        }
         Err(error) => Err(error.to_string()),
         Ok(_) if !overwrite => Err("cíl již existuje".to_owned()),
         Ok(metadata) if metadata.is_dir() => Err("cíl je adresář".to_owned()),
-        Ok(_) => portable::remove_file(local).map_err(|error| error.to_string()),
+        Ok(_) => portable::remove_file(local).map(|()| overwritten::note(local)).map_err(|error| error.to_string()),
     }
 }
 
@@ -380,6 +475,7 @@ fn times_of(metadata: &fs::Metadata) -> Attrs {
 fn run(
     sftp: &mut Sftp,
     label: String,
+    root: &Path,
     overwrite: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
@@ -392,6 +488,9 @@ fn run(
         cancel,
         progress,
         result: JobResult::default(),
+        copied: Copied::default(),
+        root: root.to_path_buf(),
+        arrived: Arrived::default(),
     };
     body(&mut job);
     job.result
@@ -424,6 +523,35 @@ pub fn download(
     with_session(connection, |sftp| download_with(sftp, connection.label(), items, dest, overwrite, cancel, progress))
 }
 
+/// Like [`download`], and when everything has arrived, deletes from the server what was copied.
+pub fn move_down(
+    connection: &Connection,
+    items: &[PathBuf],
+    dest: &Path,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> JobResult {
+    with_session(connection, |sftp| move_down_with(sftp, connection.label(), items, dest, overwrite, cancel, progress))
+}
+
+fn move_down_with(
+    sftp: &mut Sftp,
+    label: String,
+    items: &[PathBuf],
+    dest: &Path,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> JobResult {
+    run(sftp, label, dest, overwrite, cancel, progress, |job| {
+        job.download_all(items, dest);
+        if job.result.errors.is_empty() && !job.cancelled() {
+            items.iter().filter(|item| item.file_name().is_some()).for_each(|item| job.delete(item, true));
+        }
+    })
+}
+
 pub fn download_with(
     sftp: &mut Sftp,
     label: String,
@@ -433,12 +561,7 @@ pub fn download_with(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
 ) -> JobResult {
-    run(sftp, label, overwrite, cancel, progress, |job| {
-        for item in items {
-            let Some(name) = item.file_name() else { continue };
-            job.download(item, &dest.join(name));
-        }
-    })
+    run(sftp, label, dest, overwrite, cancel, progress, |job| job.download_all(items, dest))
 }
 
 /// Uploads local files or directory trees into remote directory `remote_dir`.
@@ -453,6 +576,37 @@ pub fn upload(
     with_session(connection, |sftp| upload_with(sftp, connection.label(), sources, remote_dir, overwrite, cancel, progress))
 }
 
+/// Like [`upload`], and when everything has arrived, deletes from the disk what was copied.
+pub fn move_up(
+    connection: &Connection,
+    sources: &[PathBuf],
+    remote_dir: &Path,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> JobResult {
+    with_session(connection, |sftp| move_up_with(sftp, connection.label(), sources, remote_dir, overwrite, cancel, progress))
+}
+
+fn move_up_with(
+    sftp: &mut Sftp,
+    label: String,
+    sources: &[PathBuf],
+    remote_dir: &Path,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> JobResult {
+    run(sftp, label, remote_dir, overwrite, cancel, progress, |job| {
+        job.upload_all(sources, remote_dir);
+        if job.result.errors.is_empty() && !job.cancelled() {
+            for source in sources.iter().filter(|source| source.file_name().is_some()) {
+                job.result.errors.extend(job.copied.remove(source));
+            }
+        }
+    })
+}
+
 pub fn upload_with(
     sftp: &mut Sftp,
     label: String,
@@ -462,12 +616,7 @@ pub fn upload_with(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
 ) -> JobResult {
-    run(sftp, label, overwrite, cancel, progress, |job| {
-        for source in sources {
-            let Some(name) = source.file_name() else { continue };
-            job.upload(source, &remote_dir.join(name));
-        }
-    })
+    run(sftp, label, remote_dir, overwrite, cancel, progress, |job| job.upload_all(sources, remote_dir))
 }
 
 /// Deletes remote files and directory trees.
@@ -476,9 +625,9 @@ pub fn delete(connection: &Connection, items: &[PathBuf], cancel: &AtomicBool, p
 }
 
 pub fn delete_with(sftp: &mut Sftp, label: String, items: &[PathBuf], cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> JobResult {
-    run(sftp, label, false, cancel, progress, |job| {
+    run(sftp, label, Path::new(""), false, cancel, progress, |job| {
         for item in items {
-            job.delete(item);
+            job.delete(item, false);
         }
     })
 }
@@ -594,16 +743,22 @@ mod tests {
         assert_eq!(fs::read_to_string(remote.join("dir/a.txt")).unwrap(), "third");
         assert_eq!(fs::metadata(remote.join("dir/a.txt")).unwrap().mode() & 0o777, 0o640);
         fs::write(local.join("dir/a.txt"), "local copy").unwrap();
+        let since = overwritten::now();
         let replaced = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir/a.txt")], &local.join("dir"), true, &no, &mut |_| {});
         assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        let changed = |path: &Path| overwritten::itself_since(&overwritten::real(path), since);
+        assert!(changed(&local.join("dir/a.txt")) && !changed(&local.join("dir")));
         assert_eq!(fs::read_to_string(local.join("dir/a.txt")).unwrap(), "third");
         let leftovers = |dir: &Path| {
             fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(".salamander-part")).count()
         };
         assert_eq!(leftovers(&remote.join("dir")) + leftovers(&local.join("dir")), 0);
 
+        let since = overwritten::now();
         let down = download_with(&mut sftp, "test".to_owned(), &[remote.join("dir")], &back, false, &no, &mut |_| {});
         assert!(down.errors.is_empty(), "{:?}", down.errors);
+        let back_there = overwritten::real(&back);
+        assert!(!overwritten::since(&back_there, since) && overwritten::since(&back_there.join("dir/a.txt"), since));
         assert_eq!(fs::read_to_string(back.join("dir/a.txt")).unwrap(), "third");
         assert_eq!(fs::read(back.join("dir/sub/b.bin")).unwrap(), vec![7u8; 100_000]);
         assert_eq!(fs::read_link(back.join("dir/link")).unwrap(), Path::new("a.txt"));
@@ -612,5 +767,112 @@ mod tests {
         assert!(deleted.errors.is_empty(), "{:?}", deleted.errors);
         assert!(!remote.join("dir").exists());
         assert!(back.join("dir/sub/b.bin").exists());
+    }
+
+    #[test]
+    fn names_that_meet_do_not_replace_each_other() {
+        let Some(mut sftp) = local_session() else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let no = AtomicBool::new(false);
+        for down in [false, true] {
+            let path = |name: &str| temp.path().join(format!("{down}/{name}"));
+            for name in ["1/x", "2/x", "3/a", "3/A", "dest/x", "dest/a", "dest/A"] {
+                fs::create_dir_all(path(name).parent().unwrap()).unwrap();
+                fs::write(path(name), name).unwrap();
+            }
+            let transfer = if down { move_down_with } else { move_up_with };
+            let mut run = |items: &[&str]| {
+                let items: Vec<_> = items.iter().map(|name| path(name)).collect();
+                transfer(&mut sftp, "test".to_owned(), &items, &path("dest"), true, &no, &mut |_| {}).errors
+            };
+            let errors = run(&["1/x", "2/x"]);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!((&errors[0].source, errors[0].error.as_str()), (&path("2/x"), ARRIVED));
+            assert_eq!(fs::read_to_string(path("dest/x")).unwrap(), "1/x");
+            assert!(path("1/x").exists() && path("2/x").exists());
+            // Two files on both sides.
+            let errors = run(&["3/a", "3/A"]);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(fs::read_to_string(path("dest/a")).unwrap(), "3/a");
+            assert_eq!(fs::read_to_string(path("dest/A")).unwrap(), "3/A");
+        }
+    }
+
+    /// Panels can be used while a transfer runs in the background.
+    #[test]
+    fn unfinished_transfer_leaves_what_has_taken_its_place() {
+        let Some(mut sftp) = local_session() else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir(path("dest")).unwrap();
+        fs::write(path("x"), vec![1; 5_000_000]).unwrap();
+        for replaced in [false, true] {
+            for down in [false, true] {
+                let cancel = AtomicBool::new(false);
+                let transfer = if down { download_with } else { upload_with };
+                let mut progress = |_: &Path| {
+                    let begun = if down { fs::read_dir(path("dest")).unwrap().count() > 0 } else { path("dest/x").exists() };
+                    if begun {
+                        if replaced {
+                            let _ = fs::remove_file(path("dest/x"));
+                            fs::write(path("dest/x"), "other").unwrap();
+                        }
+                        // A download notices what has appeared when it is complete.
+                        cancel.store(!(down && replaced), Ordering::Relaxed);
+                    }
+                };
+                let result = transfer(&mut sftp, "test".to_owned(), &[path("x")], &path("dest"), true, &cancel, &mut progress);
+                assert_eq!((result.done, result.cancelled), (0, !(down && replaced)), "{:?}", result.errors);
+                assert_eq!(result.errors.len(), usize::from(down && replaced), "{:?}", result.errors);
+                assert_eq!(fs::read_to_string(path("dest/x")).ok(), replaced.then(|| "other".to_owned()));
+                assert_eq!(fs::read_dir(path("dest")).unwrap().count(), usize::from(replaced));
+                let _ = fs::remove_file(path("dest/x"));
+            }
+        }
+        // Nothing is removed when the name has been taken before the beginning.
+        fs::write(path("dest/x"), "other").unwrap();
+        let mut file = File::open(path("x")).unwrap();
+        let flags = sftp::OPEN_WRITE | sftp::OPEN_CREATE | sftp::OPEN_EXCLUSIVE;
+        assert!(sftp.upload(&mut file, &path("dest/x"), flags, &Attrs::default(), &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert_eq!(fs::read_to_string(path("dest/x")).unwrap(), "other");
+    }
+
+    /// Something is added to the source while it is being moved.
+    #[test]
+    fn move_keeps_what_was_added_meanwhile() {
+        let Some(mut sftp) = local_session() else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let no = AtomicBool::new(false);
+        for down in [false, true] {
+            let (source, dest) = (temp.path().join(format!("source {down}")), temp.path().join(format!("dest {down}")));
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&dest).unwrap();
+            tree(&source);
+            let mut progress = |path: &Path| {
+                if path.ends_with("sub/b.bin") {
+                    fs::write(source.join("dir/a.txt"), "changed meanwhile").unwrap();
+                    fs::write(source.join("dir/new.txt"), "new").unwrap();
+                }
+            };
+            let items = [source.join("dir")];
+            let transfer = if down { move_down_with } else { move_up_with };
+            let result = transfer(&mut sftp, "test".to_owned(), &items, &dest, false, &no, &mut progress);
+            // What was copied only after the change could go as well.
+            for (name, text) in [("dir/a.txt", "changed meanwhile"), ("dir/new.txt", "new")] {
+                let copied = fs::read_to_string(dest.join(name)).is_ok_and(|copied| copied == text);
+                let left = fs::read_to_string(source.join(name)).is_ok_and(|left| left == text);
+                assert!(copied || left, "{name} is lost");
+                assert_eq!(left, result.errors.iter().any(|error| error.source == source.join(name)), "{:?}", result.errors);
+            }
+            assert!(source.join("dir/new.txt").exists());
+            assert!(!source.join("dir/sub").exists() && dest.join("dir/sub/b.bin").exists());
+
+            // Without changes nothing is left.
+            fs::remove_dir_all(dest.join("dir")).unwrap();
+            let result = transfer(&mut sftp, "test".to_owned(), &items, &dest, false, &no, &mut |_| {});
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(!source.join("dir").exists());
+            assert_eq!(fs::read_to_string(dest.join("dir/new.txt")).unwrap(), "new");
+        }
     }
 }

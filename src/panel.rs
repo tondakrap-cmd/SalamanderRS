@@ -21,10 +21,12 @@ use crate::model::{
     format_bytes, format_modified, read_archive_directory, read_directory, quick_match, wildcard_match,
     CompareItem, DirectoryListing, EntryKind, EntryObject, FileEntry, Mask,
 };
+use crate::names::Typed;
 use crate::ops;
 use crate::portable::{self, OsStrExt};
 use crate::sys::DiskSpace;
-use crate::treemap::{self, Counts, Listed, Node, Scanner};
+use crate::treemap::{self, ArchiveTree, Counts, Listed, Node, Scanner};
+use crate::tree_ui::row_widget_at;
 use crate::treemap_ui::{SizeMap, Step};
 use crate::wait;
 
@@ -268,6 +270,7 @@ fn normalize_inner(path: &Path) -> PathBuf {
 
 /// What the text typed in the filter lets through. `*` and `?` stand for any characters.
 struct NameFilter {
+    typed: Typed,
     pattern: String,
     wildcard: bool,
     anywhere: bool,
@@ -281,23 +284,25 @@ impl NameFilter {
             return None;
         }
         // The same as in the masks of groups: every name, also one without a dot.
-        let text = if text == "*.*" { "*".to_owned() } else { text.to_lowercase() };
+        let typed = Typed::new(if text == "*.*" { "*" } else { text });
+        let text = typed.text.clone();
         let wildcard = text.contains(['*', '?']);
         let pattern = match (wildcard, anywhere) {
             (false, _) => text,
             (true, false) => format!("{text}*"),
             (true, true) => format!("*{text}*"),
         };
-        Some(NameFilter { pattern, wildcard, anywhere })
+        Some(NameFilter { typed, pattern, wildcard, anywhere })
     }
 
     fn matches(&self, folded_name: &str) -> bool {
+        let name = self.typed.seen(folded_name);
         if self.wildcard {
-            wildcard_match(&self.pattern, folded_name)
+            wildcard_match(&self.pattern, &name)
         } else if self.anywhere {
-            folded_name.contains(&self.pattern)
+            name.contains(&self.pattern)
         } else {
-            folded_name.starts_with(&self.pattern)
+            name.starts_with(&self.pattern)
         }
     }
 }
@@ -322,6 +327,8 @@ struct PanelState {
     monitored_dir: Option<PathBuf>,
     refresh_pending: bool,
     disk_space: Option<DiskSpace>,
+    /// Operations act on the item under the cursor even when others are marked.
+    alone: bool,
     map: MapState,
     preview: PreviewState,
 }
@@ -414,7 +421,11 @@ fn bottom_labels() -> (gtk::Label, gtk::Label) {
     (info, status)
 }
 
+/// The cells of the list and the items they show.
+type Cells = Rc<RefCell<HashMap<gtk::Widget, glib::WeakRef<gtk::ListItem>>>>;
+
 struct Columns {
+    cells: Cells,
     name: gtk::ColumnViewColumn,
     extension: gtk::ColumnViewColumn,
     size: gtk::ColumnViewColumn,
@@ -577,13 +588,14 @@ impl Panel {
         view.set_hexpand(true);
         view.add_css_class("file-list");
 
+        let cells = Cells::default();
         let marked_column =
-            gtk::ColumnViewColumn::new(None, Some(make_factory(CellKind::Marked, &store)));
+            gtk::ColumnViewColumn::new(None, Some(make_factory(CellKind::Marked, &store, &cells)));
         marked_column.set_fixed_width(24);
         view.append_column(&marked_column);
 
         let column = |title: &str, kind: CellKind, sorter: gtk::CustomSorter| {
-            let column = gtk::ColumnViewColumn::new(Some(title), Some(make_factory(kind, &store)));
+            let column = gtk::ColumnViewColumn::new(Some(title), Some(make_factory(kind, &store, &cells)));
             column.set_resizable(true);
             column.set_sorter(Some(&sorter));
             view.append_column(&column);
@@ -692,6 +704,7 @@ impl Panel {
             info_label,
             status_label,
             columns: Rc::new(Columns {
+                cells,
                 name,
                 extension,
                 size,
@@ -716,6 +729,7 @@ impl Panel {
                 monitored_dir: None,
                 refresh_pending: false,
                 disk_space: None,
+                alone: false,
                 map: MapState::default(),
                 preview: PreviewState::default(),
             })),
@@ -1070,6 +1084,9 @@ impl Panel {
         if self.tree_targeted() {
             return self.tree_entry().into_iter().collect();
         }
+        if self.state.borrow().alone {
+            return self.cursor_entry().into_iter().collect();
+        }
         // In the displayed order: a batch rename numbers the files by it. What the filter hides
         // is left out: nobody would expect an operation on it.
         let marked: Vec<EntryObject> = entries(&self.sorted).filter(EntryObject::is_marked).collect();
@@ -1187,7 +1204,29 @@ impl Panel {
     /// The panel whose marks an operation started now uses up. The size map and the tree have
     /// their own selection, which leaves the marks alone.
     pub fn with_used_marks(&self) -> Option<Panel> {
-        (!self.map_targeted() && !self.tree_targeted()).then(|| self.clone())
+        (!self.map_targeted() && !self.tree_targeted() && !self.state.borrow().alone).then(|| self.clone())
+    }
+
+    /// Whether operations act only on the item under the cursor; for the time of a menu or
+    /// dragging that began at an item that is not marked.
+    pub fn set_alone(&self, alone: bool) {
+        self.state.borrow_mut().alone = alone;
+    }
+
+    /// The row under a point of the list and its position.
+    pub fn row_at(&self, x: f64, y: f64) -> Option<(u32, EntryObject)> {
+        // A row consists of cells and each of them has one child.
+        let child = row_widget_at(&self.view, x, y)?.first_child()?.first_child()?;
+        let item = self.columns.cells.borrow().get(&child)?.upgrade()?;
+        Some((item.position(), item.item().and_downcast()?))
+    }
+
+    /// The point is in the titles of the columns.
+    pub fn is_heading_at(&self, x: f64, y: f64) -> bool {
+        let picked = self.view.pick(x, y, gtk::PickFlags::DEFAULT);
+        std::iter::successors(picked, |widget| widget.parent())
+            .take_while(|widget| *widget != self.view)
+            .any(|widget| widget.css_name() == "header")
     }
 
     pub(crate) fn mark_all(&self) {
@@ -2252,27 +2291,17 @@ fn scan_location(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(Vec<Node>, Counts) -> bool,
 ) -> Result<(), String> {
-    let mut index = None;
+    let mut tree = None;
     let mut session = None;
     let mut list = |dir: &Path| -> Result<Vec<Listed>, String> {
         match location {
             Location::Dir(_) => treemap::list_local(dir),
             Location::Archive { archive, .. } => {
-                let index = match &index {
-                    Some(index) => index,
-                    None => index.insert(archive::index(archive)?),
+                let tree = match &tree {
+                    Some(tree) => tree,
+                    None => tree.insert(ArchiveTree::new(&archive::index(archive)?.entries)),
                 };
-                let children = index.children(dir).ok_or("složka v archivu neexistuje")?;
-                Ok(children
-                    .into_iter()
-                    .filter_map(|entry| {
-                        Some(Listed {
-                            name: entry.path.file_name()?.to_os_string(),
-                            kind: entry.kind,
-                            size: entry.size,
-                        })
-                    })
-                    .collect())
+                tree.list(dir)
             }
             // `dir` is relative to the shown directory, which stands for the root.
             Location::Cloud(place) => {
@@ -2377,7 +2406,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
 }
 
 fn compare_name_entries(left: &FileEntry, right: &FileEntry) -> Ordering {
-    left.folded_name.cmp(&right.folded_name).then_with(|| {
+    left.sort_key.cmp(&right.sort_key).then_with(|| {
         left.name
             .as_os_str()
             .as_bytes()
@@ -2398,9 +2427,10 @@ fn entry_sorter(
 
 const NOTIFY_KEY: &str = "salamander-rs-notify";
 
-fn make_factory(kind: CellKind, store: &gio::ListStore) -> gtk::SignalListItemFactory {
+fn make_factory(kind: CellKind, store: &gio::ListStore, cells: &Cells) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let weak_store = store.downgrade();
+    let known = Rc::clone(cells);
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
         let child: gtk::Widget = match kind {
@@ -2458,6 +2488,13 @@ fn make_factory(kind: CellKind, store: &gio::ListStore) -> gtk::SignalListItemFa
         });
         child.add_controller(click);
         item.set_child(Some(&child));
+        known.borrow_mut().insert(child, item.downgrade());
+    });
+    let known = Rc::clone(cells);
+    factory.connect_teardown(move |_, item| {
+        if let Some(child) = item.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()) {
+            known.borrow_mut().remove(&child);
+        }
     });
 
     factory.connect_bind(move |_, item| {
@@ -2576,6 +2613,10 @@ mod tests {
         // At the beginning.
         assert!(matches("zpr", false, "Zpráva.pdf"));
         assert!(!matches("rok", false, "zpráva-rok-2025.pdf"));
+        // Without diacritics also names that have them, but not the other way.
+        assert!(matches("prilis", true, "Moje Příliš.txt"));
+        assert!(matches("z*kun", false, "Žluťoučký kůň.txt"));
+        assert!(!matches("příliš", true, "prilis.txt"));
         // Wildcards in both.
         assert!(matches("rok*.pdf", true, "zpráva-rok-2025.pdf"));
         assert!(!matches("rok*.pdf", false, "zpráva-rok-2025.pdf"));

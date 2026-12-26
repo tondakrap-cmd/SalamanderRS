@@ -1,11 +1,12 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gtk::gio;
@@ -16,11 +17,15 @@ use crate::archive;
 use crate::archive_ui;
 use crate::attrs::{self, AttrChange};
 use crate::clipboard;
+use crate::compare_ui;
 use crate::config::{Config, HOTPATH_COUNT};
 use crate::dialogs;
+use crate::duplicates;
+use crate::duplicates_ui;
 use crate::find;
-use crate::model::{compare_listings, format_bytes, format_bytes_exact, Mask};
-use crate::ops::{self, ConflictAction, Op, OpEvent, OpKind};
+use crate::model::{compare_listings, count, count_items, format_bytes, format_bytes_exact, Mask, OpError};
+use crate::ops::{self, Op, OpKind};
+use crate::overwritten::{self, Moment};
 use crate::panel::{OptionalColumn, Panel, SortKey, PERMISSIONS_TITLE};
 use crate::places;
 use crate::props;
@@ -30,6 +35,8 @@ use crate::settings;
 use crate::sync;
 use crate::sync_ui;
 use crate::terminal;
+use crate::trash_ui;
+use crate::trashed;
 use crate::tree_ui::step_for_key;
 use crate::treemap_ui::Step;
 use crate::viewer;
@@ -51,9 +58,29 @@ use filter_actions::*;
 mod hotpath_actions;
 use hotpath_actions::*;
 
+#[path = "window_operation.rs"]
+mod operation;
+use operation::*;
+
 #[path = "window_update.rs"]
 mod update_actions;
 use update_actions::*;
+
+#[path = "window_background.rs"]
+mod background;
+use background::*;
+
+#[path = "window_drag.rs"]
+mod drag;
+use drag::*;
+
+#[path = "window_menu.rs"]
+mod menu;
+use menu::*;
+
+#[path = "window_undo.rs"]
+mod undo;
+use undo::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WhichPanel {
@@ -89,10 +116,15 @@ struct WindowState {
     vault_used: Cell<std::time::Instant>,
     /// Watches on remote files being edited (F4), uploading them on save.
     remote_edits: RefCell<Vec<gio::FileMonitor>>,
-    /// The last batch rename, for undoing it; written by the worker thread.
-    last_rename: Arc<Mutex<Option<BatchRename>>>,
+    history: History,
     updates: Updates,
     filter: FilterEntry,
+    /// The open menu of the right mouse button.
+    menu: RefCell<Option<gtk::PopoverMenu>>,
+    background: Background,
+    dragged: RefCell<Option<Dragged>>,
+    /// The row the dragged items would be dropped on.
+    drop_row: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
 }
 
 /// Renamed files, old and new paths, on this computer or on a server.
@@ -196,9 +228,13 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         vault_key: RefCell::new(None),
         vault_used: Cell::new(std::time::Instant::now()),
         remote_edits: RefCell::new(Vec::new()),
-        last_rename: Arc::default(),
+        history: History::default(),
         updates: Updates::new(),
         filter: FilterEntry::new(),
+        menu: RefCell::default(),
+        background: Background::new(),
+        dragged: RefCell::default(),
+        drop_row: RefCell::default(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -209,6 +245,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     top.append(&state.filter.entry);
     content.append(&top);
     content.append(&paned);
+    content.append(&state.background.list);
     content.append(&build_button_bar(&state.message, &state.updates.button));
     window.set_child(Some(&content));
 
@@ -227,6 +264,9 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     window.connect_close_request(move |window| {
         if owned_state.busy.get() {
             show_error(window, "Nejprve dokončete nebo zrušte probíhající operaci");
+            return glib::Propagation::Stop;
+        }
+        if keep_open(window, &owned_state) {
             return glib::Propagation::Stop;
         }
         save_config(window, &owned_state);
@@ -264,6 +304,10 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
 
     window.present();
     state.left.focus();
+    let unread = state.config.borrow().unread.clone();
+    if let Some(unread) = unread {
+        show_error(&window, &format!("Nastavení se teď neukládá: {unread}"));
+    }
 }
 
 fn save_config(window: &gtk::ApplicationWindow, state: &WindowState) {
@@ -309,7 +353,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Přejmenovat…", "win.rename", None),
             ("Hromadně přejmenovat…", "win.batch-rename", None),
-            ("Vrátit hromadné přejmenování…", "win.undo-rename", Some("<Control>z")),
+            ("Vrátit poslední operaci…", "win.undo", Some("<Control>z")),
             ("Zobrazit", "win.view", None),
             ("Upravit", "win.edit", None),
             ("Nový soubor…", "win.new-file", None),
@@ -324,6 +368,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         &section(&[
             ("Přesunout do koše", "win.trash", None),
             ("Trvale smazat", "win.delete", None),
+            ("Koš…", "win.trash-bin", None),
         ]),
     );
     file_menu.append_section(
@@ -363,6 +408,7 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
             ("Odznačit skupinu…", "win.unselect-group", Some("KP_Subtract")),
             ("Invertovat výběr", "win.invert-marks", Some("KP_Multiply")),
             ("Porovnat adresáře", "win.compare", None),
+            ("Porovnat soubory", "win.compare-files", None),
             ("Synchronizovat složky…", "win.sync", None),
         ]),
     );
@@ -438,7 +484,9 @@ fn build_menu_bar(_config: &Config) -> gtk::PopoverMenuBar {
         None,
         &section(&[
             ("Hledat soubory…", "win.find", None),
+            ("Hledat duplicity…", "win.duplicates", None),
             ("Otevřít terminál zde", "win.terminal", None),
+            ("Operace na pozadí", "win.background", None),
         ]),
     );
     tools_menu.append_section(None, &section(&[("Nastavení…", "win.settings", None)]));
@@ -536,6 +584,14 @@ fn install_style() {
          .folder-tree:focus-within > row:selected .folder-tree-bar { color: @theme_selected_fg_color; }
          .folder-tree-heading { padding: 4px 8px; background-color: alpha(currentColor, 0.06); }
          .folder-tree-path { font-weight: bold; }
+         .verdict.success { color: @success_color; }
+         .verdict.error { color: @error_color; }
+         .file-list row.drop-row { box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }
+         .background-row { padding: 1px 8px; border-top: 1px solid alpha(currentColor, 0.15); font-size: smaller; }
+         .background-row.waiting { background-color: alpha(@warning_color, 0.25); }
+         .background-row button { padding: 1px 6px; min-height: 0; }
+         .drag-label { padding: 4px 10px; border-radius: 4px; color: @theme_selected_fg_color;
+                       background-color: @theme_selected_bg_color; }
          .fkey-bar button { padding: 2px 4px; min-height: 0; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -687,6 +743,8 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
     panel.view().add_controller(focus);
     connect_map(window, state, which);
     connect_preview(window, state, which);
+    connect_menu(window, state, which);
+    connect_drag(window, state, which);
 
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -786,7 +844,7 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             Key::c | Key::C if ctrl => Some("clip-copy"),
             Key::x | Key::X if ctrl => Some("clip-cut"),
             Key::v | Key::V if ctrl => Some("clip-paste"),
-            Key::z | Key::Z if ctrl && !shift => Some("undo-rename"),
+            Key::z | Key::Z if ctrl && !shift => Some("undo"),
             Key::Page_Up if ctrl => Some("go-parent"),
             Key::Page_Down if ctrl => Some("activate-entry"),
             Key::Left if ctrl && !alt => {
@@ -799,6 +857,8 @@ fn connect_panel(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which
             }
             Key::Delete if shift => Some("delete"),
             Key::Delete | Key::KP_Delete => Some("trash"),
+            Key::Menu => Some("menu"),
+            Key::F10 if shift => Some("menu"),
             _ => None,
         };
         if let Some(action) = action {
@@ -877,6 +937,8 @@ fn connect_map(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, which: 
             Key::v | Key::V if ctrl => "clip-paste",
             Key::Delete if shift => "delete",
             Key::Delete | Key::KP_Delete => "trash",
+            Key::Menu => "menu",
+            Key::F10 if shift => "menu",
             _ => return glib::Propagation::Proceed,
         };
         activate(&window, action);
@@ -958,6 +1020,8 @@ fn connect_preview(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, whi
                 Key::x | Key::X if held == ctrl => Some("clip-cut"),
                 Key::Delete if held == shift => Some("delete"),
                 Key::Delete | Key::KP_Delete if held.is_empty() => Some("trash"),
+                Key::Menu if held.is_empty() => Some("menu"),
+                Key::F10 if held == shift => Some("menu"),
                 _ => None,
             };
             if let Some(action) = action {
@@ -1192,6 +1256,7 @@ fn install_actions(
     action("select-group", &[], |window, state| begin_mark_group(window, state, true));
     action("unselect-group", &[], |window, state| begin_mark_group(window, state, false));
     action("compare", &["<Shift>F2"], compare_directories);
+    action("compare-files", &["<Shift>F3"], compare_files);
     action("sync", &["<Control>s"], begin_sync);
 
     // View.
@@ -1245,7 +1310,9 @@ fn install_actions(
             begin_batch_rename(window, state);
         }
     });
-    action("undo-rename", &[], begin_undo_rename);
+    action("undo", &[], begin_undo);
+    action("menu", &[], open_menu);
+    action("background", &["<Control>b"], show_background);
     action("view", &["F3"], |window, state| {
         let panel = state.active_panel();
         if panel.is_remote() {
@@ -1293,6 +1360,7 @@ fn install_actions(
     fs_action("pack", &["<Alt>F5"], begin_pack);
     action("unpack", &["<Alt>F9"], begin_unpack);
     action("trash", &["F8"], |window, state| begin_removal(window, state, false));
+    action("trash-bin", &[], open_trash);
     action("delete", &["<Shift>F8"], |window, state| begin_removal(window, state, true));
     action("properties", &["<Alt>Return"], |window, state| {
         if state.active_panel().is_remote() {
@@ -1352,6 +1420,7 @@ fn install_actions(
             },
         );
     });
+    fs_action("duplicates", &["<Alt><Shift>F7"], begin_duplicates);
     action("terminal", &["<Control>t"], |window, state| {
         if state.active_panel().is_remote() {
             remote_terminal(window, state);
@@ -1381,7 +1450,13 @@ fn install_actions(
             .version(env!("CARGO_PKG_VERSION"))
             .comments("Dvoupanelový správce souborů inspirovaný Open Salamanderem")
             .website("https://github.com/tondakrap-cmd/SalamanderRS")
-            .license_type(gtk::License::Gpl30)
+            .license(concat!(
+                "Salamander RS je svobodný software pod licencí GNU GPL verze 3 nebo novější, bez záruky:\n",
+                "https://www.gnu.org/licenses/gpl-3.0.html\n\n",
+                // The license wants to be in every copy of the program.
+                include_str!("../assets/licenses/rustyfiles.txt")
+            ))
+            .wrap_license(true)
             .build();
         about.present();
     });
@@ -1404,16 +1479,23 @@ Výběr
   Num + / Num − — vybrat / odznačit skupinu podle masky
   Num * — invertovat výběr   Ctrl+A / Ctrl+D — vše / nic
   Shift+F2 — porovnat adresáře (označí odlišné soubory)
+  Shift+F3 — porovnat dva soubory: dva označené, nebo soubor pod kurzorem se stejnojmenným vedle
   Ctrl+S — synchronizovat složky v panelech (i se serverem), před spuštěním ukáže rozdíly
 
 Soubory
-  Ctrl+M — hromadně přejmenovat označené, Ctrl+Z — vrátit hromadné přejmenování
+  Ctrl+M — hromadně přejmenovat označené
+  Ctrl+Z — vrátit poslední kopírování, přesun, přejmenování, smazání do koše, novou složku nebo soubor
   F2 přejmenovat, F3 zobrazit, F4 upravit, Shift+F4 nový soubor
   F5 kopírovat, F6 přesunout, F7 nová složka, Ctrl+Shift+F5 symlink
-  F8, Delete — do koše; Shift+F8, Shift+Delete — trvale smazat
+  F8, Delete — do koše; Shift+F8, Shift+Delete — trvale smazat; Soubor → Koš… — obnovit smazané
   Alt+Enter — vlastnosti; Ctrl+F2 — oprávnění, vlastník, časy
   Alt+Shift+Enter — spočítat obsazené místo
   Shift+Enter — otevřít v přidružené aplikaci
+
+Myš
+  Pravé tlačítko, Shift+F10 nebo klávesa Menu — nabídka pro soubor pod kurzorem nebo pro označené
+  Tažení do druhého panelu nebo na složku — kopírovat, se Shiftem přesunout; vždy se nejdřív zeptá
+  Ctrl+klik — označit
 
 Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
   Enter na archivu — procházet jako adresář, Backspace — zpět ven
@@ -1432,7 +1514,9 @@ Zobrazení a nástroje
   Ctrl+G mapa velikostí v druhém panelu: větší soubor = větší plocha; sleduje kurzor v seznamu
     Tab do mapy a zpět, Esc v mapě ji zavře
     ←/→ větší / menší soused, ↓ dovnitř složky, ↑ ven, Enter otevřít, F8 smazat
-  Alt+F7 hledat soubory, Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
+  Alt+F7 hledat soubory, Alt+Shift+F7 hledat duplicity v označených složkách nebo v celém panelu
+  Ctrl+B — ukázat operaci poslanou tlačítkem Na pozadí
+  Ctrl+T terminál, Ctrl+, nastavení, Ctrl+Q / Alt+F4 konec
 
 Vzdálené servery (SSH/SFTP)
   Ctrl+K — správce serverů a připojení; servery jsou i v Alt+F1/Alt+F2
@@ -1443,7 +1527,10 @@ Vzdálené servery (SSH/SFTP)
 
 Prohlížeč (F3)
   Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,
-  E / Shift+E další / předchozí kódování, Esc zavřít";
+  E / Shift+E další / předchozí kódování, Esc zavřít
+
+Porovnání souborů (Shift+F3)
+  Alt+↓ / Alt+↑ nebo F3 / Shift+F3 — další / předchozí rozdíl, Esc zavřít";
 
 const ARCHIVE_UNSUPPORTED: &str =
     "V archivu tato operace není podporována. Archiv lze procházet, rozbalovat (F5), \
@@ -1481,7 +1568,30 @@ fn run_job(
     state: &Rc<WindowState>,
     title: &str,
     clear_marks: Option<Panel>,
-    job: Box<JobFn>,
+    work: Box<JobFn>,
+) {
+    start_job(window, state, title, clear_marks, work, true);
+}
+
+/// Like [`run_job`], but the work cannot go to the background: what the user would start
+/// meanwhile could collide with it.
+fn run_exclusive_job(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    title: &str,
+    clear_marks: Option<Panel>,
+    work: Box<JobFn>,
+) {
+    start_job(window, state, title, clear_marks, work, false);
+}
+
+fn start_job(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    title: &str,
+    clear_marks: Option<Panel>,
+    work: Box<JobFn>,
+    can_hide: bool,
 ) {
     if !try_begin_busy(state) {
         return;
@@ -1491,6 +1601,14 @@ fn run_job(
     let progress = dialogs::Progress::new(window, title, move || {
         progress_cancel.store(true, Ordering::Relaxed)
     });
+    let job_cancel = Arc::clone(&cancel);
+    let job = Job::new(window, state, &progress.window, title, clear_marks, move || {
+        job_cancel.store(true, Ordering::Relaxed)
+    });
+    if can_hide {
+        let hidden = Rc::downgrade(&job);
+        progress.add_background(&job.button(), move || hidden.upgrade().is_some_and(|job| job.hide_again()));
+    }
     let (sender, receiver) = async_channel::unbounded::<Result<archive::JobResult, PathBuf>>();
     std::thread::spawn(move || {
         let mut last = std::time::Instant::now();
@@ -1501,33 +1619,28 @@ fn run_job(
                 let _ = progress_sender.send_blocking(Err(path.to_path_buf()));
             }
         };
-        let result = job(&cancel, &mut report);
+        let result = work(&cancel, &mut report);
         let _ = sender.send_blocking(Ok(result));
     });
     let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
     glib::spawn_future_local(async move {
         while let Ok(message) = receiver.recv().await {
             match message {
-                Err(path) => progress.update(&path.to_string_lossy()),
+                Err(path) => {
+                    let text = path.to_string_lossy();
+                    progress.update(&text);
+                    job.report(None, &text);
+                }
                 Ok(result) => {
                     progress.finish();
                     if let Some(state) = weak_state.upgrade() {
-                        state.busy.set(false);
-                        state.left.reload();
-                        state.right.reload();
-                        if let Some(panel) = &clear_marks {
-                            panel.clear_shown_marks();
-                        }
                         state.flash(&format!(
                             "Hotovo, položek: {}{}",
                             result.done,
                             if result.cancelled { " (přerušeno)" } else { "" }
                         ));
                     }
-                    if let Some(window) = weak_window.upgrade() {
-                        dialogs::show_errors(&window, &result.errors);
-                    }
+                    job.finish(result.errors);
                     break;
                 }
             }
@@ -1563,7 +1676,7 @@ fn begin_extract(
     archive_ui::unpack_dialog(
         window,
         "Rozbalit z archivu",
-        &format!("Rozbalit {} položek z {} do:", items.len(), archive.to_string_lossy()),
+        &format!("Rozbalit {} z {} do:", count_items(items.len()), archive.to_string_lossy()),
         &dest,
         false,
         "_Rozbalit",
@@ -1634,8 +1747,8 @@ fn begin_add_to_archive(
             Err(error) => return show_error(window, &error),
         };
         let mut message = format!(
-            "Přidat {} položek do {}?",
-            sources.len(),
+            "Přidat {} do {}?",
+            count_items(sources.len()),
             crate::panel::Location::Archive {
                 archive: archive.clone(),
                 inner: inner.clone(),
@@ -1651,7 +1764,7 @@ fn begin_add_to_archive(
             let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                 return;
             };
-            run_job(
+            run_exclusive_job(
                 &window,
                 &state,
                 "Přidávám do archivu",
@@ -1683,8 +1796,8 @@ fn begin_archive_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>
             window,
             "Odstranit z archivu",
             &format!(
-                "Odstranit {} položek z archivu {}? Tuto akci nelze vrátit.",
-                items.len(),
+                "Odstranit {} z archivu {}? Tuto akci nelze vrátit.",
+                count_items(items.len()),
                 archive.to_string_lossy()
             ),
             "Odstranit",
@@ -1692,7 +1805,7 @@ fn begin_archive_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowState>
                 let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                     return;
                 };
-                run_job(
+                run_exclusive_job(
                     &window,
                     &state,
                     "Odstraňuji z archivu",
@@ -1992,6 +2105,34 @@ fn compare_directories(window: &gtk::ApplicationWindow, state: &Rc<WindowState>)
     }
 }
 
+/// Two marked files, or the one under the cursor with the file of the same name in the other
+/// panel, or with the one under the cursor there.
+fn compare_files(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    let on_disk = |panel: &Panel| !panel.is_remote() && panel.archive().is_none();
+    let (active, other) = (state.active_panel(), state.other_panel());
+    let selected = active.selected_or_cursor();
+    let pair = match &selected[..] {
+        [first, second] => Some((first.clone(), second.clone())),
+        [one] if on_disk(other) => {
+            let same_name = one.file_name().map(|name| other.dir().join(name)).filter(|path| path.is_file() && path != one);
+            let found = same_name.or_else(|| match &other.selected_or_cursor()[..] {
+                [found] if found != one => Some(found.clone()),
+                _ => None,
+            });
+            // The left file belongs to the left side.
+            found.map(|found| if state.active.get() == WhichPanel::Left { (one.clone(), found) } else { (found, one.clone()) })
+        }
+        _ => None,
+    };
+    if !on_disk(active) || selected.len() == 1 && !on_disk(other) {
+        return show_error(window, "Porovnat lze jen soubory v počítači. Ze serveru, cloudu nebo archivu je nejprve zkopírujte.");
+    }
+    match pair {
+        Some((left, right)) => compare_ui::open(window, left, right),
+        None => show_error(window, "Označte dva soubory, nebo dejte kurzor na soubor, který je i v druhém panelu."),
+    }
+}
+
 fn calculate_size(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
     let entries = state.active_panel().selected_entries();
     if entries.is_empty() {
@@ -2101,9 +2242,9 @@ fn clipboard_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, cut:
         return;
     }
     state.flash(&format!(
-        "{} do schránky: {} položek",
+        "{} do schránky: {}",
         if cut { "Vyjmuto" } else { "Zkopírováno" },
-        paths.len()
+        count(paths.len(), "položka", "položky", "položek")
     ));
 }
 
@@ -2186,6 +2327,7 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
             // "target" already existing as the very same inode; that is allowed. Any other
             // existing target is refused so rename never silently replaces a file.
             let worker_new = new_path.clone();
+            let history = state.history.clone();
             run_path_mutation(
                 &window,
                 &state,
@@ -2196,8 +2338,11 @@ fn begin_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
                     if !crate::portable::same_file(&old_path, &worker_new) {
                         ensure_free(&worker_new)?;
                     }
+                    let since = overwritten::now();
                     fs::rename(&old_path, &worker_new)
-                        .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))
+                        .map_err(|error| format!("Přejmenování selhalo {}: {error}", worker_new.to_string_lossy()))?;
+                    history.add(Done::renamed(BatchRename { server: None, pairs: vec![(old_path, worker_new)] }, since));
+                    Ok(())
                 },
                 |_| {},
             );
@@ -2252,7 +2397,7 @@ fn begin_batch_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) 
                 if let [(_, renamed)] = pairs.as_slice() {
                     panel.await_in_tree(renamed);
                 }
-                run_batch_rename(&parent, &state, used_marks, "Přejmenovávám", BatchRename { server, pairs }, false);
+                run_batch_rename(&parent, &state, used_marks, "Přejmenovávám", BatchRename { server, pairs }, None);
             }
         });
     });
@@ -2264,16 +2409,17 @@ fn run_batch_rename(
     clear_marks: Option<Panel>,
     title: &str,
     batch: BatchRename,
-    undo: bool,
+    undone: Option<Moment>,
 ) {
-    let last = Arc::clone(&state.last_rename);
-    run_job(
+    let history = state.history.clone();
+    run_exclusive_job(
         window,
         state,
         title,
         clear_marks,
         Box::new(move |cancel, progress| {
             let connection = batch.server.as_ref().map(|id| crate::remote::conn::get(id));
+            let since = undone.unwrap_or_else(overwritten::now);
             let renamed = rename::execute(&batch.pairs, connection.is_some(), cancel, progress, &mut |from, to| match &connection {
                 None => rename::rename_local(from, to),
                 Some(None) => Err("server není připojen".to_owned()),
@@ -2289,42 +2435,16 @@ fn run_batch_rename(
                 ..Default::default()
             };
             // What an interrupted undo did not return can be tried again.
-            let pairs = if undo {
+            let pairs = if undone.is_some() {
                 let back = |(from, to): (PathBuf, PathBuf)| (to, from);
                 batch.pairs.into_iter().filter(|pair| !renamed.done.contains(pair)).map(back).collect()
             } else {
                 renamed.done
             };
-            if undo || !pairs.is_empty() {
-                *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    (!pairs.is_empty()).then_some(BatchRename { server: batch.server, pairs });
-            }
+            history.add(Done::renamed(BatchRename { server: batch.server, pairs }, since));
             result
         }),
     );
-}
-
-fn begin_undo_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
-    if state.busy.get() {
-        return;
-    }
-    let (server, pairs) = {
-        let last = state.last_rename.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(last) = last.as_ref() else {
-            return state.flash("Není co vrátit");
-        };
-        let back: Vec<_> = last.pairs.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
-        (last.server.clone(), back)
-    };
-    let dir = pairs[0].0.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-    let message = format!("Vrátit původní jména poslednímu hromadnému přejmenování?\n\nPoložek: {}\n{dir}", pairs.len());
-    let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    dialogs::confirm(window, "Vrátit hromadné přejmenování", &message, "Vrátit jména", move || {
-        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
-            run_batch_rename(&window, &state, None, "Vracím původní jména", BatchRename { server, pairs }, true);
-        }
-    });
 }
 
 /// Synchronizes the directories shown in the two panels.
@@ -2415,6 +2535,7 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
         }
         let new_path = panel.dir().join(name.trim_matches(NAME_SEPARATORS));
         let worker_path = new_path.clone();
+        let history = state.history.clone();
         if file {
             // The editor opens only after the file really exists.
             let edited = new_path.clone();
@@ -2427,9 +2548,9 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
                 move || {
                     ensure_free(&worker_path)?;
                     let created = fs::OpenOptions::new().write(true).create_new(true).open(&worker_path);
-                    created
-                        .map(drop)
-                        .map_err(|error| format!("Vytvoření souboru selhalo {}: {error}", worker_path.to_string_lossy()))
+                    created.map_err(|error| format!("Vytvoření souboru selhalo {}: {error}", worker_path.to_string_lossy()))?;
+                    history.add(Done::Created(vec![worker_path]));
+                    Ok(())
                 },
                 move |window| edit_file(window, &edited),
             );
@@ -2450,8 +2571,11 @@ fn begin_create(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, file: 
             PathChange::NewDir,
             move || {
                 ensure_free(&worker_path)?;
+                let created = worker_path.ancestors().take_while(|path| !path.exists()).map(Path::to_path_buf).collect();
                 fs::create_dir_all(&worker_path)
-                    .map_err(|error| format!("Vytvoření složky selhalo {}: {error}", worker_path.to_string_lossy()))
+                    .map_err(|error| format!("Vytvoření složky selhalo {}: {error}", worker_path.to_string_lossy()))?;
+                history.add(Done::Created(created));
+                Ok(())
             },
             |_| {},
         );
@@ -2655,7 +2779,7 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
                 .unwrap_or_default()
         )
     } else {
-        format!("{count} položek")
+        count_items(count)
     };
     let (title, message, button) = if permanent {
         (
@@ -2676,18 +2800,111 @@ fn begin_removal(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, perma
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
             return;
         };
+        let history = state.history.clone();
         let work = move || {
             if permanent {
-                ops::delete_permanently(paths)
-            } else {
-                ops::trash_paths(paths)
+                return ops::delete_permanently(paths);
             }
+            move_to_trash(paths, &history)
         };
         let text = if permanent { "Mažu" } else { "Přesouvám do koše" };
         run_quietly(&window, &state, &format!("{text} {what}…"), work, |window, state, errors| {
             state.left.reload();
             state.right.reload();
             dialogs::show_errors(window, &errors);
+        });
+    });
+}
+
+/// Moves files to the trash so that it can be undone (blocking).
+fn move_to_trash(paths: Vec<PathBuf>, history: &History) -> Vec<OpError> {
+    // Their directory may be deleted as well.
+    let remembered: Vec<_> = paths.iter().map(|path| (path.clone(), trashed::remembered(path))).collect();
+    let since = trashed::now();
+    let errors = ops::trash_paths(paths);
+    let deleted = |path: &PathBuf| errors.iter().all(|error| error.source != *path);
+    let done = remembered.into_iter().filter(|(path, _)| deleted(path)).map(|(_, remembered)| remembered);
+    history.add(Done::Trashed(done.collect(), since));
+    errors
+}
+
+/// Looks for duplicates in the marked directories, or in the shown one.
+fn begin_duplicates(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    let panel = state.active_panel();
+    let marked = panel.selected_entries().into_iter().filter(|entry| entry.is_marked() || panel.map_targeted() || panel.tree_targeted());
+    let directories = marked.filter(|entry| entry.with_entry(|item| item.is_dir_like()));
+    let mut roots: Vec<PathBuf> = directories.map(|entry| entry.with_entry(|item| item.path.clone())).collect();
+    if roots.is_empty() {
+        roots.push(panel.dir());
+    }
+    let weak_window = window.downgrade();
+    let view = move |path: PathBuf| {
+        if let Some(window) = weak_window.upgrade() {
+            viewer::open(&window, &path);
+        }
+    };
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    let goto = move |path: PathBuf| {
+        if let (Some(state), Some(window), Some(parent)) = (weak_state.upgrade(), weak_window.upgrade(), path.parent()) {
+            state.active_panel().navigate_and_focus(parent, Some(&path));
+            state.active_panel().focus();
+            window.present();
+        }
+    };
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    let delete = move |deletions: Vec<duplicates_ui::Deletion>, deleted: duplicates_ui::Deleted| {
+        let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+        let history = state.history.clone();
+        let work = move || {
+            let mut paths = Vec::new();
+            let mut errors = Vec::new();
+            for (kept, copies) in deletions {
+                let (same, different) = duplicates::confirmed(&kept, copies, &AtomicBool::new(false));
+                paths.extend(same);
+                errors.extend(different);
+            }
+            let failed = move_to_trash(paths.clone(), &history);
+            let failures: HashSet<&PathBuf> = failed.iter().map(|error| &error.source).collect();
+            let gone: HashSet<PathBuf> = paths.into_iter().filter(|path| !failures.contains(path)).collect();
+            errors.extend(failed);
+            (gone, errors)
+        };
+        run_quietly(&window, &state, "Porovnávám a přesouvám do koše…", work, |window, state, (gone, errors)| {
+            state.left.reload();
+            state.right.reload();
+            deleted(&gone);
+            dialogs::show_errors(window, &errors);
+        });
+    };
+    let actions = duplicates_ui::Actions { goto: Box::new(goto), view: Box::new(view), delete: Box::new(delete) };
+    duplicates_ui::open(window, roots, actions);
+}
+
+fn open_trash(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    if state.busy.get() {
+        return;
+    }
+    let weak_state = Rc::downgrade(state);
+    wait::then(window, "Čtu koš…".to_owned(), trashed::list, move |window, items| {
+        let items = match items {
+            Ok(items) if items.is_empty() => return dialogs::info(window, "Koš", "Koš je prázdný."),
+            Ok(items) => items,
+            Err(error) => return show_error(window, &error),
+        };
+        let weak_window = window.downgrade();
+        trash_ui::open(window, items, move |action, items| {
+            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+            let (text, work): (_, fn(Vec<trashed::TrashItem>) -> _) = match action {
+                trash_ui::Action::Restore => ("Obnovuji z koše…", trashed::restore),
+                trash_ui::Action::Purge => ("Mažu z koše…", trashed::purge),
+            };
+            run_quietly(&window, &state, text, move || work(items), |window, state, errors| {
+                state.left.reload();
+                state.right.reload();
+                dialogs::show_errors(window, &errors);
+            });
         });
     });
 }
@@ -2741,13 +2958,24 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
         }
         (None, None) => {}
     }
-    let source_panel = state.active_panel().clone();
-    let sources = source_panel.selected_or_cursor();
-    let used_marks = source_panel.with_used_marks();
-    if sources.is_empty() {
+    let panel = state.active_panel();
+    ask_copy_move(window, state, kind, panel, panel.selected_or_cursor(), panel.with_used_marks(), &state.other_panel().dir());
+}
+
+/// Asks where to copy or move files and does it. `panel` shows what a relative path begins with.
+fn ask_copy_move(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    kind: OpKind,
+    panel: &Panel,
+    sources: Vec<PathBuf>,
+    used_marks: Option<Panel>,
+    destination: &Path,
+) {
+    if sources.is_empty() || state.busy.get() {
         return;
     }
-    let destination = state.other_panel().dir();
+    let panel = panel.clone();
     let count = sources.len();
     let what = if count == 1 {
         format!(
@@ -2758,7 +2986,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
                 .unwrap_or_default()
         )
     } else {
-        format!("{count} položek")
+        count_items(count)
     };
     let (title, label, button) = match kind {
         OpKind::Copy => ("Kopírovat", format!("Kopírovat {what} do:"), "Kopírovat"),
@@ -2776,7 +3004,7 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
             let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else {
                 return;
             };
-            let dest_dir = source_panel.resolve_path(Path::new(&destination));
+            let dest_dir = panel.resolve_path(Path::new(&destination));
             if !dest_dir.is_absolute() {
                 show_error(&window, "Na server kopírujte do panelu připojeného k serveru (Ctrl+K)");
                 return;
@@ -2796,313 +3024,6 @@ fn begin_copy_move(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kin
             );
         },
     );
-}
-
-struct ConflictPrompt {
-    window: gtk::Window,
-    answered: Cell<bool>,
-}
-
-struct OperationUi {
-    window: gtk::Window,
-    progress: gtk::ProgressBar,
-    current: gtk::Label,
-    counters: gtk::Label,
-    pulse: RefCell<Option<glib::SourceId>>,
-    conflict: RefCell<Option<Rc<ConflictPrompt>>>,
-    replies: mpsc::Sender<ConflictAction>,
-    cancel: Arc<AtomicBool>,
-    finished: Cell<bool>,
-    started: std::time::Instant,
-}
-
-impl OperationUi {
-    fn new(
-        parent: &gtk::ApplicationWindow,
-        title: &str,
-        replies: mpsc::Sender<ConflictAction>,
-        cancel: Arc<AtomicBool>,
-    ) -> Rc<Self> {
-        let window = gtk::Window::builder()
-            .transient_for(parent)
-            .modal(true)
-            .title(title)
-            .default_width(600)
-            .resizable(false)
-            .build();
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        content.set_margin_top(18);
-        content.set_margin_bottom(18);
-        content.set_margin_start(18);
-        content.set_margin_end(18);
-        window.set_child(Some(&content));
-
-        let progress = gtk::ProgressBar::new();
-        progress.set_show_text(true);
-        progress.set_fraction(0.0);
-        content.append(&progress);
-        let current = gtk::Label::new(None);
-        current.set_xalign(0.0);
-        current.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        current.set_hexpand(true);
-        // The bar stands still while a file is being downloaded from the cloud.
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.append(&wait::spinner());
-        row.append(&current);
-        content.append(&row);
-        let counters = gtk::Label::new(None);
-        counters.set_xalign(0.0);
-        content.append(&counters);
-        let cancel_button = gtk::Button::with_label("Zrušit");
-        cancel_button.set_halign(gtk::Align::End);
-        content.append(&cancel_button);
-
-        let ui = Rc::new(Self {
-            window,
-            progress,
-            current,
-            counters,
-            pulse: RefCell::new(None),
-            conflict: RefCell::new(None),
-            replies,
-            cancel,
-            finished: Cell::new(false),
-            started: std::time::Instant::now(),
-        });
-        let weak_ui = Rc::downgrade(&ui);
-        cancel_button.connect_clicked(move |_| {
-            if let Some(ui) = weak_ui.upgrade() {
-                ui.request_cancel();
-            }
-        });
-        let weak_ui = Rc::downgrade(&ui);
-        ui.window.connect_close_request(move |_| {
-            if let Some(ui) = weak_ui.upgrade() {
-                if ui.finished.get() {
-                    return glib::Propagation::Proceed;
-                }
-                ui.request_cancel();
-            }
-            glib::Propagation::Stop
-        });
-        ui
-    }
-
-    fn preparing(&self, path: &Path) {
-        self.current
-            .set_text(&format!("Připravuji… {}", path.to_string_lossy()));
-        if self.pulse.borrow().is_some() {
-            return;
-        }
-        let weak_progress = self.progress.downgrade();
-        let source = glib::timeout_add_local(Duration::from_millis(100), move || {
-            if let Some(progress) = weak_progress.upgrade() {
-                progress.pulse();
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-        *self.pulse.borrow_mut() = Some(source);
-    }
-
-    fn stop_pulse(&self) {
-        if let Some(source) = self.pulse.borrow_mut().take() {
-            source.remove();
-        }
-    }
-
-    fn progress(&self, progress: &ops::OpProgress) {
-        self.stop_pulse();
-        let fraction = if progress.total_bytes > 0 {
-            progress.done_bytes as f64 / progress.total_bytes as f64
-        } else if progress.total_files > 0 {
-            progress.done_files as f64 / progress.total_files as f64
-        } else {
-            0.0
-        };
-        self.progress.set_fraction(fraction.clamp(0.0, 1.0));
-        self.current.set_text(&progress.current.to_string_lossy());
-        if progress.total_files == 0 {
-            // A transfer with the cloud knows only the current file.
-            let (done, total) = (format_bytes(progress.done_bytes), format_bytes(progress.total_bytes));
-            return self.counters.set_text(&format!("Aktuální soubor: {done} / {total}"));
-        }
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let speed = if elapsed > 0.5 {
-            format!(", {}/s", format_bytes((progress.done_bytes as f64 / elapsed) as u64))
-        } else {
-            String::new()
-        };
-        self.counters.set_text(&format!(
-            "{} / {} souborů, {} / {}{speed}",
-            progress.done_files,
-            progress.total_files,
-            format_bytes(progress.done_bytes),
-            format_bytes(progress.total_bytes)
-        ));
-    }
-
-    async fn show_conflict(self: &Rc<Self>, conflict: ops::Conflict) {
-        let describe = |path: &Path| match crate::model::stat_entry(path) {
-            Ok(entry) => format!(
-                "{}\n    {}, {}",
-                path.to_string_lossy(),
-                crate::model::format_size(&entry),
-                crate::model::format_time(entry.modified, "%Y-%m-%d %H:%M:%S")
-            ),
-            Err(_) => crate::cloud_drives::describe(path).unwrap_or_else(|| path.to_string_lossy().into_owned()),
-        };
-        let texts = gio::spawn_blocking(move || (describe(&conflict.source), describe(&conflict.target))).await;
-        let Ok((source, target)) = texts else {
-            let _ = self.replies.send(ConflictAction::Abort);
-            return;
-        };
-        if self.cancel.load(Ordering::Relaxed) {
-            // Cancelled meanwhile, which has already answered the question.
-            return;
-        }
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.window)
-            .modal(true)
-            .title("Konflikt cíle")
-            .default_width(560)
-            .resizable(false)
-            .build();
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        content.set_margin_top(18);
-        content.set_margin_bottom(18);
-        content.set_margin_start(18);
-        content.set_margin_end(18);
-        dialog.set_child(Some(&content));
-        let message = gtk::Label::new(Some(&format!("Cíl už existuje.\nZdroj: {source}\nCíl: {target}")));
-        message.set_wrap(true);
-        message.set_selectable(true);
-        message.set_xalign(0.0);
-        content.append(&message);
-
-        let prompt = Rc::new(ConflictPrompt {
-            window: dialog,
-            answered: Cell::new(false),
-        });
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        buttons.set_halign(gtk::Align::End);
-        for (label, action) in [
-            ("_Přepsat", ConflictAction::Overwrite),
-            ("Př_eskočit", ConflictAction::Skip),
-            ("Přepsat _vše", ConflictAction::OverwriteAll),
-            ("Přeskočit vš_e", ConflictAction::SkipAll),
-            ("P_řerušit", ConflictAction::Abort),
-        ] {
-            let button = gtk::Button::with_mnemonic(label);
-            let weak_prompt = Rc::downgrade(&prompt);
-            let replies = self.replies.clone();
-            button.connect_clicked(move |_| {
-                if let Some(prompt) = weak_prompt.upgrade() {
-                    if !prompt.answered.replace(true) {
-                        let _ = replies.send(action);
-                    }
-                    prompt.window.close();
-                }
-            });
-            buttons.append(&button);
-        }
-        content.append(&buttons);
-
-        let weak_prompt = Rc::downgrade(&prompt);
-        let replies = self.replies.clone();
-        prompt.window.connect_close_request(move |_| {
-            if let Some(prompt) = weak_prompt.upgrade() {
-                if !prompt.answered.replace(true) {
-                    let _ = replies.send(ConflictAction::Abort);
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        // Presenting may run handlers that touch `conflict`, so no borrow is held meanwhile.
-        let window = prompt.window.clone();
-        *self.conflict.borrow_mut() = Some(prompt);
-        window.present();
-    }
-
-    fn close_conflict(&self) {
-        if let Some(prompt) = self.conflict.borrow_mut().take() {
-            prompt.answered.set(true);
-            prompt.window.close();
-        }
-    }
-
-    fn request_cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        let _ = self.replies.send(ConflictAction::Abort);
-        self.close_conflict();
-    }
-
-    fn finish(&self) {
-        self.finished.set(true);
-        self.stop_pulse();
-        self.close_conflict();
-        self.window.close();
-    }
-}
-
-fn run_copy_move(
-    window: &gtk::ApplicationWindow,
-    state: &Rc<WindowState>,
-    source_panel: Option<Panel>,
-    op: Op,
-) {
-    let title = match op.kind {
-        OpKind::Copy => "Kopírování",
-        OpKind::Move => "Přesouvání",
-    };
-    show_operation(window, state, source_panel, title, |events, replies, cancel| drop(ops::start(op, events, replies, cancel)));
-}
-
-/// Shows the window of an operation that `start` runs in a thread.
-fn show_operation(
-    window: &gtk::ApplicationWindow,
-    state: &Rc<WindowState>,
-    source_panel: Option<Panel>,
-    title: &str,
-    start: impl FnOnce(async_channel::Sender<OpEvent>, mpsc::Receiver<ConflictAction>, Arc<AtomicBool>),
-) {
-    let (events, receiver) = async_channel::bounded(64);
-    let (replies, reply_receiver) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let ui = OperationUi::new(window, title, replies, Arc::clone(&cancel));
-    start(events, reply_receiver, cancel);
-    ui.window.present();
-
-    let weak_state = Rc::downgrade(state);
-    let weak_window = window.downgrade();
-    glib::spawn_future_local(async move {
-        while let Ok(event) = receiver.recv().await {
-            match event {
-                OpEvent::Preparing { current } => ui.preparing(&current),
-                OpEvent::Progress(progress) => ui.progress(&progress),
-                OpEvent::Conflict(conflict) => ui.show_conflict(conflict).await,
-                OpEvent::Finished(result) => {
-                    ui.finish();
-                    if let Some(state) = weak_state.upgrade() {
-                        state.busy.set(false);
-                        state.left.reload();
-                        state.right.reload();
-                        if let Some(panel) = &source_panel {
-                            panel.clear_shown_marks();
-                        }
-                        if result.outcome == ops::Outcome::Cancelled {
-                            state.flash("Operace přerušena");
-                        }
-                    }
-                    if let Some(window) = weak_window.upgrade() {
-                        dialogs::show_errors(&window, &result.errors);
-                    }
-                    break;
-                }
-            }
-        }
-    });
 }
 
 fn activate_entry(panel: &Panel, window: &gtk::ApplicationWindow) {

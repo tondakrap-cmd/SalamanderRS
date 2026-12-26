@@ -19,6 +19,7 @@ const FXP_CLOSE: u8 = 4;
 const FXP_READ: u8 = 5;
 const FXP_WRITE: u8 = 6;
 const FXP_LSTAT: u8 = 7;
+const FXP_FSTAT: u8 = 8;
 const FXP_SETSTAT: u8 = 9;
 const FXP_OPENDIR: u8 = 11;
 const FXP_READDIR: u8 = 12;
@@ -732,6 +733,7 @@ impl Sftp {
     }
 
     /// Uploads `file` to `path`, pipelining WRITE requests.
+    /// With [`OPEN_EXCLUSIVE`] nothing is left when it fails.
     pub fn upload(
         &mut self,
         file: &mut File,
@@ -743,10 +745,24 @@ impl Sftp {
     ) -> Result<u64> {
         let handle = self.open(path, flags, attrs)?;
         let result = self.upload_handle(&handle, file, cancel, progress);
+        let failed = result.as_ref().is_err_and(|error| !error.is_connection());
+        let unfinished = failed && flags & OPEN_EXCLUSIVE != 0 && self.is_at(&handle, path);
         let closed = self.close(&handle);
+        if unfinished {
+            let _ = self.remove(path);
+        }
         let total = result?;
         closed?;
         Ok(total)
+    }
+
+    /// Whether the open file is still what is at `path`. The user may have renamed it and put
+    /// something else there, and the protocol has no identity of files.
+    fn is_at(&mut self, handle: &[u8], path: &Path) -> bool {
+        let own = self.expect_attrs(|id| Packet::new(FXP_FSTAT).u32(id).bytes(handle));
+        let there = self.lstat(path);
+        let state = |attrs: &Attrs| (attrs.size, attrs.mtime, attrs.permissions, attrs.uid);
+        matches!((own, there), (Ok(own), Ok(there)) if state(&own) == state(&there))
     }
 
     fn upload_handle(

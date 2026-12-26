@@ -5,7 +5,9 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.FileObserver
+import android.icu.text.Collator
+import android.icu.text.RuleBasedCollator
+import android.os.SystemClock
 import android.text.TextUtils
 import android.text.format.DateFormat
 import android.text.format.Formatter
@@ -25,9 +27,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import java.io.File
-import java.text.Collator
 import java.util.Date
-import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -42,6 +42,8 @@ data class Settings(
 
 private fun arranged(entries: List<Entry>, settings: Settings): List<Entry> {
     val collator = Collator.getInstance()
+    // "file10" goes after "file2".
+    (collator as? RuleBasedCollator)?.numericCollation = true
     val byName = Comparator<Entry> { a, b -> collator.compare(a.name, b.name) }.thenBy { it.name }
     var order = when (settings.sort) {
         SortBy.NAME -> byName
@@ -62,6 +64,9 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         fun onPathClicked(panel: PanelView)
         fun onChanged(panel: PanelView)
         fun onCursorMoved(panel: PanelView)
+
+        /** The shown directory was read again and is different; `since` is when that reading began. */
+        fun onFilesChanged(panel: PanelView, since: Long)
 
         /** The right button of the mouse; the row under it has the cursor. */
         fun onContextMenu(panel: PanelView, x: Float, y: Float)
@@ -94,6 +99,9 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
 
     /** False until the first directory is shown. */
     private var loaded = false
+
+    /** Whether the shown list was read with hidden files. */
+    private var shownHidden = false
 
     /** The shown directory or, at start, the one being opened. */
     val lasting get() = if (loaded) path else wanted ?: path
@@ -313,6 +321,7 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         if (!hasCursor) return
         hasCursor = false
         show()
+        host.onCursorMoved(this)
     }
 
     private val rows get() = (list.adapter as Adapter).count
@@ -438,6 +447,9 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         removeCallbacks(notice)
         postDelayed(notice, NOTICE_DELAY)
         val used = settings.copy()
+        val began = SystemClock.uptimeMillis()
+        // Showing hidden files, or not, changes nothing on the disk.
+        val old = listing.entries.takeIf { loaded && target == path && used.hidden == shownHidden }
         thread(name = "panel") {
             var found = target
             var sorted = emptyList<Entry>()
@@ -447,11 +459,13 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
             } catch (error: RuntimeException) {
                 Listing(error.message ?: "chyba", "", null, emptyList())
             }
-            post { if (run == generation) arrived(found, select, result, sorted, used) }
+            val since = if (old == null || hasSameFiles(old, result.entries)) null else began
+            post { if (run == generation) arrived(found, select, result, sorted, used, since) }
         }
     }
 
-    private fun arrived(target: String, select: String?, result: Listing, sorted: List<Entry>, used: Settings) {
+    /** `since` is when the reading began if it found that the files have changed. */
+    private fun arrived(target: String, select: String?, result: Listing, sorted: List<Entry>, used: Settings, since: Long?) {
         stopWaiting()
         if (result.error.isNotEmpty() && target != path && loaded) {
             android.widget.Toast.makeText(context, "$target: ${result.error}", android.widget.Toast.LENGTH_LONG).show()
@@ -467,6 +481,7 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         }
         path = target
         loaded = true
+        shownHidden = used.hidden
         if (result.error.isEmpty()) history.add(target)
         listing = result
         entries = sorted
@@ -491,6 +506,7 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         }
         host.onChanged(this)
         if (hasCursor) host.onCursorMoved(this)
+        if (since != null && !moved) host.onFilesChanged(this, since)
         follow()
         if (outdated || used.hidden != settings.hidden) refresh() else if (used != settings) sort()
     }
@@ -700,8 +716,15 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
 
     // Changes made by other applications
 
+    /** Told about changes in `path` from another thread. */
+    private inner class Follower(val path: String) : () -> Unit {
+        override fun invoke() {
+            post { if (watched === this) noticed() }
+        }
+    }
+
     private var isWatching = false
-    private var watched: Pair<String, FileObserver>? = null
+    private var watched: Follower? = null
     private var hasChanged = false
     private val changed = Runnable {
         hasChanged = false
@@ -717,19 +740,9 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
 
     private fun follow() {
         val target = path.takeIf { isWatching && isTable && loaded && !isRemote(path) && !inArchive }
-        if (watched?.first == target) return
-        watched?.second?.let { old -> WATCHERS.execute { old.stopWatching() } }
-        watched = null
-        if (target == null) return
-        @Suppress("DEPRECATION") // The other constructor needs Android 10.
-        val observer = object : FileObserver(target, CHANGES) {
-            override fun onEvent(event: Int, name: String?) {
-                if (name != null) post { if (watched?.second === this) noticed() }
-            }
-        }
-        watched = target to observer
-        // A slow disk must not stop the application.
-        WATCHERS.execute { observer.startWatching() }
+        if (watched?.path == target) return
+        watched?.let(Watch::remove)
+        watched = target?.let(::Follower)?.also { Watch.add(target, it) }
     }
 
     /** Many changes at once are read together. */
@@ -737,12 +750,6 @@ class PanelView(context: Context, val settings: Settings, private val host: Host
         if (hasChanged) return
         hasChanged = true
         postDelayed(changed, 700)
-    }
-
-    private companion object {
-        const val CHANGES = FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_FROM or FileObserver.MOVED_TO or
-            FileObserver.CLOSE_WRITE or FileObserver.ATTRIB
-        val WATCHERS = Executors.newSingleThreadExecutor { work -> Thread(work, "watch").apply { isDaemon = true } }
     }
 
     private class Row(val icon: ImageView, val name: TextView, val detail: TextView)

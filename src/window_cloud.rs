@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::gio;
@@ -14,12 +14,13 @@ use gtk::prelude::*;
 
 use super::{
     edit_file, ensure_vault, open_file, run_job, run_path_mutation, set_active_panel, show_error, show_operation,
-    try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
+    try_begin_busy, validate_name, Line, PathChange, WhichPanel, WindowState,
 };
 use crate::cloud_drives;
 use crate::cloud_ui;
 use crate::dialogs;
 use crate::drive::{self, transfer, Account, Drives, Endpoints, Kind, Place};
+use crate::model::count_items;
 use crate::ops::{self, ConflictAction, OpEvent, OpKind};
 use crate::panel::Panel;
 use crate::vault::{self, Vault};
@@ -369,7 +370,7 @@ pub(super) fn cloud_delete(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     let what = match paths.as_slice() {
         [] => return,
         [path] => format!("„{}“", wait::name(path)),
-        paths => format!("{} položek", paths.len()),
+        paths => count_items(paths.len()),
     };
     let (weak_state, weak_window) = (Rc::downgrade(state), window.downgrade());
     dialogs::confirm(window, "Smazat v cloudu", &format!("Přesunout {what} do koše cloudové služby?"), "Přesunout do koše", move || {
@@ -416,14 +417,16 @@ pub(super) fn cloud_info(window: &gtk::ApplicationWindow, panel: &Panel) {
 
 /// Sends the progress of a transfer to the window of the operation.
 struct Reporter {
-    events: async_channel::Sender<OpEvent>,
-    replies: mpsc::Receiver<ConflictAction>,
-    cancel: Arc<AtomicBool>,
+    line: Line,
     last: Option<Instant>,
 }
 
 impl transfer::Listener for Reporter {
     fn progress(&mut self, path: &str, done: u64, total: u64) {
+        if done == 0 {
+            // Only between files, because the server would not wait in the middle of one.
+            ops::wait_while_paused(&self.line.paused, &self.line.cancel);
+        }
         if self.last.is_some_and(|last| last.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -434,13 +437,13 @@ impl transfer::Listener for Reporter {
             0 => OpEvent::Preparing { current },
             _ => OpEvent::Progress(ops::OpProgress { done_files: 0, done_bytes: done, total_files: 0, total_bytes: total, current }),
         };
-        let _ = self.events.send_blocking(event);
+        let _ = self.line.events.send_blocking(event);
     }
 
     fn conflict(&mut self, source: &str, target: &str) -> ConflictAction {
         self.last = None;
-        let conflict = ops::Conflict { source: source.into(), target: target.into() };
-        ops::ask(conflict, &self.events, &self.replies, &self.cancel)
+        let conflict = ops::Conflict { source: source.into(), target: target.into(), arrived: false };
+        ops::ask(OpEvent::Conflict(conflict), &self.line.events, &self.line.replies, &self.line.cancel)
     }
 }
 
@@ -452,7 +455,7 @@ pub(super) fn begin_cloud_transfer(window: &gtk::ApplicationWindow, state: &Rc<W
     let what = match sources.as_slice() {
         [] => return,
         [path] => format!("„{}“", wait::name(path)),
-        paths => format!("{} položek", paths.len()),
+        paths => count_items(paths.len()),
     };
     let target = state.other_panel().location().display();
     let (title, verb) = match kind {
@@ -473,14 +476,19 @@ pub(super) fn begin_cloud_transfer(window: &gtk::ApplicationWindow, state: &Rc<W
         if !try_begin_busy(&state) {
             return;
         }
-        show_operation(&window, &state, used_marks, title, move |events, replies, cancel| {
+        show_operation(&window, &state, used_marks, title, move |line| {
             std::thread::spawn(move || {
-                let mut reporter = Reporter { events: events.clone(), replies, cancel: Arc::clone(&cancel), last: None };
+                let (events, cancel) = (line.events.clone(), Arc::clone(&line.cancel));
+                let mut reporter = Reporter { line, last: None };
                 let result = transfer::run(drives, kind == OpKind::Move, &sources, &target, &cancel, &mut reporter);
                 let outcome = if result.cancelled { ops::Outcome::Cancelled } else { ops::Outcome::Completed };
-                let _ = events.send_blocking(OpEvent::Finished(ops::OpResult { outcome, errors: result.errors }));
+                let _ = events.send_blocking(OpEvent::Finished(ops::OpResult {
+                    outcome,
+                    errors: result.errors,
+                    placed: Vec::new(),
+                }));
             });
-        });
+        }, |_, _| {});
     });
 }
 
@@ -497,9 +505,9 @@ pub(super) fn panel_shows_the_cloud(wait_for: fn(&str, &dyn Fn() -> bool)) {
 
     let send = |overwrite: ConflictAction| {
         let (events, received) = async_channel::unbounded();
-        let (answer, replies) = mpsc::channel();
+        let (answer, replies) = std::sync::mpsc::channel();
         answer.send(overwrite).unwrap();
-        let mut reporter = Reporter { events, replies, cancel: Arc::default(), last: None };
+        let mut reporter = Reporter { line: Line { events, replies, cancel: Arc::default(), paused: Arc::default() }, last: None };
         let target = Path::new("onedrive://Práce/složka");
         let result = transfer::run(drives, false, &[file.clone()], target, &AtomicBool::new(false), &mut reporter);
         assert!(result.errors.is_empty(), "{:?}", result.errors);

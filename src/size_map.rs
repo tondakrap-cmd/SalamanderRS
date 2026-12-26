@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::archive;
 use crate::drive::{self, ItemKind, Place};
 use crate::model::EntryKind;
-use crate::treemap::{self, Counts, Listed, Metrics, Node, NodeKind, Rect, Scanner};
+use crate::treemap::{self, ArchiveTree, Counts, Listed, Metrics, Node, NodeKind, Rect, Scanner};
 
 struct Content {
     tree: Node,
@@ -59,19 +59,13 @@ pub fn scan(id: &str, path: &Path) {
 fn fill(map: &Map, path: &Path) -> Result<(), String> {
     let place = Place::parse(path);
     let archive = if place.is_none() { archive::split_virtual(path) } else { None };
-    let index = match &archive {
-        Some((file, _)) => Some(archive::index(file)?),
+    let tree = match &archive {
+        Some((file, _)) => Some(ArchiveTree::new(&archive::index(file)?.entries)),
         None => None,
     };
-    let mut list = |dir: &Path| match (&place, &index) {
+    let mut list = |dir: &Path| match (&place, &tree) {
         (Some(place), _) => list_remote(place, dir, &map.cancel),
-        (_, Some(index)) => {
-            let children = index.children(dir).ok_or("složka v archivu neexistuje")?;
-            Ok(children
-                .into_iter()
-                .filter_map(|entry| Some(Listed { name: entry.path.file_name()?.to_os_string(), kind: entry.kind, size: entry.size }))
-                .collect())
-        }
+        (_, Some(tree)) => tree.list(dir),
         _ => treemap::list_local(dir),
     };
     let start = match (&place, archive) {

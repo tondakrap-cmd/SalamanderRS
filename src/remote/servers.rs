@@ -1,11 +1,10 @@
 //! Database of remote servers in `~/.config/salamander-rs/servers`. Passwords are never
 //! stored here; they live encrypted in the vault under the server id.
 
-use std::fs;
-use std::io::Write;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::portable::OpenOptionsExt;
+use crate::stored::{self, StoredFile};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthMethod {
@@ -259,26 +258,18 @@ pub fn serialize(servers: &[Server]) -> String {
     text
 }
 
-pub fn load(path: &Path) -> Vec<Server> {
-    fs::read_to_string(path).map(|text| parse(&text)).unwrap_or_default()
+/// For [`StoredFile::open`].
+pub fn read(path: &Path) -> io::Result<Option<Vec<Server>>> {
+    Ok(stored::read_lines(path)?.map(|text| parse(&text)))
 }
 
-pub fn save(path: &Path, servers: &[Server]) -> Result<(), String> {
-    let error = |error: std::io::Error| format!("Nelze uložit seznam serverů: {error}");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    let temporary = path.with_extension("tmp");
-    let _ = fs::remove_file(&temporary);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(error)?;
-    file.write_all(serialize(servers).as_bytes()).map_err(error)?;
-    drop(file);
-    fs::rename(&temporary, path).map_err(error)
+/// Only to show or use the servers, not to save them again.
+pub fn load(path: &Path) -> Vec<Server> {
+    read(path).ok().flatten().unwrap_or_default()
+}
+
+pub fn save(file: &StoredFile, servers: &[Server]) -> Result<(), String> {
+    file.write(&serialize(servers)).map_err(|error| format!("Nelze uložit seznam serverů: {error}"))
 }
 
 #[cfg(test)]
@@ -313,7 +304,9 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("servers");
-        save(&path, &servers).unwrap();
+        let (file, none) = StoredFile::open(path.clone(), read);
+        assert!(none.is_empty());
+        save(&file, &servers).unwrap();
         assert_eq!(load(&path), servers);
     }
 

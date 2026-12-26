@@ -292,7 +292,7 @@ class Updates(private val activity: Activity, version: String, private val jobs:
             try {
                 directory.deleteRecursively()
                 directory.mkdirs()
-                release.download(target, cancelled::get) { done, total -> callback.progress(target.path, done, total) }
+                release.download(target, cancelled::get) { done, total -> callback.progress(target.path, "", done, total) }
                 ""
             } catch (error: IOException) {
                 error.message ?: error.toString()

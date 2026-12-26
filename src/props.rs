@@ -14,8 +14,10 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::attrs::{self, AttrChange, ModeChange, ModeSummary, Scope};
+use crate::checksum;
+use crate::holders;
 use crate::model::{
-    self, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
+    self, count, format_bytes, format_bytes_exact, format_mode, format_octal, format_time, EntryKind,
     FileEntry,
 };
 use crate::ops;
@@ -349,7 +351,7 @@ fn show(
     let title = if single {
         format!("Vlastnosti — {}", entries[0].name.to_string_lossy())
     } else {
-        format!("Vlastnosti — {} položek", entries.len())
+        format!("Vlastnosti — {}", count(entries.len(), "položka", "položky", "položek"))
     };
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -465,6 +467,14 @@ fn show(
                 ),
             );
         }
+        // Shown only when some program has it open.
+        let used = gtk::Label::new(None);
+        used.set_xalign(0.0);
+        used.set_wrap(true);
+        used.set_selectable(true);
+        general.attach(&used, 0, row, 2, 1);
+        row += 1;
+        holders::show_in(&used, vec![entry.path.clone()], |found| found);
     } else {
         let dirs = entries
             .iter()
@@ -712,6 +722,18 @@ fn show(
     ctime_note.add_css_class("dim-label");
     times.attach(&ctime_note, 0, 3, 2, 1);
     notebook.append_page(&times, Some(&gtk::Label::with_mnemonic("Č_asy")));
+
+    // ---- Checksums ----
+    if let [entry] = &entries[..] {
+        if entry.kind == EntryKind::File {
+            let sums = checksum::page(&entry.path, entry.size);
+            sums.set_margin_top(12);
+            sums.set_margin_bottom(12);
+            sums.set_margin_start(12);
+            sums.set_margin_end(12);
+            notebook.append_page(&sums, Some(&gtk::Label::with_mnemonic("_Kontrolní součty")));
+        }
+    }
     #[cfg(not(windows))]
     let extended = examined.extended.map(|extended| build_extended_page(&notebook, &window, &entries[0], extended));
 

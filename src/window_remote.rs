@@ -13,13 +13,15 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::{
+    BatchRename, Done,
     cloud_activate, cloud_create, cloud_delete, cloud_edit, cloud_info, cloud_open_external, cloud_rename, cloud_view, CLOUD_UNSUPPORTED,
     absolute_in, edit_file, open_file, run_job, run_path_mutation, set_active_panel, show_error,
     try_begin_busy, validate_name, PathChange, WhichPanel, WindowState,
 };
 use crate::archive_ui;
 use crate::dialogs;
-use crate::ops::{self, OpKind};
+use crate::model::count_items;
+use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
 use crate::remote::conn::Connection;
@@ -27,6 +29,7 @@ use crate::remote::servers::{self, Server};
 use crate::remote::{self, log, transfer};
 use crate::remote_ui;
 use crate::sodium::{Key, Secret};
+use crate::stored::StoredFile;
 use crate::vault::{self, Vault};
 use crate::viewer;
 use crate::wait;
@@ -424,11 +427,10 @@ fn start_connection(
                     let mut saved = connection.server.clone();
                     if !saved.save_password {
                         saved.save_password = true;
-                        let path = servers::default_path();
-                        let mut list = servers::load(&path);
+                        let (file, mut list) = StoredFile::open(servers::default_path(), servers::read);
                         if let Some(entry) = list.iter_mut().find(|item| item.id == saved.id) {
                             entry.save_password = true;
-                            let _ = servers::save(&path, &list);
+                            let _ = servers::save(&file, &list);
                         }
                     }
                     vault_store(&window, &state, &saved, password);
@@ -445,7 +447,20 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
         show_error(window, "Aktivní panel není připojen k serveru");
         return;
     };
-    let Some(connection) = remote::conn::get(&id) else { return };
+    if state.background.is_empty() {
+        return disconnect(state, &id);
+    }
+    let weak = Rc::downgrade(state);
+    let message = "Na pozadí ještě běží jiná operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit?";
+    dialogs::confirm(window, "Odpojit", message, "Odpojit", move || {
+        if let Some(state) = weak.upgrade() {
+            disconnect(&state, &id);
+        }
+    });
+}
+
+fn disconnect(state: &Rc<WindowState>, id: &str) {
+    let Some(connection) = remote::conn::get(id) else { return };
     let label = connection.label();
     std::thread::spawn(move || connection.disconnect());
     for panel in [&state.left, &state.right] {
@@ -600,7 +615,7 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     archive_ui::unpack_dialog(
         window,
         title,
-        &format!("{verb} {} položek z {} do:", items.len(), connection.label()),
+        &format!("{verb} {} z {} do:", count_items(items.len()), connection.label()),
         &dest,
         false,
         button,
@@ -618,13 +633,8 @@ pub(super) fn begin_download(window: &gtk::ApplicationWindow, state: &Rc<WindowS
                         result.errors.push(crate::model::OpError { source: dest, target: None, error: error.to_string() });
                         return result;
                     }
-                    let mut result = transfer::download(&connection, &items, &dest, options.overwrite, cancel, progress);
-                    // A move deletes the remote originals only when everything arrived.
-                    if kind == OpKind::Move && result.errors.is_empty() && !result.cancelled {
-                        let deleted = transfer::delete(&connection, &items, cancel, progress);
-                        result.errors.extend(deleted.errors);
-                    }
-                    result
+                    let transfer = if kind == OpKind::Move { transfer::move_down } else { transfer::download };
+                    transfer(&connection, &items, &dest, options.overwrite, cancel, progress)
                 }),
             );
         },
@@ -650,7 +660,7 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
     archive_ui::unpack_dialog(
         window,
         title,
-        &format!("{verb} {} položek na {} do adresáře:", sources.len(), connection.label()),
+        &format!("{verb} {} na {} do adresáře:", count_items(sources.len()), connection.label()),
         &shown_dir,
         false,
         button,
@@ -663,11 +673,8 @@ pub(super) fn begin_upload(window: &gtk::ApplicationWindow, state: &Rc<WindowSta
                 title,
                 used_marks,
                 Box::new(move |cancel, progress| {
-                    let mut result = transfer::upload(&connection, &sources, &target, options.overwrite, cancel, progress);
-                    if kind == OpKind::Move && result.errors.is_empty() && !result.cancelled {
-                        result.errors.extend(ops::delete_permanently(sources));
-                    }
-                    result
+                    let transfer = if kind == OpKind::Move { transfer::move_up } else { transfer::upload };
+                    transfer(&connection, &sources, &target, options.overwrite, cancel, progress)
                 }),
             );
         },
@@ -687,7 +694,7 @@ pub(super) fn begin_remote_delete(window: &gtk::ApplicationWindow, state: &Rc<Wi
     let what = if items.len() == 1 {
         format!("„{}“", items[0].to_string_lossy())
     } else {
-        format!("{} položek", items.len())
+        count_items(items.len())
     };
     let weak_state = Rc::downgrade(state);
     let weak_window = window.downgrade();
@@ -757,10 +764,14 @@ pub(super) fn remote_rename(window: &gtk::ApplicationWindow, state: &Rc<WindowSt
         if new == old {
             return;
         }
-        let focus = remote::virtual_path(&connection.server.id, &new);
+        let id = connection.server.id.clone();
+        let focus = remote::virtual_path(&id, &new);
+        let (pair, history) = ((remote::virtual_path(&id, &old), focus.clone()), state.history.clone());
         run_path_mutation(&window, &state, panel, focus, PathChange::Rename, move || {
             transfer::rename(&connection, &old, &new)
-                .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))
+                .map_err(|error| format!("Přejmenování selhalo {}: {error}", remote::path_text(&new)))?;
+            history.add(Done::renamed(BatchRename { server: Some(id), pairs: vec![pair] }, crate::overwritten::now()));
+            Ok(())
         }, |_| {});
     });
 }

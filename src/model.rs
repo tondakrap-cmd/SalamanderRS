@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 
+use crate::names::{self, Typed};
 use crate::portable::MetadataExt;
 use crate::sys::{self, DiskSpace};
 
@@ -20,11 +21,13 @@ pub enum EntryKind {
     Parent,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub name: OsString,
     pub folded_name: String,
+    /// See [`names::sort_key`].
+    pub sort_key: Box<[u8]>,
     pub kind: EntryKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -56,6 +59,7 @@ impl FileEntry {
             path,
             name: OsString::from(".."),
             folded_name: "..".to_owned(),
+            sort_key: Box::default(),
             kind: EntryKind::Parent,
             size: 0,
             modified: None,
@@ -81,6 +85,7 @@ impl FileEntry {
         let name = path.file_name().unwrap_or_default().to_os_string();
         FileEntry {
             folded_name: name.to_string_lossy().to_lowercase(),
+            sort_key: names::sort_key(&name.to_string_lossy()),
             name,
             kind,
             size,
@@ -201,6 +206,7 @@ pub fn entry_from_metadata(
     let (changed, nlink, inode) = change_time_and_ids(metadata);
     FileEntry {
         folded_name: name.to_string_lossy().to_lowercase(),
+        sort_key: names::sort_key(&name.to_string_lossy()),
         name,
         kind,
         size: metadata.len(),
@@ -236,6 +242,22 @@ pub fn stat_entry(path: &Path) -> io::Result<FileEntry> {
         &metadata,
         &mut NameCache::default(),
     ))
+}
+
+/// A number with the right form of the word: 1 soubor, 2 soubory, 5 souborů.
+#[cfg(feature = "gui")]
+pub fn count(number: usize, one: &str, few: &str, many: &str) -> String {
+    match number {
+        1 => format!("{number} {one}"),
+        2..=4 => format!("{number} {few}"),
+        _ => format!("{number} {many}"),
+    }
+}
+
+/// "1 položku", "2 položky", "5 položek" as what an operation is about to do something with.
+#[cfg(feature = "gui")]
+pub fn count_items(number: usize) -> String {
+    count(number, "položku", "položky", "položek")
 }
 
 #[derive(Debug)]
@@ -318,6 +340,7 @@ pub fn read_archive_directory(archive: &Path, inner: &Path, show_hidden: bool) -
             }
             Some(FileEntry {
                 path: archive.join(&member.path),
+                sort_key: names::sort_key(&folded_name),
                 folded_name,
                 name,
                 kind: member.kind,
@@ -460,29 +483,23 @@ pub fn format_octal(mode: u32) -> String {
 /// Patterns are case-insensitive, support `*` and `?`, and `*.*` matches every name.
 #[derive(Clone, Debug)]
 pub struct Mask {
-    include: Vec<String>,
-    exclude: Vec<String>,
+    include: Vec<Typed>,
+    exclude: Vec<Typed>,
 }
 
 impl Mask {
     pub fn parse(text: &str) -> Mask {
         let (include, exclude) = text.split_once('|').unwrap_or((text, ""));
-        let split = |part: &str| -> Vec<String> {
+        let split = |part: &str| -> Vec<Typed> {
             part.split([';', ','])
                 .map(str::trim)
                 .filter(|pattern| !pattern.is_empty())
-                .map(|pattern| {
-                    if pattern == "*.*" {
-                        "*".to_owned()
-                    } else {
-                        pattern.to_lowercase()
-                    }
-                })
+                .map(|pattern| Typed::new(if pattern == "*.*" { "*" } else { pattern }))
                 .collect()
         };
         let mut include = split(include);
         if include.is_empty() {
-            include.push("*".to_owned());
+            include.push(Typed::new("*"));
         }
         Mask {
             include,
@@ -490,26 +507,30 @@ impl Mask {
         }
     }
 
+    /// For choosing the files of an operation, so diacritics matter.
     pub fn matches(&self, name: &str) -> bool {
         let name = name.to_lowercase();
-        self.include
-            .iter()
-            .any(|pattern| wildcard_match(pattern, &name))
-            && !self
-                .exclude
-                .iter()
-                .any(|pattern| wildcard_match(pattern, &name))
+        let any = |patterns: &[Typed]| patterns.iter().any(|pattern| wildcard_match(&pattern.text, &name));
+        any(&self.include) && !any(&self.exclude)
+    }
+
+    /// For looking for files: a pattern without diacritics finds also names with them.
+    pub fn finds(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let excluded = |pattern: &Typed| wildcard_match(&pattern.text, &name);
+        self.include.iter().any(|pattern| wildcard_match(&pattern.text, &pattern.seen(&name)))
+            && !self.exclude.iter().any(excluded)
     }
 }
 
 /// What typing the beginning of a name finds; `*` and `?` stand for any characters. The names it
 /// is asked about are in lower case.
 pub fn quick_match(typed: &str) -> impl Fn(&str) -> bool {
-    let start = typed.to_lowercase();
-    let pattern = typed.contains(['*', '?']).then(|| format!("{start}*"));
+    let start = Typed::new(typed);
+    let pattern = typed.contains(['*', '?']).then(|| format!("{}*", start.text));
     move |name| match &pattern {
-        Some(pattern) => wildcard_match(pattern, name),
-        None => name.starts_with(&start),
+        Some(pattern) => wildcard_match(pattern, &start.seen(name)),
+        None => start.seen(name).starts_with(&start.text),
     }
 }
 

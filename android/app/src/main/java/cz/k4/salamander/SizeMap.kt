@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
 import android.text.format.Formatter
@@ -91,6 +92,36 @@ fun relativeTo(root: String, path: String): String? = when {
     else -> null
 }
 
+/** Decides when sizes are to be read again because the files have changed. Times are in milliseconds. */
+class MapAge {
+    private var began = 0L
+    private var took = 0L
+    private var isReading = false
+    private var isOld = false
+
+    fun begin(now: Long) {
+        began = now
+        isReading = true
+        isOld = false
+    }
+
+    fun finish(now: Long) {
+        if (isReading) took = now - began
+        isReading = false
+    }
+
+    /** A change was found by something that began at `since`; what began later knows about it. */
+    fun changed(since: Long) {
+        if (since > began) isOld = true
+    }
+
+    /**
+     * How long to wait before the next reading, or null when there is no reason for it. More changes
+     * usually follow, and files that change all the time must not keep the storage busy.
+     */
+    fun delay(): Long? = if (isOld && !isReading) minOf(2_000 + 4 * took, 60_000) else null
+}
+
 /** Shows what takes space in the directory of the active panel, in place of the other one. */
 @SuppressLint("ViewConstructor")
 class SizeMapPane(context: Context, private val host: Host) : LinearLayout(context) {
@@ -103,6 +134,9 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
 
         /** Goes to a directory, to the entry `select` when it is given. */
         fun onEnter(path: String, select: String?)
+
+        /** Something is just changing files. */
+        val isWorking: Boolean
     }
 
     private val title = TextView(context)
@@ -119,11 +153,18 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
     /** The map of the same directory before a change, shown until the new one is complete. */
     private var isReplacing = false
 
-    /** What the panel has under its cursor, and the cell that was tapped. */
-    private var current: String? = null
+    /** What the operations of the panel work with, and the cell that was tapped. */
+    private var chosen = emptySet<String>()
     private var picked = -1
     private var generation = 0
     private val again = Runnable { ask() }
+    private val age = MapAge()
+    private var isPlanned = false
+    private val due = Runnable {
+        isPlanned = false
+        // Searching does not read the map at its end, so nothing is forgotten here.
+        if (host.isWorking) plan() else rescan()
+    }
 
     init {
         orientation = VERTICAL
@@ -158,7 +199,28 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
         if (root != null) scan(layout.cells.isNotEmpty())
     }
 
+    /** Something in `directory` is different, which was found by a reading that began at `since`. */
+    fun changed(directory: String, since: Long) {
+        if (relativeTo(root ?: return, directory) == null) return
+        age.changed(since)
+        plan()
+    }
+
+    /** Other applications could do anything while this one was not visible. */
+    fun changedMeanwhile() {
+        val root = root ?: return
+        if (!isRemote(root)) changed(root, SystemClock.uptimeMillis())
+    }
+
+    private fun plan() {
+        if (isPlanned) return
+        isPlanned = postDelayed(due, age.delay() ?: return)
+    }
+
     private fun scan(replace: Boolean) {
+        removeCallbacks(due)
+        isPlanned = false
+        age.begin(SystemClock.uptimeMillis())
         val old = id
         val target = path
         id = NUMBERS.incrementAndGet().toString()
@@ -178,6 +240,7 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
     fun close() {
         generation++
         removeCallbacks(again)
+        removeCallbacks(due)
         root = null
         val old = id
         id = ""
@@ -201,7 +264,13 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
                 if (answer.state == "missing") return@post scan(false)
                 val isDone = answer.state == "done"
                 if (isDone || !isReplacing) show(answer, drawn)
-                if (isDone) isReplacing = false else postDelayed(again, 400)
+                if (isDone) {
+                    isReplacing = false
+                    age.finish(SystemClock.uptimeMillis())
+                    plan()
+                } else {
+                    postDelayed(again, 400)
+                }
             }
         }
     }
@@ -228,19 +297,20 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
         mark()
     }
 
-    /** The cursor of the panel is on `name`, or on nothing that has a size. */
-    fun select(name: String?) {
-        if (name == current) return
-        current = name
-        if (picked >= 0 && layout.names(picked).first() != name) picked = -1
+    /** The operations of the panel work with `names`: with the marked entries, or with the one under the cursor. */
+    fun select(names: Set<String>) {
+        if (names == chosen) return
+        chosen = names
+        if (picked >= 0 && names != setOf(layout.names(picked).first())) picked = -1
         mark()
     }
 
     private fun mark() {
-        val own = layout.cells.indexOfFirst { it.parent < 0 && !it.isRest && it.name == current }
-        map.frames = listOf(own, picked).filter { it >= 0 }.distinct().map { layout.cells[it].area }
-        val cell = layout.cells.getOrNull(if (picked >= 0) picked else own)
+        val own = layout.cells.indices.filter { layout.cells[it].run { parent < 0 && !isRest && name in chosen } }
+        map.frames = (own + picked).filter { it >= 0 }.distinct().map { layout.cells[it].area }
+        val cell = layout.cells.getOrNull(if (picked >= 0) picked else own.firstOrNull() ?: -1)
         info.text = when {
+            chosen.size > 1 && picked < 0 -> "Označeno: ${chosen.size}. Klepnutí označení zruší a vybere jednu položku."
             cell == null -> "Klepnutí vybere, dvojí klepnutí otevře."
             cell.isRest -> "Menší položky: ${cell.files}  ·  ${size(cell.size)}  ·  ${layout.share(cell.size)}"
             else -> {
@@ -259,7 +329,7 @@ class SizeMapPane(context: Context, private val host: Host) : LinearLayout(conte
         // The frame must not be around something else than what would be copied or deleted.
         if (!isRest && !host.onPicked(first)) return
         picked = index
-        if (!isRest) current = first
+        if (!isRest) chosen = setOf(first)
         mark()
     }
 

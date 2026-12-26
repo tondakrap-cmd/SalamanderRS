@@ -5,7 +5,11 @@ import java.io.File
 /** The Rust core (src/android.rs, src/mobile.rs). Answers are fields separated by NUL. */
 object Core {
     interface Callback {
-        fun progress(path: String, done: Long, total: Long): Int
+        /** `remaining` is a text to show, or empty. */
+        fun progress(path: String, remaining: String, done: Long, total: Long): Int
+
+        /** The data does not seem to fit; returns 1 to go on. */
+        fun lowSpace(needed: Long, available: Long): Int
 
         /** Returns one of the constants below. */
         fun conflict(source: String, target: String): Int
@@ -16,6 +20,8 @@ object Core {
     const val SKIP_ALL = 2
     const val OVERWRITE_ALL = 3
     const val ABORT = 4
+    const val KEEP_BOTH = 5
+    const val KEEP_BOTH_ALL = 6
 
     init {
         System.loadLibrary("salamander_rs")
@@ -92,6 +98,12 @@ class Entry(
     val isDirectory get() = kind == 'd' || kind == 'L'
     val isArchive get() = kind == 'a'
     val extension get() = if (isDirectory) "" else name.substringAfterLast('.', "").lowercase()
+}
+
+/** Whether two lists of a directory tell the same about its files, in any order. */
+fun hasSameFiles(old: List<Entry>, new: List<Entry>): Boolean {
+    fun told(entries: List<Entry>) = entries.associate { it.name to Triple(it.kind, it.size, it.modified) }
+    return old.size == new.size && told(old) == told(new)
 }
 
 class Listing(

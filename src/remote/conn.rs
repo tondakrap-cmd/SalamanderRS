@@ -35,6 +35,20 @@ pub fn get(id: &str) -> Option<Arc<Connection>> {
     registry().lock().unwrap().get(id).cloned()
 }
 
+/// The connection when it was made with these settings. One with other settings stays connected:
+/// closing it interrupts running operations, so the user has to agree first (see [`forget`]).
+pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
+    get(&server.id).filter(|connection| server.connects_like(&connection.server))
+}
+
+/// Disconnects without waiting for the server.
+pub fn forget(id: &str) {
+    if let Some(connection) = get(id) {
+        connection.unregister();
+        std::thread::spawn(move || connection.disconnect());
+    }
+}
+
 pub fn all() -> Vec<Arc<Connection>> {
     registry().lock().unwrap().values().cloned().collect()
 }
@@ -200,7 +214,9 @@ impl Connection {
         });
         let answering = Arc::clone(&remembered);
         let askpass = AskpassServer::start(Box::new(move |kind, prompt| answering.answer(kind, prompt))).map_err(|error| format!("Nelze spustit askpass: {error}"))?;
-        let control_path = dir.join(format!("cm-{}", server.id));
+        // Never shared with an older connection to a server with the same id: ssh would go on
+        // through it to the old address, and its end would take this one with it.
+        let control_path = dir.join(format!("cm-{}", crate::sodium::random_hex(8)));
         log::log(&label, "CONNECT", &format!("ověření: {}", server.auth.label()));
         let result = spawn_sftp(&server, &control_path, &askpass).and_then(|mut sftp| {
             let home = sftp
@@ -271,12 +287,21 @@ impl Connection {
         command
     }
 
+    /// Leaves a newer connection to the same server registered.
+    fn unregister(&self) {
+        let mut registry = registry().lock().unwrap();
+        if registry.get(&self.server.id).is_some_and(|current| std::ptr::eq(&**current, self)) {
+            registry.remove(&self.server.id);
+            drop(registry);
+            log::log(&self.label(), "DISCONNECT", "");
+        }
+    }
+
     /// Closes the sessions and the ControlMaster.
     pub fn disconnect(&self) {
+        self.unregister();
         *self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if cfg!(windows) {
-            registry().lock().unwrap().remove(&self.server.id);
-            log::log(&self.label(), "DISCONNECT", "");
             return;
         }
         let _ = ssh_command()
@@ -295,8 +320,6 @@ impl Connection {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        registry().lock().unwrap().remove(&self.server.id);
-        log::log(&self.label(), "DISCONNECT", "");
     }
 }
 
@@ -332,6 +355,81 @@ pub mod tests {
         assert_eq!(args.contains(&"ControlPath=/run/x/cm-1".to_owned()), cfg!(unix));
         assert!(args.contains(&"PubkeyAuthentication=no".to_owned()));
         assert!(!args.contains(&"example.com".to_owned()));
+    }
+
+    /// Registered like a real connection, but nothing is behind it.
+    fn registered(server: &Server) -> Arc<Connection> {
+        let connection = Arc::new(Connection {
+            server: server.clone(),
+            home: PathBuf::from("/"),
+            control_path: std::env::temp_dir().join(format!("cm-{}", crate::sodium::random_hex(8))),
+            askpass: AskpassServer::start(Box::new(|_, _| None)).unwrap(),
+            browse: Mutex::new(None),
+        });
+        registry().lock().unwrap().insert(server.id.clone(), Arc::clone(&connection));
+        connection
+    }
+
+    #[test]
+    fn other_settings_need_another_connection() {
+        let server = Server { host: "old.invalid".to_owned(), user: "me".to_owned(), ..Server::new() };
+        let old = registered(&server);
+        let is_old = |server: &Server| get_for(server).is_some_and(|connection| Arc::ptr_eq(&connection, &old));
+
+        assert!(is_old(&server));
+        assert!(is_old(&Server { name: "jiné jméno".to_owned(), save_password: !server.save_password, ..server.clone() }));
+        let moved = Server { host: "new.invalid".to_owned(), ..server.clone() };
+        for changed in [
+            moved.clone(),
+            Server { port: 2222, ..server.clone() },
+            Server { user: "you".to_owned(), ..server.clone() },
+            Server { auth: AuthMethod::Password, ..server.clone() },
+            Server { identity: Some("/key".into()), ..server.clone() },
+            Server { options: "-o ProxyJump=bastion".to_owned(), ..server.clone() },
+        ] {
+            assert!(get_for(&changed).is_none(), "{changed:?}");
+        }
+        // Only the user may decide to interrupt what runs over it.
+        assert!(is_old(&server));
+
+        // Nobody gets it from now on, however long its end takes.
+        forget(&server.id);
+        assert!(get(&server.id).is_none());
+        // The old one does not take the new one with it.
+        let new = registered(&moved);
+        old.disconnect();
+        assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
+        new.disconnect();
+        assert!(get(&server.id).is_none());
+    }
+
+    #[test]
+    fn new_settings_do_not_go_through_the_old_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let known_hosts = temp.path().join("known_hosts");
+        let Some(server) = test_server(&known_hosts) else { return };
+        let keys = Command::new("ssh-keyscan")
+            .args(["-p", "2222", "-t", "ed25519", "127.0.0.1", "localhost"])
+            .output()
+            .unwrap();
+        std::fs::write(&known_hosts, &keys.stdout).unwrap();
+        let connect = |server: &Server| Connection::connect(server.clone(), Box::new(|_, _| None));
+        let old = connect(&server).unwrap();
+        // Nobody listens there, so only the old connection could answer.
+        assert!(connect(&Server { port: 1, ..server.clone() }).is_err());
+
+        let moved = Server { host: "localhost".to_owned(), ..server };
+        assert!(get_for(&moved).is_none());
+        let new = connect(&moved).unwrap();
+        old.disconnect();
+        assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
+        // The session that was open and another one over the same ssh.
+        let mut browse = new.browse.lock().unwrap();
+        assert!(browse.as_mut().unwrap().stat(Path::new("/etc")).unwrap().is_dir());
+        drop(browse);
+        assert!(cfg!(windows) || new.control_path.exists() && !old.control_path.exists());
+        assert!(new.session().unwrap().stat(Path::new("/etc")).unwrap().is_dir());
+        new.disconnect();
     }
 
     #[test]

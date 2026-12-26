@@ -191,6 +191,12 @@ impl Server {
         }
     }
 
+    #[cfg(feature = "gui")]
+    /// Whether a connection made with the settings of `other` is what these settings ask for, too.
+    pub fn connects_like(&self, other: &Server) -> bool {
+        *self == Server { name: self.name.clone(), save_password: self.save_password, ..other.clone() }
+    }
+
     /// Rejects values that could be taken as ssh options or break the file format.
     pub fn validate(&self) -> Result<(), String> {
         let plain = |value: &str, what: &str| -> Result<(), String> {

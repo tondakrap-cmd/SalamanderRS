@@ -58,8 +58,7 @@ pub fn get(id: &str) -> Option<Arc<Connection>> {
 /// any more, so it is closed.
 pub fn get_for(server: &Server) -> Option<Arc<Connection>> {
     let connection = get(&server.id)?;
-    let used = Server { name: server.name.clone(), save_password: server.save_password, ..connection.server.clone() };
-    if used == *server {
+    if server.connects_like(&connection.server) {
         return Some(connection);
     }
     forget(&server.id);

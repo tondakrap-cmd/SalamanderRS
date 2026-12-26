@@ -254,9 +254,10 @@ impl Link {
         remote::conn::get(id).map(Link::Ssh).or_else(|| sql::conn::get(id).map(Link::Sql))
     }
 
-    /// Not a connection to a database made with other settings, e.g. without verifying the server.
+    /// Not a connection made with other settings, e.g. to another address or to a database without
+    /// verifying the server.
     fn get_for(server: &Server) -> Option<Link> {
-        remote::conn::get(&server.id).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
+        remote::conn::get_for(server).map(Link::Ssh).or_else(|| sql::conn::get_for(server).map(Link::Sql))
     }
 
     fn all() -> Vec<Link> {
@@ -365,6 +366,20 @@ pub(super) fn connect_server(window: &gtk::ApplicationWindow, state: &Rc<WindowS
     if let Some(connection) = Link::get_for(&server) {
         open_remote_dir(state, which, &connection);
         return;
+    }
+    // Still connected with the old settings.
+    if remote::conn::get(&server.id).is_some() {
+        let message = "Nastavení serveru se změnilo, takže je potřeba se připojit znovu. Na pozadí ještě běží jiná \
+                       operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit a připojit znovu?";
+        return confirm_interruption(window, state, "Připojit znovu", message, move |window, state| {
+            // Connecting would be refused.
+            if state.busy.get() {
+                return;
+            }
+            remote::conn::forget(&server.id);
+            leave_server(state, &server.id);
+            connect_server(window, state, server, which);
+        });
     }
     // A stored password needs the vault unlocked first; then try again.
     if server.save_password && vault_has(&server.id) && state.vault_key.borrow().is_none() {
@@ -528,14 +543,27 @@ pub(super) fn disconnect_active(window: &gtk::ApplicationWindow, state: &Rc<Wind
         show_error(window, "Aktivní panel není připojen k serveru");
         return;
     };
-    if state.background.is_empty() {
-        return disconnect(state, &id);
-    }
-    let weak = Rc::downgrade(state);
     let message = "Na pozadí ještě běží jiná operace. Jestli pracuje s tímto serverem, odpojení ji přeruší.\n\nOdpojit?";
-    dialogs::confirm(window, "Odpojit", message, "Odpojit", move || {
-        if let Some(state) = weak.upgrade() {
-            disconnect(&state, &id);
+    confirm_interruption(window, state, "Odpojit", message, move |_, state| disconnect(state, &id));
+}
+
+/// Runs `then`, which disconnects a server; asks first when it could interrupt an operation in the
+/// background.
+fn confirm_interruption(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    action: &str,
+    message: &str,
+    then: impl FnOnce(&gtk::ApplicationWindow, &Rc<WindowState>) + 'static,
+) {
+    if state.background.is_empty() {
+        return then(window, state);
+    }
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.downgrade();
+    dialogs::confirm(window, action, message, action, move || {
+        if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+            then(&window, &state);
         }
     });
 }
@@ -544,12 +572,17 @@ fn disconnect(state: &Rc<WindowState>, id: &str) {
     let Some(connection) = Link::get(id) else { return };
     let label = connection.server().label();
     std::thread::spawn(move || connection.disconnect());
+    leave_server(state, id);
+    state.flash(&format!("Odpojeno: {label}"));
+}
+
+/// Panels must not go on showing what is no longer connected.
+fn leave_server(state: &Rc<WindowState>, id: &str) {
     for panel in [&state.left, &state.right] {
         if panel.remote().is_some_and(|(panel_id, _)| panel_id == id) || panel.sql().is_some_and(|place| place.id == id) {
             panel.navigate_home();
         }
     }
-    state.flash(&format!("Odpojeno: {label}"));
 }
 
 /// Closes every connection (application exit).

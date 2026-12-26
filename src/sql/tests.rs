@@ -110,7 +110,7 @@ impl Database {
     fn connect(&self, tls: Tls, identity: Option<&Path>) -> Result<Connected, String> {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, tls, identity: identity.map(Path::to_owned), ..self.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))))
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(false))
     }
 
     /// A session that can change data.
@@ -285,7 +285,7 @@ impl Account<'_> {
     fn connect(&self) -> Connected {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, user: self.name.clone(), ..self.database.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password)))).unwrap()
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(false)).unwrap()
     }
 
     fn quoted(&self) -> String {
@@ -355,17 +355,32 @@ fn check(database: &Database) {
     assert!(read_directory(&root.join("SAL_FIRMA_neni")).is_err());
     let limit = document::Limit { rows: 2, text: 100_000 };
     let table = read_table(&firma.join("zakaznici"), limit).unwrap();
-    assert!(table.truncated || table.status.contains("pokračuje"), "{}", table.status);
-    assert!(table.text.contains("Žluťoučký kůň") && table.text.contains("0x00FF10") && table.text.contains("POINT(1 2)") && table.text.contains("NULL"), "{}", table.text);
-    assert!(read_table(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
-    assert!(read_table(&firma.join("a_prehled"), limit).unwrap().text.contains("120.10"));
+    assert!(table.status.contains("prvních 2 řádků, tabulka pokračuje") && table.rows.len() == 2, "{}", table.status);
+    assert!(table.rows.iter().all(|row| row.len() == table.columns.len()));
+    let has = |text: &str| table.rows.iter().flatten().any(|value| value.as_deref() == Some(text));
+    assert!(has("0x00FF10") && has("POINT(1 2)") && table.rows.iter().flatten().any(Option::is_none), "{:?}", table.rows);
+    let text = read_table_text(&firma.join("zakaznici"), limit).unwrap().text;
+    assert!(text.contains("Žluťoučký kůň") && text.contains("NULL"), "{text}");
+    assert!(read_table_text(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
+    assert!(read_table_text(&firma.join("a_prehled"), limit).unwrap().text.contains("120.10"));
     assert!(read_table(&firma.join("neni"), limit).is_err());
     assert!(describe(&firma.join("zakaznici")).unwrap().contains("Zákazníci firmy"));
     assert!(describe(&firma).unwrap().contains("Tabulek: 5, pohledů: 2"));
     // Spaces count, too, so the text is cut before all the rows that were read.
-    let table = read_table(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
+    let table = read_table_text(&firma.join("zakaznici"), document::Limit { rows: 10, text: 300 }).unwrap();
     let shown = table.text.matches('\n').count() - 2;
     assert!(table.truncated && shown < 3 && table.status.starts_with(&format!("prvních {shown} řádků")), "{}\n{}", table.status, table.text);
+
+    // What is known about a database is shown also in the list of databases.
+    let listed = || read_directory(&root).unwrap().entries.into_iter().find(|entry| entry.path == firma.path()).unwrap();
+    assert!(listed().total.is_some());
+    connection.set_totals("sal_firma", Totals::default());
+    assert_eq!(known_database(&firma).unwrap().total, Some(0));
+    let totals = count_database(&firma).unwrap();
+    assert!(totals.size > 0 && totals.rows > 0);
+    let entry = listed();
+    assert_eq!((entry.total, entry.detail), (Some(totals.size), format!("~{}", format_bytes_exact(totals.rows))));
+    assert!(count_database(&root.join("sal_neni")).is_err() && known_database(&root.join("sal_neni")).is_none());
     // The server itself refuses changes.
     assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
 
@@ -669,9 +684,9 @@ fn settings(database: &Database) {
     assert!(conn::get_for(&verified).is_none() && conn::get(&off.server.id).is_none());
     let password = database.password.clone();
     let handler = move |_, _: &str| Some(Secret::from_str(&password));
-    assert!(Connection::connect(verified, Box::new(handler.clone())).is_err());
+    assert!(Connection::connect(verified, Box::new(handler.clone()), &AtomicBool::new(false)).is_err());
     // The old one does not take the new one with it.
-    let new = Connection::connect(off.server.clone(), Box::new(handler)).unwrap();
+    let new = Connection::connect(off.server.clone(), Box::new(handler), &AtomicBool::new(false)).unwrap();
     off.disconnect();
     assert!(conn::get(&new.server.id).is_some());
     new.disconnect();
@@ -717,9 +732,14 @@ fn mariadb_without_encryption() {
     let result = Connection::connect(server, Box::new(move |_, _| {
         *count.lock().unwrap() += 1;
         Some(Secret::from_str("wrong"))
-    }));
+    }), &AtomicBool::new(false));
     assert!(result.err().unwrap().contains("1045"));
     assert_eq!(*asked.lock().unwrap(), 3);
+    // Cancelled while the server was answering.
+    let password = database.password.clone();
+    let result = Connection::connect(database.server.clone(), Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(true));
+    assert_eq!(result.err().unwrap(), crate::remote::conn::CANCELLED);
+    assert!(conn::get(&database.server.id).is_none());
 }
 
 #[test]

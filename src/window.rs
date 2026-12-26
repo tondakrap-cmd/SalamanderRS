@@ -129,6 +129,8 @@ struct WindowState {
     dragged: RefCell<Option<Dragged>>,
     /// The row the dragged items would be dropped on.
     drop_row: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    /// Ends going through the databases of a server.
+    counting: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 /// Renamed files, old and new paths, on this computer or on a server.
@@ -240,6 +242,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
         background: Background::new(),
         dragged: RefCell::default(),
         drop_row: RefCell::default(),
+        counting: RefCell::default(),
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -576,6 +579,7 @@ fn install_style() {
          .sync-list button.error { color: @error_color; }
          .waiting-card { padding: 14px 18px; border-radius: 8px; border: 1px solid alpha(currentColor, 0.25);
                          background-color: @theme_bg_color; box-shadow: 0 2px 8px alpha(black, 0.25); }
+         .table-grid { background-color: @theme_base_color; color: @theme_text_color; }
          .filter-entry { min-height: 0; padding-top: 2px; padding-bottom: 2px; }
          .hotpaths row { padding: 2px 4px; min-height: 34px; }
          .hotpaths button { padding: 2px 4px; min-width: 0; min-height: 0; }
@@ -1385,7 +1389,7 @@ fn install_actions(
         |window, state| open_properties(window, state, props::Page::Permissions),
         remote_chmod,
     );
-    fs_action("calc-size", &["<Alt><Shift>Return"], calculate_size);
+    routed("calc-size", &["<Alt><Shift>Return"], calculate_size, count_databases);
 
     // Clipboard.
     fs_action("clip-copy", &[], |window, state| clipboard_copy(window, state, false));
@@ -1539,7 +1543,10 @@ Vzdálené servery (SSH/SFTP)
 Databáze MariaDB a MySQL (jen pro čtení)
   Ctrl+K → Nová databáze… přidá server; servery jsou i v Alt+F1/Alt+F2
   Enter — otevřít databázi; Enter nebo F3 na tabulce — prvních 1000 řádků; Alt+Enter — vlastnosti
+  Alt+Shift+Enter — postupně zjistit velikost, změnu a počet řádků označených nebo všech databází
   F5 do složky v druhém panelu — záloha do SQL nebo CSV: databáze = složka, tabulka = soubor
+  V tabulce: šipky, Home/End, Ctrl+Home/End — pohyb, Enter — celá hodnota, Ctrl+F hledat,
+    F — filtr řádků, F3 / Shift+F3 další / předchozí, Ctrl+C / Ctrl+Shift+C kopírovat buňku / řádek
 
 Prohlížeč (F3)
   Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,

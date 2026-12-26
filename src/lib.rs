@@ -108,6 +108,8 @@ mod sync;
 #[cfg(feature = "gui")]
 mod sync_ui;
 #[cfg(feature = "gui")]
+mod table_view;
+#[cfg(feature = "gui")]
 mod terminal;
 #[cfg(feature = "gui")]
 mod tree;

@@ -78,20 +78,6 @@ pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
     });
 }
 
-/// Shows a text made by `read` in a thread instead of a file.
-pub fn open_text(parent: &gtk::ApplicationWindow, title: String, read: impl FnOnce(Limit) -> Result<document::Text, String> + Send + 'static) {
-    let read = move || {
-        let text = read(Limit { rows: MAX_ROWS, text: MAX_BYTES })?;
-        let data = text.text.clone().into_bytes();
-        Ok::<_, String>(Contents { size: data.len() as u64, data, document: Some(Ok(Document::Text(text))) })
-    };
-    let message = format!("Načítám {title}…");
-    wait::then(parent, message, read, move |parent, result| match result {
-        Ok(contents) => show(parent, Path::new(&title), contents),
-        Err(error) => show_error(parent, &format!("Nelze zobrazit {title}: {error}")),
-    });
-}
-
 fn show(parent: &gtk::ApplicationWindow, path: &Path, contents: Contents) {
     let window = gtk::Window::builder()
         .transient_for(parent)

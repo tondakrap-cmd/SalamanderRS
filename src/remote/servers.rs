@@ -69,6 +69,16 @@ impl Protocol {
         }
     }
 
+    /// In lists of servers.
+    #[cfg(feature = "gui")]
+    pub fn icon(self) -> &'static str {
+        match self {
+            Protocol::MySql => "drive-multidisk-symbolic",
+            Protocol::Sftp => "utilities-terminal-symbolic",
+            Protocol::Smb => "network-server-symbolic",
+        }
+    }
+
     pub fn port(self) -> u16 {
         match self {
             Protocol::Sftp => 22,

@@ -199,7 +199,7 @@ fn collect_places(hotpaths: &[Option<PathBuf>], history: &[PathBuf], servers: Ve
             let is_database = server.protocol == Protocol::MySql;
             let connected = crate::remote::conn::get(&server.id).is_some() || crate::sql::conn::get(&server.id).is_some();
             Place {
-                icon: "network-server-symbolic",
+                icon: server.protocol.icon(),
                 label: server.display_name(),
                 detail: format!(
                     "{}{}{}",

@@ -12,7 +12,7 @@ mod tests;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mysql::prelude::Queryable;
 use mysql::Value;
@@ -230,6 +230,26 @@ impl Object {
     }
 }
 
+/// What a database contains altogether.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Totals {
+    pub size: u64,
+    /// An estimate.
+    pub rows: u64,
+    /// The last change of a table the server knows about, in seconds since 1970.
+    pub modified: Option<u64>,
+}
+
+impl Totals {
+    fn of(objects: &[Object]) -> Totals {
+        Totals {
+            size: objects.iter().map(|object| object.size).sum(),
+            rows: objects.iter().filter(|object| object.kind == ObjectKind::Table).filter_map(|object| object.rows).sum(),
+            modified: objects.iter().filter_map(|object| object.modified).max(),
+        }
+    }
+}
+
 fn databases(session: &mut mysql::Conn) -> mysql::Result<Vec<String>> {
     Ok(rows(session, "SHOW DATABASES")?.into_iter().filter_map(|mut row| row.swap_remove(0)).collect())
 }
@@ -264,13 +284,14 @@ fn list(place: &Place) -> Result<(Connected, Vec<FileEntry>), String> {
     let entries = match &place.database {
         None => {
             let names = connection.browse(databases)?;
-            names.into_iter().map(|name| entry(place.join(&name), EntryKind::Directory, 0)).collect()
+            names.into_iter().map(|name| database_entry(&connection, place.join(&name))).collect()
         }
         Some(database) => {
             let objects = connection.browse(|session| objects(session, database))?;
             let objects = objects.ok_or_else(|| format!("databáze „{database}“ neexistuje"))?;
+            connection.set_totals(database, Totals::of(&objects));
             let entry = |object: Object| FileEntry {
-                modified: object.modified.map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)),
+                modified: object.modified.map(time),
                 detail: object.detail(),
                 ..entry(place.join(&object.name), EntryKind::File, object.size)
             };
@@ -278,6 +299,38 @@ fn list(place: &Place) -> Result<(Connected, Vec<FileEntry>), String> {
         }
     };
     Ok((connection, entries))
+}
+
+fn time(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+/// A database with its totals, when they are known.
+fn database_entry(connection: &Connection, place: Place) -> FileEntry {
+    let totals = connection.totals(place.name());
+    FileEntry {
+        total: totals.map(|totals| totals.size),
+        modified: totals.and_then(|totals| totals.modified).map(time),
+        detail: totals.map(|totals| format!("~{}", format_bytes_exact(totals.rows))).unwrap_or_default(),
+        ..entry(place, EntryKind::Directory, 0)
+    }
+}
+
+/// The database as the list shows it with what has been found out about it.
+pub fn known_database(place: &Place) -> Option<FileEntry> {
+    let connection = conn::get(&place.id).filter(|_| place.database.is_some() && place.table.is_none())?;
+    connection.totals(place.name())?;
+    Some(database_entry(&connection, place.clone()))
+}
+
+/// Finds out the totals of a database, also for the next listings.
+pub fn count_database(place: &Place) -> Result<Totals, String> {
+    let database = place.database.as_ref().ok_or("není to databáze")?;
+    let connection = conn::connected(&place.id)?;
+    let objects = connection.browse(|session| objects(session, database))?;
+    let totals = Totals::of(&objects.ok_or("databáze už neexistuje")?);
+    connection.set_totals(database, totals);
+    Ok(totals)
 }
 
 type Connected = std::sync::Arc<Connection>;
@@ -390,11 +443,9 @@ fn expression(column: &Column, short: bool) -> String {
     }
 }
 
-fn shown(value: Value, kind: ColumnKind) -> document::CellText {
-    let right = matches!(kind, ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Bits);
-    let Some(mut text) = text(value) else {
-        return document::CellText { text: "NULL".to_owned(), right };
-    };
+/// `None` for NULL.
+fn shown(value: Value, kind: ColumnKind) -> Option<String> {
+    let mut text = text(value)?;
     if kind == ColumnKind::Binary {
         let long = text.len() > 2 * CELL_BYTES;
         text.truncate(2 * CELL_BYTES);
@@ -403,11 +454,18 @@ fn shown(value: Value, kind: ColumnKind) -> document::CellText {
         text.truncate(end);
         text.push('…');
     }
-    document::CellText { text: document::one_line(&text), right }
+    Some(document::one_line(&text))
 }
 
-/// The beginning of a table as columns of a text.
-pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Text, String> {
+fn shown_rows(number: usize, more: bool) -> String {
+    match more {
+        true => format!("prvních {} řádků, tabulka pokračuje", format_bytes_exact(number as u64)),
+        false => format!("celá tabulka: {}", count(number, "řádek", "řádky", "řádků")),
+    }
+}
+
+/// The beginning of a table.
+pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Table, String> {
     let (Some(database), Some(table)) = (&place.database, &place.table) else {
         return Err("není to tabulka".to_owned());
     };
@@ -421,39 +479,40 @@ pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Tex
         // One more tells whether the table goes on.
         let statement = format!("SELECT {list} FROM {}.{} LIMIT {}", quote(database), quote(table), limit.rows + 1);
         let mut result = session.query_iter(statement)?;
-        let names: Vec<(String, ColumnKind)> = match columns.is_empty() {
+        let columns: Vec<(String, ColumnKind)> = match columns.is_empty() {
             true => result.columns().as_ref().iter().map(|column| (column.name_str().into_owned(), ColumnKind::Other)).collect(),
             false => columns.into_iter().map(|column| (column.name, column.kind)).collect(),
         };
         let mut rows = Vec::new();
-        let (mut size, mut truncated) = (0, false);
+        let (mut size, mut more) = (0, false);
         for row in result.by_ref() {
             let row = row?;
             if rows.len() == limit.rows || size >= limit.text {
-                truncated = true;
+                more = true;
                 continue;
             }
-            let cells: Vec<_> = row
-                .unwrap_raw()
-                .into_iter()
-                .zip(&names)
-                .map(|(value, (_, kind))| shown(value.unwrap_or(Value::NULL), *kind))
-                .collect();
-            size += cells.iter().map(|cell| cell.text.len()).sum::<usize>();
+            let values = row.unwrap_raw().into_iter().zip(&columns);
+            let cells: Vec<_> = values.map(|(value, (_, kind))| shown(value.unwrap_or(Value::NULL), *kind)).collect();
+            size += cells.iter().flatten().map(String::len).sum::<usize>();
             rows.push(cells);
         }
-        Ok((names, rows, truncated))
+        let columns = columns.into_iter().map(|(name, kind)| document::TableColumn {
+            name: document::one_line(&name),
+            right: matches!(kind, ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Bits),
+        });
+        Ok((columns.collect(), rows, more))
     });
-    let (names, rows, truncated) = result.inspect_err(|error| log::log(&label, "ERROR", error))?;
-    let names = names.into_iter().map(|(name, _)| document::one_line(&name)).collect();
-    let count_read = rows.len();
-    let (text, cut) = document::table(names, rows, limit.text);
+    let (columns, rows, more): (Vec<_>, Vec<_>, _) = result.inspect_err(|error| log::log(&label, "ERROR", error))?;
+    Ok(document::Table { status: shown_rows(rows.len(), more), columns, rows })
+}
+
+/// The beginning of a table as columns of a text.
+pub fn read_table_text(place: &Place, limit: document::Limit) -> Result<document::Text, String> {
+    let table = read_table(place, limit)?;
+    let status = table.status.clone();
+    let (text, cut) = table.into_text(limit.text);
     // With its spaces the text can be cut earlier. Two of its whole lines are the heading.
-    let number = if cut { text.matches('\n').count().saturating_sub(2) } else { count_read };
-    let status = match (number, truncated || cut) {
-        (number, true) => format!("prvních {} řádků, tabulka pokračuje", format_bytes_exact(number as u64)),
-        (number, false) => format!("celá tabulka: {}", count(number, "řádek", "řádky", "řádků")),
-    };
+    let status = if cut { shown_rows(text.matches('\n').count().saturating_sub(2), true) } else { status };
     Ok(document::Text { text, status, wrap: false, truncated: cut })
 }
 
@@ -473,9 +532,15 @@ pub fn describe(place: &Place) -> Result<String, String> {
             Ok((charset, objects(session, database)?.unwrap_or_default()))
         });
         let (charset, objects) = found?;
+        let totals = Totals::of(&objects);
+        connection.set_totals(database, totals);
         let number = |kind| objects.iter().filter(|object| object.kind == kind).count();
         lines.push(format!("Tabulek: {}, pohledů: {}", number(ObjectKind::Table), number(ObjectKind::View)));
-        lines.push(format!("Velikost: {}", crate::model::format_bytes(objects.iter().map(|object| object.size).sum())));
+        lines.push(format!("Velikost: {}", crate::model::format_bytes(totals.size)));
+        lines.push(format!("Řádků: asi {}", format_bytes_exact(totals.rows)));
+        if totals.modified.is_some() {
+            lines.push(format!("Změněno: {}", crate::model::format_modified(totals.modified.map(time))));
+        }
         let charset: Vec<String> = charset.into_iter().flatten().flatten().collect();
         lines.push(format!("Kódování: {}", charset.join(", ")));
         return Ok(lines.join("\n"));

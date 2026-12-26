@@ -134,8 +134,15 @@ fn database_menu(items: &[FileEntry], title: &str) -> gio::Menu {
     }
     let copy = [("Zálohovat do druhého panelu…", "win.copy", None), ("Kopírovat cestu jako text", "win.copy-path", Some("<Control><Shift>c"))];
     menu.append_section((!one).then_some(title), &section(&copy));
+    let mut about = Vec::new();
+    if items.iter().all(FileEntry::is_dir_like) {
+        about.push(("Zjistit velikost a počet řádků", "win.calc-size", None));
+    }
     if one {
-        menu.append_section(None, &section(&[("Vlastnosti…", "win.properties", None)]));
+        about.push(("Vlastnosti…", "win.properties", None));
+    }
+    if !about.is_empty() {
+        menu.append_section(None, &section(&about));
     }
     menu
 }

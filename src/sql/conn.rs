@@ -11,10 +11,12 @@ use mysql::prelude::Queryable;
 use mysql::{Conn, DriverError, Error, OptsBuilder, SslOpts};
 
 use crate::remote::askpass::PromptKind;
-use crate::remote::conn::PromptHandler;
+use crate::remote::conn::{PromptHandler, CANCELLED};
 use crate::remote::log;
 use crate::remote::servers::{Server, Tls};
 use crate::sodium::Secret;
+
+use super::Totals;
 
 /// The server gives up a statement for the panel or the viewer after this time.
 const BROWSE_LIMIT: Duration = Duration::from_secs(60);
@@ -43,6 +45,8 @@ pub struct Connection {
     pub is_mariadb: bool,
     password: Secret,
     idle: Mutex<Vec<Conn>>,
+    /// Databases whose contents have been read since connecting.
+    totals: Mutex<HashMap<String, Totals>>,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Connection>>> {
@@ -180,12 +184,16 @@ fn version_text(version: &str) -> (String, bool) {
 }
 
 impl Connection {
-    /// Connects (blocking; run in a worker thread). `handler` is asked for the password.
-    pub fn connect(server: Server, handler: PromptHandler) -> Result<Arc<Connection>, String> {
+    /// Connects (blocking; run in a worker thread). `handler` is asked for the password. Nobody
+    /// gets the connection when `cancel` is set meanwhile.
+    pub fn connect(server: Server, handler: PromptHandler, cancel: &AtomicBool) -> Result<Arc<Connection>, String> {
         server.validate()?;
         let label = server.label();
         log::log(&label, "CONNECT", &format!("databáze, šifrování: {}", server.tls.label()));
-        let result = Connection::log_in(server, handler);
+        let result = Connection::log_in(server, handler).and_then(|connection| match cancel.load(Ordering::Relaxed) {
+            true => Err(CANCELLED.to_owned()),
+            false => Ok(connection),
+        });
         match &result {
             Ok(connection) => {
                 let encryption = match connection.encryption {
@@ -205,14 +213,14 @@ impl Connection {
         let question = format!("Heslo uživatele {} k databázovému serveru {}:", server.user, server.display_name());
         let mut message = question.clone();
         for attempt in 1..=PASSWORD_ATTEMPTS {
-            let password = handler(PromptKind::Password, &message).ok_or("připojení zrušeno")?;
+            let password = handler(PromptKind::Password, &message).ok_or(CANCELLED)?;
             match first_session(&server, &password) {
                 Ok((mut session, encryption)) => {
                     let version = session.query_first::<String, _>("SELECT VERSION()").map_err(|error| describe(&error))?;
                     let (version, is_mariadb) = version_text(&version.unwrap_or_default());
                     prepare(&mut session, Some(BROWSE_LIMIT))?;
                     let idle = Mutex::new(vec![session]);
-                    return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle }));
+                    return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle, totals: Mutex::default() }));
                 }
                 Err(Error::MySqlError(error)) if error.code == ACCESS_DENIED && attempt < PASSWORD_ATTEMPTS => {
                     message = format!("Server přihlášení odmítl: {}\n\n{question}", error.message);
@@ -230,6 +238,14 @@ impl Connection {
 
     pub fn label(&self) -> String {
         self.server.label()
+    }
+
+    pub fn totals(&self, database: &str) -> Option<Totals> {
+        self.totals.lock().unwrap().get(database).copied()
+    }
+
+    pub fn set_totals(&self, database: &str, totals: Totals) {
+        self.totals.lock().unwrap().insert(database.to_owned(), totals);
     }
 
     pub fn password(&self) -> &Secret {

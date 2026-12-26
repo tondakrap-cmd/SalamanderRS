@@ -79,7 +79,7 @@ pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &Arc<Atom
         Source::Local(on_disk) | Source::Member { archive: on_disk, .. } => on_disk,
         Source::Table(place) => {
             let limit = document::Limit { rows: sql::SHOWN_ROWS, text: MAX_TEXT };
-            return match sql::read_table(place, limit) {
+            return match sql::read_table_text(place, limit) {
                 Ok(table) => Preview { content: Content::Text(table.text), status: table.status },
                 Err(error) => Preview::message(format!("Tabulku nelze zobrazit: {error}")),
             };

@@ -7,20 +7,45 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::document::{self, Document, Failure, Limit};
 use crate::model::format_bytes;
+use crate::pdf_view::PdfView;
 use crate::text::{self, Encoding};
 use crate::wait;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HEX_BYTES: usize = 64 * 1024;
+/// Rows of a spreadsheet.
+const MAX_ROWS: usize = 100_000;
+
+impl ViewerState {
+    /// The page is visible rather than the text.
+    fn visible_pdf(&self) -> Option<&PdfView> {
+        self.pdf.as_ref().filter(|_| !self.hex.get() && self.encoding.get().is_none())
+    }
+}
 
 struct Rendered {
     text: String,
     status: String,
 }
 
+struct Contents {
+    /// Size of the file.
+    size: u64,
+    /// Its beginning.
+    data: Vec<u8>,
+    /// What the file means, when it is a document.
+    document: Option<Result<Document, Failure>>,
+}
+
 struct ViewerState {
     data: Vec<u8>,
+    /// Shown instead of the data, unless the user wants these.
+    text: Option<document::Text>,
+    pdf: Option<PdfView>,
+    /// Why a document is shown only as data.
+    failure: Option<String>,
     hex: Cell<bool>,
     /// `None` recognizes it.
     encoding: Cell<Option<Encoding>>,
@@ -29,29 +54,31 @@ struct ViewerState {
 
 /// Reads the beginning of a regular file and its size (blocking; a file in the cloud may have
 /// to be downloaded first).
-fn read_file(path: &Path) -> Result<(u64, Vec<u8>), String> {
+fn read_file(path: &Path) -> Result<Contents, String> {
     let name = path.to_string_lossy();
     let metadata = fs::metadata(path).map_err(|error| format!("Nelze otevřít {name}: {error}"))?;
     if !metadata.is_file() {
         return Err(format!("Nelze prohlédnout {name}: není běžný soubor"));
     }
     let data = File::open(path).and_then(read_limited).map_err(|error| format!("Nelze přečíst {name}: {error}"))?;
-    Ok((metadata.len(), data))
+    let document = document::open(path, document::MAX_SIZE, Limit { rows: MAX_ROWS, text: MAX_BYTES });
+    Ok(Contents { size: metadata.len(), data, document })
 }
 
 /// Opens the internal viewer. Keys: Esc closes, Ctrl+F/F7 search, F3/Shift+F3 next/previous,
-/// H toggles text/hex, W toggles line wrapping, E/Shift+E goes through the encodings.
+/// H toggles text/hex, W toggles line wrapping, E/Shift+E goes through the encodings. For the
+/// keys of a PDF see [`PdfView::key`].
 pub fn open(parent: &gtk::ApplicationWindow, path: &Path) {
     let path = path.to_path_buf();
     let read_path = path.clone();
     let text = format!("Načítám {}…", wait::name(&path));
     wait::then(parent, text, move || read_file(&read_path), move |parent, result| match result {
-        Ok((file_size, data)) => show(parent, &path, file_size, data),
+        Ok(contents) => show(parent, &path, contents),
         Err(message) => show_error(parent, &message),
     });
 }
 
-fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<u8>) {
+fn show(parent: &gtk::ApplicationWindow, path: &Path, contents: Contents) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(false)
@@ -88,7 +115,9 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_vexpand(true);
     scrolled.set_child(Some(&text_view));
-    content.append(&scrolled);
+    let pages = gtk::Stack::new();
+    pages.add_child(&scrolled);
+    content.append(&pages);
 
     let status = gtk::Label::new(None);
     status.set_xalign(0.0);
@@ -103,11 +132,30 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
     content.append(&bottom);
     window.set_child(Some(&content));
 
+    let (mut text, mut pdf, mut failure) = (None, None, None);
+    match contents.document {
+        Some(Ok(Document::Pdf(document))) => pdf = Some(PdfView::new(document)),
+        Some(Ok(Document::Text(document))) => text = Some(document),
+        Some(Err(Failure::TooLarge)) => {
+            failure = Some(format!("Dokument má víc než {}.", format_bytes(document::MAX_SIZE)));
+        }
+        Some(Err(Failure::Unreadable(message))) => failure = Some(message),
+        None => {}
+    }
+    if text.as_ref().is_some_and(|text| text.wrap) {
+        text_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    }
+    if let Some(pdf) = &pdf {
+        pages.add_child(pdf.widget());
+    }
     let state = Rc::new(ViewerState {
-        data,
+        data: contents.data,
+        text,
+        pdf,
+        failure,
         hex: Cell::new(false),
         encoding: Cell::new(None),
-        file_size,
+        file_size: contents.size,
     });
 
     let render = {
@@ -115,18 +163,41 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
         let buffer = buffer.downgrade();
         let status = status.downgrade();
         let text_view = text_view.downgrade();
+        let pages = pages.downgrade();
+        let text_page = scrolled.downgrade();
         move || {
-            let (Some(buffer), Some(status), Some(text_view)) =
-                (buffer.upgrade(), status.upgrade(), text_view.upgrade())
+            let (Some(buffer), Some(status), Some(text_view), Some(pages), Some(text_page)) =
+                (buffer.upgrade(), status.upgrade(), text_view.upgrade(), pages.upgrade(), text_page.upgrade())
             else {
                 return;
             };
+            if let Some(pdf) = state.visible_pdf() {
+                buffer.set_text("");
+                pages.set_visible_child(pdf.widget());
+                pdf.focus();
+                status.set_text(&format!(
+                    "{} — {}   (PgUp/PgDn, ←/→ strany, +/- velikost, 0 na šířku, H hex, Esc zavřít)",
+                    pdf.status(),
+                    format_bytes(state.file_size)
+                ));
+                return;
+            }
+            if pages.visible_child().as_ref() != Some(text_page.upcast_ref()) {
+                pages.set_visible_child(&text_page);
+                text_view.grab_focus();
+            }
             let data = &state.data;
-            let rendered = if state.hex.get() {
-                hex_content(data)
-            } else {
-                render_content(data, state.encoding.get())
+            let mut rendered = match &state.text {
+                _ if state.hex.get() => hex_content(data),
+                Some(text) if state.encoding.get().is_none() => {
+                    let end = if text.truncated { ", jen začátek" } else { "" };
+                    Rendered { text: text.text.clone(), status: format!("{}{end}", text.status) }
+                }
+                _ => render_content(data, state.encoding.get()),
             };
+            if let Some(failure) = &state.failure {
+                rendered.status = format!("{failure} {}", rendered.status);
+            }
             buffer.set_text(&rendered.text);
             buffer.place_cursor(&buffer.start_iter());
             let wrap = match text_view.wrap_mode() {
@@ -141,6 +212,17 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
         }
     };
     let render = Rc::new(render);
+    if let Some(pdf) = &state.pdf {
+        // The view belongs to the state, which must not hold itself.
+        let (weak_state, render) = (Rc::downgrade(&state), Rc::downgrade(&render));
+        pdf.connect_changed(move || {
+            if weak_state.upgrade().is_some_and(|state| state.visible_pdf().is_some()) {
+                if let Some(render) = render.upgrade() {
+                    render();
+                }
+            }
+        });
+    }
 
     {
         let state = Rc::clone(&state);
@@ -158,7 +240,9 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
             let buffer = text_view.buffer();
             buffer.place_cursor(&buffer.iter_at_line(line).unwrap_or_else(|| buffer.start_iter()));
             text_view.scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.0);
-            text_view.grab_focus();
+            if state.visible_pdf().is_none() {
+                text_view.grab_focus();
+            }
         });
     }
 
@@ -238,7 +322,18 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
             let in_search = search_entry
                 .upgrade()
                 .is_some_and(|entry| entry.has_focus() || entry.focus_child().is_some());
+            let pdf = state.visible_pdf().filter(|_| !ctrl && !in_search);
+            if pdf.is_some_and(|pdf| pdf.key(key)) {
+                return glib::Propagation::Stop;
+            }
             match key {
+                // Pages are pictures, there is nothing to search or wrap.
+                Key::f | Key::F3 | Key::F7 | Key::w | Key::W if state.visible_pdf().is_some() => {
+                    if let Some(window) = weak_window.upgrade() {
+                        window.error_bell();
+                    }
+                    glib::Propagation::Stop
+                }
                 Key::Escape => {
                     if in_search {
                         if let (Some(revealer), Some(view)) =
@@ -296,7 +391,9 @@ fn show(parent: &gtk::ApplicationWindow, path: &Path, file_size: u64, data: Vec<
     // Text mode falls back to a hex dump by itself for binary data.
     render();
     window.present();
-    text_view.grab_focus();
+    if state.visible_pdf().is_none() {
+        text_view.grab_focus();
+    }
 }
 
 fn show_search(revealer: &glib::WeakRef<gtk::Revealer>, entry: &glib::WeakRef<gtk::SearchEntry>) {

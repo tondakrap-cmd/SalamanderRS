@@ -2,7 +2,7 @@
 name = "salamander-rs"
 version = "0.15.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 description = "Dual-pane file manager inspired by Open Salamander"
 authors = ["Salamander RS contributors"]
@@ -10,7 +10,10 @@ authors = ["Salamander RS contributors"]
 [features]
 default = ["gui"]
 # The GTK application; the Android library is built without it.
-gui = ["dep:gtk"]
+gui = [
+    "dep:gtk", "dep:craft-doc-binary", "dep:craft-docx", "dep:craft-pdf", "dep:craft-sheet", "dep:craft-wordmodel",
+    "dep:craft-xls", "dep:craft-xlsx",
+]
 
 [[bin]]
 name = "salamander-rs"
@@ -19,6 +22,15 @@ required-features = ["gui"]
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = true }
 async-channel = "2"
+# Readers of documents for the preview and the viewer. All of them and the patches below have to
+# be of the same revision.
+craft-doc-binary = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
+craft-docx = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", features = ["raster"], optional = true }
+craft-sheet = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
+craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", optional = true }
 chrono = "0.4"
 getrandom = "0.4"
 libc = "0.2"
@@ -60,12 +72,42 @@ windows-sys = { version = "0.61", features = [
 pkg-config = "0.3"
 
 [dev-dependencies]
+craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", features = ["test-support"] }
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f", features = ["test-support"] }
 russh = { version = "0.67", default-features = false, features = [
     "ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa",
 ] }
 tempfile = "3"
 smb2 = "0.45"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+# craft-pdf needs its own versions of these; patches of a dependency do not apply by themselves.
+[patch.crates-io]
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "7d2881ccccec46232f0585bac67b39adafba386f" }
+
+# Drawing a page takes long without optimization.
+[profile.dev.package.hayro]
+opt-level = 1
+
+[profile.dev.package.hayro-interpret]
+opt-level = 1
+
+[profile.dev.package.hayro-syntax]
+opt-level = 1
+
+[profile.dev.package.vello_common]
+opt-level = 1
+
+[profile.dev.package.vello_cpu]
+opt-level = 1
 
 [package.metadata.deb]
 extended-description = """\

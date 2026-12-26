@@ -151,8 +151,12 @@ impl PreviewPage {
             return;
         }
         // Large contents are not kept once they are not visible.
+        let wrap = match preview.content {
+            Content::Paragraphs(_) => gtk::WrapMode::WordChar,
+            _ => gtk::WrapMode::None,
+        };
         let (text, texture, message) = match preview.content {
-            Content::Text(text) => (text, None, String::new()),
+            Content::Text(text) | Content::Paragraphs(text) => (text, None, String::new()),
             Content::Image(texture) => (String::new(), Some(texture), String::new()),
             Content::Message(message) => (String::new(), None, message),
             Content::Tree(_) => unreachable!("shown above"),
@@ -164,6 +168,7 @@ impl PreviewPage {
         }
         self.message.set_text(&message);
         self.picture.set_paintable(texture.as_ref());
+        self.text.set_wrap_mode(wrap);
         self.set_text(&text);
         self.tree.clear();
         self.status.set_text(&preview.status);

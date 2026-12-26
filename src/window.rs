@@ -1453,8 +1453,10 @@ fn install_actions(
             .license(concat!(
                 "Salamander RS je svobodný software pod licencí GNU GPL verze 3 nebo novější, bez záruky:\n",
                 "https://www.gnu.org/licenses/gpl-3.0.html\n\n",
-                // The license wants to be in every copy of the program.
-                include_str!("../assets/licenses/rustyfiles.txt")
+                // The licenses want to be in every copy of the program.
+                include_str!("../assets/licenses/rustyfiles.txt"),
+                "\n",
+                include_str!("../assets/licenses/craft-libs.txt")
             ))
             .wrap_license(true)
             .build();
@@ -1506,7 +1508,8 @@ Archivy (zip, tar.gz/xz/zst/bz2, 7z, rar, iso, deb, …)
 
 Zobrazení a nástroje
   Ctrl+H skryté soubory, Ctrl+R obnovit, Ctrl+F3…F6 řadit jméno/přípona/čas/velikost
-  Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, strom složky a archivu
+  Ctrl+P náhled souboru pod kurzorem v druhém panelu: text, obrázek, PDF, Word, Excel,
+    strom složky a archivu
     Tab do náhledu a zpět (šipky posouvají), Esc v náhledu ho zavře
     Ve stromu: →/← rozbalit / sbalit, + - * rozbalit, sbalit, rozbalit vše, Enter otevřít v panelu,
     psaní písmen — hledání složky i ve sbalených větvích (↑/↓ další shoda, Esc konec),
@@ -1528,6 +1531,8 @@ Vzdálené servery (SSH/SFTP)
 Prohlížeč (F3)
   Ctrl+F / F7 hledat, F3 / Shift+F3 další / předchozí, H text/hex, W zalamování,
   E / Shift+E další / předchozí kódování, Esc zavřít
+  PDF: PgUp/PgDn a mezerník posouvat, ←/→ předchozí / další strana, Home/End první / poslední,
+    +/- (Ctrl+kolečko) velikost, 0 na šířku okna, H hex
 
 Porovnání souborů (Shift+F3)
   Alt+↓ / Alt+↑ nebo F3 / Shift+F3 — další / předchozí rozdíl, Esc zavřít";
@@ -3277,6 +3282,7 @@ mod tests {
         wait_for("archive again", || shown() == ["inside.txt"]);
 
         operations_from_the_tree();
+        crate::pdf_view::tests::pages_that_fail(|what, done| wait_for(what, done));
     }
 
     /// What operations started in the tree of the preview act on.

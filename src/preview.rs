@@ -5,13 +5,16 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use gtk::gdk;
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk::prelude::*;
 
 use crate::archive::{self, ExtractRequest};
+use crate::document::{self, Document, Failure};
 use crate::model::{format_bytes, EntryKind};
+use crate::pdf_view;
 use crate::sys;
 use crate::text;
 use crate::tree::{Tree, LONG_LIMIT, SHORT_LIMIT};
@@ -22,6 +25,13 @@ const MAX_HEX: usize = 16 * 1024;
 const MAX_LINE: usize = 2000;
 /// Larger files are not unpacked just because the cursor stands on them.
 const MAX_MEMBER: u64 = 20 * 1024 * 1024;
+/// Longer lines of paragraphs, which are wrapped.
+const MAX_PARAGRAPH: usize = 20_000;
+/// Larger documents take too long to read while the cursor only goes through the list.
+const MAX_DOCUMENT: u64 = 50 * 1024 * 1024;
+const MAX_ROWS: usize = 1000;
+/// Longer side of a page of a PDF, in pixels.
+const PAGE_SIDE: u32 = 1600;
 /// Longer side of the picture kept in memory.
 const MAX_SIDE: i32 = 2048;
 /// Pictures with more pixels would take too much memory while they are read. JPEG can be read
@@ -38,6 +48,8 @@ pub enum Source {
 
 pub enum Content {
     Text(String),
+    /// A text with long paragraphs, to be wrapped.
+    Paragraphs(String),
     /// A directory, also in an archive.
     Tree(Box<Tree>),
     Image(gdk::Texture),
@@ -58,7 +70,7 @@ impl Preview {
 }
 
 /// With `patient` a large directory is read for longer, because the user works with it.
-pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &AtomicBool) -> Preview {
+pub fn load(source: &Source, show_hidden: bool, patient: bool, cancel: &Arc<AtomicBool>) -> Preview {
     // An archive could have been moved to the cloud since the panel opened it.
     let (Source::Local(on_disk) | Source::Member { archive: on_disk, .. }) = source;
     // The listing in the panel may be old, so the attributes are read now, before any data.
@@ -89,7 +101,7 @@ fn large_member() -> Preview {
     Preview::message(format!("Soubor v archivu má víc než {limit}, proto se nerozbaluje sám.\nZobrazí ho F3."))
 }
 
-fn load_local(path: &Path, show_hidden: bool, patient: bool, cancel: &AtomicBool) -> Result<Preview, String> {
+fn load_local(path: &Path, show_hidden: bool, patient: bool, cancel: &Arc<AtomicBool>) -> Result<Preview, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_dir() {
         let limit = if patient { LONG_LIMIT } else { SHORT_LIMIT };
@@ -102,7 +114,7 @@ fn load_local(path: &Path, show_hidden: bool, patient: bool, cancel: &AtomicBool
     if archive::looks_like_archive(path) {
         return load_archive(path, Path::new(""), show_hidden);
     }
-    load_file(path)
+    load_file(path, cancel)
 }
 
 fn load_archive(archive: &Path, inner: &Path, show_hidden: bool) -> Result<Preview, String> {
@@ -120,7 +132,7 @@ fn load_archive(archive: &Path, inner: &Path, show_hidden: bool) -> Result<Previ
 }
 
 /// Unpacks the file into a temporary directory, which is removed at once.
-fn load_member(archive: &Path, inner: &Path, cancel: &AtomicBool) -> Result<Preview, String> {
+fn load_member(archive: &Path, inner: &Path, cancel: &Arc<AtomicBool>) -> Result<Preview, String> {
     let dest = archive::private_temp_dir()?;
     let items = [inner.to_path_buf()];
     let base = inner.parent().unwrap_or(Path::new(""));
@@ -136,13 +148,16 @@ fn load_member(archive: &Path, inner: &Path, cancel: &AtomicBool) -> Result<Prev
         None if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) => {
             Err("položka v archivu nenalezena".to_owned())
         }
-        None => load_file(&path),
+        None => load_file(&path, cancel),
     };
     let _ = fs::remove_dir_all(dest);
     preview
 }
 
-fn load_file(path: &Path) -> Result<Preview, String> {
+fn load_file(path: &Path, cancel: &Arc<AtomicBool>) -> Result<Preview, String> {
+    if let Some(preview) = load_document(path, cancel) {
+        return Ok(preview);
+    }
     if let Some(preview) = load_image(path) {
         return Ok(preview);
     }
@@ -158,13 +173,43 @@ fn load_file(path: &Path) -> Result<Preview, String> {
     let beginning = |limit: usize| format!(", prvních {} (víc zobrazí F3)", format_bytes(limit as u64));
     Ok(match text::decode(&data, truncated) {
         Some(decoded) => Preview {
-            content: Content::Text(shorten_lines(&decoded.text)),
+            content: Content::Text(shorten_lines(&decoded.text, MAX_LINE)),
             status: format!("Text, {}{}", decoded.encoding.name(), if truncated { beginning(MAX_TEXT) } else { String::new() }),
         },
         None => Preview {
             content: Content::Text(text::hex_dump(&data[..data.len().min(MAX_HEX)])),
             status: format!("Hexadecimální výpis{}", if data.len() > MAX_HEX { beginning(MAX_HEX) } else { String::new() }),
         },
+    })
+}
+
+/// The first page of a PDF, or the text of another document. `None` when the file is not one.
+fn load_document(path: &Path, cancel: &Arc<AtomicBool>) -> Option<Preview> {
+    let limit = document::Limit { rows: MAX_ROWS, text: MAX_TEXT };
+    Some(match document::open(path, MAX_DOCUMENT, limit)? {
+        Ok(Document::Pdf(pdf)) => {
+            let status = match pdf.pages().len() {
+                1 => "PDF, 1 strana".to_owned(),
+                count => format!("PDF, strana 1 z {count} (další zobrazí F3)"),
+            };
+            let content = match document::draw_page(&pdf, 0, f32::MAX, PAGE_SIDE, cancel) {
+                Ok(picture) => Content::Image(pdf_view::texture(picture)),
+                Err(message) => Content::Message(message),
+            };
+            Preview { content, status }
+        }
+        Ok(Document::Text(text)) => {
+            let status = format!("{}{}", text.status, if text.truncated { ", jen začátek (víc zobrazí F3)" } else { "" });
+            let content = match text.wrap {
+                true => Content::Paragraphs(shorten_lines(&text.text, MAX_PARAGRAPH)),
+                false => Content::Text(shorten_lines(&text.text, MAX_LINE)),
+            };
+            Preview { content, status }
+        }
+        Err(Failure::TooLarge) => {
+            Preview::message(format!("Dokument má víc než {}.\nZobrazí ho F3.", format_bytes(MAX_DOCUMENT)))
+        }
+        Err(Failure::Unreadable(message)) => Preview::message(format!("{message}\nJeho data ukáže hexadecimálně F3.")),
     })
 }
 
@@ -217,11 +262,11 @@ fn show_tree(tree: Tree) -> Preview {
     Preview { content, status }
 }
 
-fn shorten_lines(text: &str) -> String {
+fn shorten_lines(text: &str, limit: usize) -> String {
     let mut result = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let content = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
-        match content.char_indices().nth(MAX_LINE) {
+        match content.char_indices().nth(limit) {
             Some((end, _)) => {
                 result.push_str(&content[..end]);
                 result.push_str(" …");
@@ -239,12 +284,12 @@ mod tests {
     use crate::archive::PackFormat;
 
     fn load_path(path: &Path) -> Preview {
-        load(&Source::Local(path.to_path_buf()), false, false, &AtomicBool::new(false))
+        load(&Source::Local(path.to_path_buf()), false, false, &Arc::default())
     }
 
     fn text_of(preview: &Preview) -> &str {
         match &preview.content {
-            Content::Text(text) | Content::Message(text) => text,
+            Content::Text(text) | Content::Paragraphs(text) | Content::Message(text) => text,
             Content::Image(_) => panic!("a picture instead of a text"),
             Content::Tree(_) => panic!("a tree instead of a text"),
         }
@@ -284,10 +329,10 @@ mod tests {
         for ending in ["", "\n", "\r\n"] {
             for length in [MAX_LINE - 1, MAX_LINE] {
                 let text = format!("{}{ending}", "ž".repeat(length));
-                assert_eq!(shorten_lines(&text), text);
+                assert_eq!(shorten_lines(&text, MAX_LINE), text);
             }
             let text = format!("{}{ending}", "ž".repeat(MAX_LINE + 1));
-            assert_eq!(shorten_lines(&text), format!("{} …{ending}", "ž".repeat(MAX_LINE)));
+            assert_eq!(shorten_lines(&text, MAX_LINE), format!("{} …{ending}", "ž".repeat(MAX_LINE)));
         }
     }
 
@@ -307,7 +352,7 @@ mod tests {
             assert!(text_of(&load_path(path)).contains("jen v cloudu"), "{path:?}");
         }
         let source = Source::Member { archive: file, inner: "a".into(), is_dir: true, size: 0 };
-        assert!(text_of(&load(&source, false, false, &AtomicBool::new(false))).contains("jen v cloudu"));
+        assert!(text_of(&load(&source, false, false, &Arc::default())).contains("jen v cloudu"));
     }
 
     #[test]
@@ -316,7 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("a.tar");
         let large = "x".repeat(MAX_MEMBER as usize + 1);
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         // The size as the panel knows it.
         let member = || {
             let source = Source::Member { archive: archive.clone(), inner: "report.txt".into(), is_dir: false, size: 5 };
@@ -357,7 +402,7 @@ mod tests {
         fs::create_dir(&tree).unwrap();
         fs::write(tree.join("note.txt"), "obsah").unwrap();
         let archive = dir.path().join("a.zip");
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let result = archive::create(&archive, PackFormat::Zip, &[tree], &cancel, &mut |_| {});
         assert!(result.errors.is_empty(), "{:?}", result.errors);
 
@@ -395,5 +440,33 @@ mod tests {
         // A damaged one is shown as any other file.
         fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").unwrap();
         assert!(text_of(&load_path(&file)).starts_with("00000000  89 50"));
+    }
+
+    #[test]
+    fn documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.pdf");
+        for (pages, expected) in [(1, "PDF, 1 strana"), (3, "PDF, strana 1 z 3 (další zobrazí F3)")] {
+            fs::write(&file, document::tests::pdf(&vec![(200, 100); pages])).unwrap();
+            let preview = load_path(&file);
+            assert_eq!(preview.status, expected);
+            let Content::Image(texture) = preview.content else { panic!("not a picture") };
+            assert_eq!((texture.width(), texture.height()), (1600, 800));
+        }
+        fs::write(&file, "%PDF-1.7").unwrap();
+        assert!(text_of(&load_path(&file)).starts_with("Dokument je poškozený"));
+
+        let file = dir.path().join("a.docx");
+        fs::write(&file, craft_docx::write(&document::tests::word()).unwrap()).unwrap();
+        let preview = load_path(&file);
+        assert!(matches!(&preview.content, Content::Paragraphs(text) if text.starts_with("Žluťoučký kůň\n1. první")));
+        assert_eq!(preview.status, "Text dokumentu Word");
+
+        // Also in an archive.
+        let archive = dir.path().join("a.zip");
+        let cancel = Arc::default();
+        archive::create(&archive, PackFormat::Zip, &[file], &cancel, &mut |_| {});
+        let source = Source::Member { archive, inner: "a.docx".into(), is_dir: false, size: 5 };
+        assert!(text_of(&load(&source, false, false, &cancel)).starts_with("Žluťoučký"));
     }
 }

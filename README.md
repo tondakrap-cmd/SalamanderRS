@@ -110,6 +110,9 @@ GitHubu se neposílá nic než samotný dotaz na poslední vydání.
 **Náhled** (Ctrl+P) souboru pod kurzorem se zobrazí v místě druhého panelu a sleduje kurzor
 - text (UTF-8, UTF-16, Windows-1250 i ISO 8859-2), obrázky včetně správného otočení fotek, obsah
   archivu nebo složky, ostatní soubory hexadecimálně; formáty obrázků podle knihovny gdk-pixbuf
+- dokumenty do 50 MiB: první strana PDF, text Wordu (doc, docx, i s číslováním a tabulkami) a tabulky
+  Excelu (xls, xlsx, xlsb); obrázky, grafy a vzhled dokumentů Word a Excel se neukazují a dokument
+  s heslem nejde otevřít
 - ukazuje začátek souboru (256 KiB), celý ho zobrazí F3; funguje i uvnitř archivů, tam se samy
   rozbalují jen soubory do 20 MiB
 - u složky a archivu ukáže strom podsložek s velikostmi a pod ním soubory vybrané složky, jako kdysi
@@ -209,6 +212,9 @@ Zobrazí se přes Vzdálené → Log vzdálených operací.
 **Prohlížeč (F3)** — text/hex (H), zalamování (W), hledání (Ctrl+F, F3/Shift+F3), Esc zavře.
 Texty mimo UTF-8 pozná a zobrazí: UTF-16, Windows-1250 a ISO 8859-2. Když se u krátkého textu
 splete, jde kódování vybrat vpravo dole (E další, Shift+E předchozí).
+Dokumenty PDF, Word a Excel (do 256 MiB) zobrazí čitelně, H přepne na jejich data. V PDF posouvají
+PgUp/PgDn, ←/→ jde na předchozí a další stranu, Home/End na první a poslední, +/- nebo Ctrl+kolečko
+mění velikost a 0 ji vrátí na šířku okna; hledat v PDF zatím nejde.
 
 Úplný přehled kláves je v aplikaci pod F1.
 
@@ -324,7 +330,7 @@ Na Ubuntu 24.04+ (nebo ve WSL2 s WSLg):
 
 ```bash
 sudo apt install build-essential pkg-config libgtk-4-dev libarchive13t64 libsodium23 openssh-client
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust ≥ 1.85
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust ≥ 1.95
 cargo test
 cargo run -- ~/Dokumenty        # volitelně adresář pro levý panel
 ```
@@ -450,3 +456,7 @@ Porovnání řádků dvou souborů (`src/filediff.rs`) pochází z projektu
 [RustyFiles](https://github.com/gelenmedya/rustyfiles), © 2026 Özer Güzel, licence MIT; její text
 je v [assets/licenses/rustyfiles.txt](assets/licenses/rustyfiles.txt) a v okně *O aplikaci*.
 Odtud je i inspirace k několika dalším funkcím.
+
+Dokumenty PDF, Word a Excel čtou knihovny [craft-libs](https://github.com/storytold/craft-libs)
+(MIT nebo Apache 2.0) připnuté v `Cargo.toml` na jeden commit; licence jsou v
+[assets/licenses/craft-libs.txt](assets/licenses/craft-libs.txt) a v okně *O aplikaci*.

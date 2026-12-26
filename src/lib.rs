@@ -65,6 +65,8 @@ mod compare_ui;
 mod config;
 #[cfg(feature = "gui")]
 mod dialogs;
+#[cfg(feature = "gui")]
+mod document;
 #[cfg(any(feature = "gui", test))]
 mod duplicates;
 #[cfg(feature = "gui")]
@@ -77,6 +79,8 @@ mod find;
 mod holders;
 #[cfg(feature = "gui")]
 mod panel;
+#[cfg(feature = "gui")]
+mod pdf_view;
 #[cfg(feature = "gui")]
 mod places;
 #[cfg(feature = "gui")]
@@ -91,6 +95,8 @@ mod remote_ui;
 mod rename_ui;
 #[cfg(feature = "gui")]
 mod settings;
+#[cfg(feature = "gui")]
+mod sheet_format;
 #[cfg(feature = "gui")]
 mod sodium;
 #[cfg(feature = "gui")]

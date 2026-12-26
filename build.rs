@@ -2,6 +2,8 @@
 //!
 //! - `SALAMANDER_SODIUM_STATIC`: directory with `libsodium.a`, linked statically. Used by the
 //!   RPM for AlmaLinux, where libsodium has another soname or is not in the base repositories.
+//! - `SALAMANDER_OLD_GLIBC`: the object of `packaging/rpm/old-glibc.s`, linked to the RPM so that
+//!   it runs with the older glibc of AlmaLinux 9.
 //! - `SALAMANDER_ARCHIVE_STATIC`: directory with static `libarchive.a` and its dependencies,
 //!   used by the Android library (`android/build-native.sh`).
 //! - `SALAMANDER_WINDOWS_LIBS`: directory with import libraries of the Windows DLLs, set by
@@ -40,6 +42,12 @@ fn link_linux(gui: bool) {
     link_shared("libarchive", "archive", "libarchive.so.13");
     if !gui {
         return;
+    }
+    if let Some(object) = variable("SALAMANDER_OLD_GLIBC") {
+        println!("cargo:rerun-if-changed={object}");
+        for argument in [&object, "-Wl,--wrap=hypot", "-Wl,--wrap=hypotf"] {
+            println!("cargo:rustc-link-arg-bins={argument}");
+        }
     }
     match variable("SALAMANDER_SODIUM_STATIC") {
         Some(dir) => {

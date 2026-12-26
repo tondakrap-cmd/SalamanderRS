@@ -54,6 +54,9 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Sat Dec 26 2026 Salamander RS contributors - 0.16.0-1
+- PDF pages and text of Word and Excel documents in the preview and the viewer
+
 * Sat Dec 26 2026 Salamander RS contributors - 0.15.0-1
 - Undo of the last operation, restoring from the trash, operations in the background
 - Comparison of two files, search for duplicates, checksums, context menu, drag and drop

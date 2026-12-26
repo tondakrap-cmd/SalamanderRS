@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mysql::prelude::Queryable;
 use mysql::{Conn, DriverError, Error, OptsBuilder, SslOpts};
@@ -129,15 +129,18 @@ fn wait_for_server(server: &Server, cancel: &Cancel) -> Result<(), String> {
         result = TcpStream::connect_timeout(&address, CONNECT_LIMIT);
     }
     let stream = result.map_err(failed)?;
-    stream.set_read_timeout(Some(BROWSE_LIMIT)).map_err(failed)?;
-    let other = stream.try_clone().map_err(failed)?;
-    cancel.on_cancel(move || drop(other.shutdown(Shutdown::Both)));
-    let result = stream.peek(&mut [0]);
-    // The other handle would keep the connection open.
-    let _ = stream.shutdown(Shutdown::Both);
-    cancel.on_cancel(|| {});
-    result.map_err(failed)?;
-    check(cancel)
+    // On Windows nothing wakes a thread that waits in a blocking call, so it looks repeatedly.
+    stream.set_nonblocking(true).map_err(failed)?;
+    let started = Instant::now();
+    loop {
+        check(cancel)?;
+        match stream.peek(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && started.elapsed() < BROWSE_LIMIT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result.map(drop).map_err(failed),
+        }
+    }
 }
 
 fn check(cancel: &Cancel) -> Result<(), String> {

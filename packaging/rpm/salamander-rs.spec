@@ -54,6 +54,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Sat Dec 26 2026 Salamander RS contributors - 0.17.0-1
+- MariaDB and MySQL servers in the panels, read only, with a backup to SQL or CSV
+- Changed settings of a connected SSH server make a new connection
+
 * Sat Dec 26 2026 Salamander RS contributors - 0.16.0-1
 - PDF pages and text of Word and Excel documents in the preview and the viewer
 

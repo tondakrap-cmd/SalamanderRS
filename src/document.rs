@@ -291,16 +291,16 @@ fn readable(text: &str) -> String {
         .collect()
 }
 
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     readable(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ---- Tables ----
 
-struct CellText {
-    text: String,
+pub struct CellText {
+    pub text: String,
     /// Numbers are aligned to the right.
-    right: bool,
+    pub right: bool,
 }
 
 /// Cells of a row that show something, with their columns in ascending order.
@@ -343,6 +343,19 @@ fn write_table(rows: &[RowText], limit: usize, output: &mut String) -> bool {
         }
     }
     true
+}
+
+/// A table with underlined names of columns, and whether it was cut at the limit.
+pub fn table(names: Vec<String>, rows: Vec<Vec<CellText>>, limit: usize) -> (String, bool) {
+    let heading = names.into_iter().map(|text| CellText { text, right: false }).collect();
+    let rows: Vec<RowText> = std::iter::once(heading).chain(rows).map(|row: Vec<_>| row.into_iter().enumerate().collect()).collect();
+    let mut text = String::new();
+    let complete = write_table(&rows, limit, &mut text);
+    if let Some(end) = text.find('\n') {
+        let line: String = text[..end].chars().map(|ch| if ch == '│' { '┼' } else { '─' }).collect();
+        text.insert_str(end + 1, &(line + "\n"));
+    }
+    (text, !complete)
 }
 
 // ---- Excel ----

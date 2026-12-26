@@ -185,6 +185,22 @@ složka, tím větší plocha
   další přenosy sdílejí ověřené spojení (ControlMaster), heslo se nezadává znovu
 - neznámý klíč serveru je nutné výslovně potvrdit (zobrazí se otisk), změněný klíč ssh odmítne
 
+**Databáze MariaDB a MySQL** (Ctrl+K → *Nová databáze…*, potom i v Alt+F1 / Alt+F2), jen pro čtení
+- databáze jsou složky a tabulky soubory s velikostí a přibližným počtem řádků; Enter nebo F3
+  na tabulce i pohledu ukáže prvních 1000 řádků, náhled (Ctrl+P) také, Alt+Enter vlastnosti a sloupce
+- F5 do složky v druhém panelu databázi nebo vybrané tabulky zálohuje:
+  - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
+    procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí
+    `_0_`, tabulky, `_1_` až `_4_`, např. `mariadb --comments --default-character-set=utf8mb4 -u já -p firma < zakaznici.sql`
+  - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí
+- tabulky InnoDB jsou v záloze ze stejného okamžiku, jiná úložiště (MyISAM) za běhu databáze nemusí být
+- zálohu do SQL dělá `mariadb-dump` nebo `mysqldump`, který musí být na počítači (Ubuntu:
+  `mariadb-client`); program ho najde, nebo se cesta zadá v Nastavení → Databáze
+- stačí účet s právy `SELECT, SHOW VIEW, TRIGGER, EVENT`; procedury a funkce server takovému účtu
+  většinou neukáže, takže v záloze nebudou, což je napsáno v `_0_databaze.sql`
+- spojení se šifruje, když to server umí; jinak je v panelu *NEŠIFROVÁNO*. Totožnost serveru se
+  ověřuje jen při volbě *Vždy a ověřit certifikát serveru*
+
 **OneDrive a Google Drive** (*Vzdálené → Cloudové účty*, Ctrl+Shift+K)
 - složky v cloudu se otevřou v panelu jako `onedrive://účet/cesta` nebo `gdrive://účet/cesta`;
   F5/F6 kopíruje a přesouvá i přímo mezi dvěma účty, F3 zobrazí, F4 upraví kopii a každé uložení
@@ -447,6 +463,10 @@ s klíčem `~/srs-sshtest/client_ed25519` (bez nich se přeskočí). Stačí roz
 
 Testy síťových disků si samy spustí vlastní `smbd` (balíček `samba`) na volném místním portu;
 potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
+
+Testy databází spustí vlastní `mariadbd` (balíčky `mariadb-server-core` a `mariadb-client`), jinak
+se přeskočí. Jiný server, např. MySQL, se zkouší s proměnnou
+`SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm mažou databáze `sal_firma` a `sal_kopie`.
 
 ## Licence
 

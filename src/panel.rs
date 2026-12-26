@@ -24,6 +24,7 @@ use crate::model::{
 use crate::names::Typed;
 use crate::ops;
 use crate::portable::{self, OsStrExt};
+use crate::sql;
 use crate::sys::DiskSpace;
 use crate::treemap::{self, ArchiveTree, Counts, Listed, Node, Scanner};
 use crate::tree_ui::row_widget_at;
@@ -63,6 +64,8 @@ pub enum Location {
     Remote { id: String, path: PathBuf },
     /// Directory of an account of OneDrive or Google Drive.
     Cloud(Place),
+    /// A database server, its database or, only on the way, a table.
+    Sql(sql::Place),
 }
 
 impl Location {
@@ -75,6 +78,7 @@ impl Location {
             Location::Archive { archive, inner } => archive.join(inner),
             Location::Remote { id, path } => crate::remote::virtual_path(id, path),
             Location::Cloud(place) => PathBuf::from(place.text()),
+            Location::Sql(place) => place.path(),
         }
     }
 
@@ -82,6 +86,7 @@ impl Location {
     pub fn entry_text(&self) -> String {
         match self {
             Location::Remote { id, path } => crate::remote::pretty(id, path),
+            Location::Sql(place) => place.pretty(),
             other => other.display().to_string_lossy().into_owned(),
         }
     }
@@ -96,6 +101,7 @@ impl Location {
                 let path = drive::split(&place.path).0.to_owned();
                 Some(Place { path, ..place.clone() }.text().into())
             }
+            Location::Sql(place) => place.parent().map(|parent| parent.path()),
             other => other.display().parent().map(Path::to_path_buf),
         }
     }
@@ -109,7 +115,7 @@ impl Location {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(portable::root_dir),
             // Remote panels have no local directory; callers must check for them first.
-            Location::Remote { .. } | Location::Cloud(_) => portable::home_dir().unwrap_or_else(portable::root_dir),
+            Location::Remote { .. } | Location::Cloud(_) | Location::Sql(_) => portable::home_dir().unwrap_or_else(portable::root_dir),
         }
     }
 }
@@ -187,6 +193,7 @@ fn read_goal(goal: Goal, show_hidden: bool) -> Result<(Location, DirectoryListin
         Location::Cloud(place) => drive::global()
             .map_err(|error| io::Error::other(error.to_string()))
             .and_then(|drives| cloud_drives::read_directory(drives, place, show_hidden)),
+        Location::Sql(place) => sql::read_directory(place),
     };
     match listing {
         Ok(listing) => Ok((location, listing)),
@@ -226,7 +233,7 @@ impl WaitingCard {
         label.set_xalign(0.0);
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         label.set_max_width_chars(44);
-        let detail = gtk::Label::new(Some("Čekám na odpověď disku, sítě nebo cloudu"));
+        let detail = gtk::Label::new(Some("Čekám na odpověď disku, serveru nebo cloudu"));
         detail.set_xalign(0.0);
         detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
         detail.add_css_class("dim-label");
@@ -639,8 +646,9 @@ impl Panel {
             PERMISSIONS_TITLE,
             CellKind::Permissions,
             entry_sorter(|left, _, right, _| {
-                (left.attributes, left.mode & 0o7777)
-                    .cmp(&(right.attributes, right.mode & 0o7777))
+                // Longer numbers of rows are larger.
+                (left.attributes, left.mode & 0o7777, left.detail.len(), &left.detail)
+                    .cmp(&(right.attributes, right.mode & 0o7777, right.detail.len(), &right.detail))
                     .then_with(|| compare_name_entries(left, right))
             }),
         );
@@ -847,7 +855,7 @@ impl Panel {
     /// What a hot path leads to, also inside an archive. A directory on a server or in the cloud has none.
     pub fn hotpath_target(&self) -> Option<PathBuf> {
         let location = self.location();
-        (!matches!(location, Location::Remote { .. } | Location::Cloud(_))).then(|| location.display())
+        (!matches!(location, Location::Remote { .. } | Location::Cloud(_) | Location::Sql(_))).then(|| location.display())
     }
 
     pub fn location(&self) -> Location {
@@ -884,9 +892,22 @@ impl Panel {
         }
     }
 
+    /// The server or the database when the panel shows a database server.
+    pub fn sql(&self) -> Option<sql::Place> {
+        match &self.state.borrow().location {
+            Location::Sql(place) => Some(place.clone()),
+            _ => None,
+        }
+    }
+
+    /// Databases or tables selected in a panel with a database server.
+    pub fn sql_selection(&self) -> Vec<sql::Place> {
+        self.selected_or_cursor().iter().filter_map(|path| sql::Place::parse(path)).collect()
+    }
+
     /// The panel shows a server or the cloud, so its entries have no local paths.
     pub fn is_remote(&self) -> bool {
-        matches!(self.state.borrow().location, Location::Remote { .. } | Location::Cloud(_))
+        matches!(self.state.borrow().location, Location::Remote { .. } | Location::Cloud(_) | Location::Sql(_))
     }
 
     /// Absolute remote paths of the selected entries in a remote panel.
@@ -924,7 +945,8 @@ impl Panel {
             expanded.as_mut_os_string().push("\\");
         }
         // A full `sftp://` path is relative for std, but must not be joined to the location.
-        let is_remote = expanded.as_os_str().as_encoded_bytes().starts_with(crate::remote::SCHEME.as_bytes());
+        let has_scheme = |scheme: &str| expanded.as_os_str().as_encoded_bytes().starts_with(scheme.as_bytes());
+        let is_remote = has_scheme(crate::remote::SCHEME) || has_scheme(sql::SCHEME);
         if expanded.is_absolute() || is_remote || Place::parse_cloud(&expanded).is_some() {
             expanded
         } else {
@@ -1152,6 +1174,13 @@ impl Panel {
                 return;
             }
             Goal::At(Location::Cloud(place))
+        } else if candidate.to_string_lossy().starts_with(sql::SCHEME) {
+            let Some(place) = sql::Place::resolve(&candidate) else {
+                self.stop_loading();
+                self.show_message(&format!("Databázový server {typed} není připojen"));
+                return;
+            };
+            Goal::At(Location::Sql(place))
         } else if typed.starts_with(crate::remote::SCHEME) || self.remote().is_some() && !requested.is_absolute() {
             let remote = crate::remote::split_virtual(&candidate)
                 .filter(|(id, _)| crate::remote::conn::get(id).is_some())
@@ -2037,8 +2066,10 @@ impl Panel {
         self.path_entry.set_text(&location.entry_text());
         match &location {
             Location::Dir(real) => self.watch_directory(real),
-            Location::Archive { .. } | Location::Remote { .. } | Location::Cloud(_) => self.unwatch(),
+            Location::Archive { .. } | Location::Remote { .. } | Location::Cloud(_) | Location::Sql(_) => self.unwatch(),
         }
+        let title = if matches!(location, Location::Sql(_)) { "Řádků" } else { PERMISSIONS_TITLE };
+        self.columns.permissions.set_title(Some(title));
 
         let pending_path = {
             let mut state = self.state.borrow_mut();
@@ -2325,6 +2356,13 @@ fn scan_location(
                     })
                     .collect())
             }
+            Location::Sql(place) => {
+                let parts = dir.components().filter_map(|part| match part {
+                    std::path::Component::Normal(name) => sql::Place::parse(&place.path().join(name)),
+                    _ => None,
+                });
+                sql::read_sizes(&parts.last().unwrap_or_else(|| place.clone()))
+            }
             Location::Remote { id, .. } => {
                 let session = match &mut session {
                     Some(session) => session,
@@ -2353,7 +2391,7 @@ fn scan_location(
     let cloud_root = PathBuf::from("/");
     let start = match location {
         Location::Dir(dir) => dir,
-        Location::Cloud(_) => &cloud_root,
+        Location::Cloud(_) | Location::Sql(_) => &cloud_root,
         Location::Archive { inner, .. } => inner,
         Location::Remote { path, .. } => path,
     };

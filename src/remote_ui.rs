@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::remote::servers::{self, AuthMethod, Server};
+use crate::remote::servers::{self, AuthMethod, Protocol, Server, Tls};
 use crate::sodium::Secret;
 use crate::stored::StoredFile;
 use crate::vault;
@@ -30,7 +30,7 @@ pub(crate) fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) ->
     (window, content)
 }
 
-fn label(text: &str) -> gtk::Label {
+pub(crate) fn label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.set_wrap(true);
@@ -323,7 +323,14 @@ pub fn edit_server(
     done: impl FnOnce(EditedServer) + 'static,
 ) {
     let creating = server.host.is_empty();
-    let (window, content) = dialog(parent, if creating { "Nový server" } else { "Upravit server" }, 560);
+    let is_database = server.protocol == Protocol::MySql;
+    let title = match (is_database, creating) {
+        (false, true) => "Nový server",
+        (false, false) => "Upravit server",
+        (true, true) => "Nová databáze",
+        (true, false) => "Upravit databázi",
+    };
+    let (window, content) = dialog(parent, title, 560);
     let grid = gtk::Grid::new();
     grid.set_row_spacing(6);
     grid.set_column_spacing(8);
@@ -345,32 +352,40 @@ pub fn edit_server(
         entry
     };
     let name = entry(&server.name, "např. Produkční web");
-    let host = entry(&server.host, "adresa nebo jméno z ~/.ssh/config");
+    let host = entry(&server.host, if is_database { "adresa serveru MariaDB nebo MySQL" } else { "adresa nebo jméno z ~/.ssh/config" });
     let port = gtk::SpinButton::with_range(1.0, 65535.0, 1.0);
     port.set_value(f64::from(server.port));
     let user = entry(&server.user, "uživatel na serveru");
     let labels: Vec<&str> = AuthMethod::ALL.iter().map(|method| method.label()).collect();
     let auth = gtk::DropDown::from_strings(&labels);
     auth.set_selected(AuthMethod::ALL.iter().position(|method| *method == server.auth).unwrap_or(0) as u32);
+    let tls = gtk::DropDown::from_strings(&Tls::ALL.map(Tls::label));
+    tls.set_selected(Tls::ALL.iter().position(|tls| *tls == server.tls).unwrap_or(0) as u32);
     let identity_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let identity = entry(
         &server.identity.as_deref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-        "~/.ssh/id_ed25519 (nepovinné)",
+        if is_database { "soubor .pem, když ho nevydala veřejná autorita (nepovinné)" } else { "~/.ssh/id_ed25519 (nepovinné)" },
     );
     identity.set_hexpand(true);
     let browse = gtk::Button::with_label("…");
     identity_row.append(&identity);
     identity_row.append(&browse);
-    let dir = entry(&server.initial_dir, "domovský adresář");
+    let dir = entry(&server.initial_dir, if is_database { "všechny databáze" } else { "domovský adresář" });
     let options = entry(&server.options, "např. -o ProxyJump=bastion");
     add("_Název:", name.upcast_ref());
     add("_Server:", host.upcast_ref());
     add("_Port:", port.upcast_ref());
     add("_Uživatel:", user.upcast_ref());
-    add("_Ověření:", auth.upcast_ref());
-    add("_Klíč:", identity_row.upcast_ref());
-    add("_Adresář:", dir.upcast_ref());
-    add("_Volby SSH:", options.upcast_ref());
+    if is_database {
+        add("_Databáze:", dir.upcast_ref());
+        add("Ši_frování:", tls.upcast_ref());
+        add("_Certifikát CA:", identity_row.upcast_ref());
+    } else {
+        add("_Ověření:", auth.upcast_ref());
+        add("_Klíč:", identity_row.upcast_ref());
+        add("_Adresář:", dir.upcast_ref());
+        add("_Volby SSH:", options.upcast_ref());
+    }
     content.append(&grid);
 
     let save = gtk::CheckButton::with_mnemonic("Ukládat _heslo do šifrovaného trezoru");
@@ -397,10 +412,14 @@ pub fn edit_server(
         let password = password.clone();
         save.connect_toggled(move |check| password.set_sensitive(check.is_active()));
     }
-    content.append(&note(
+    content.append(&note(if is_database {
+        "Program z databáze jen čte. Přesto doporučujeme účet, který má v databázi jen práva ke čtení: \
+         SELECT, SHOW VIEW, TRIGGER a EVENT. Procedury a funkce takový účet většinou nevidí, \
+         takže v záloze nebudou."
+    } else {
         "Přihlášení klíčem a ssh-agent fungují automaticky, stejně jako nastavení z ~/.ssh/config. \
-         Při prvním připojení se zobrazí otisk klíče serveru k potvrzení.",
-    ));
+         Při prvním připojení se zobrazí otisk klíče serveru k potvrzení."
+    }));
     let status = note("");
     content.append(&status);
     let (buttons_row, cancel, confirm) = buttons(&window, "_Uložit");
@@ -411,8 +430,9 @@ pub fn edit_server(
         let window = window.clone();
         let identity = identity.clone();
         browse.connect_clicked(move |_| {
-            let chooser = gtk::FileDialog::builder().title("Soukromý klíč").modal(true).build();
-            if let Some(ssh) = crate::portable::home_dir().map(|home| home.join(".ssh")) {
+            let title = if is_database { "Certifikát autority" } else { "Soukromý klíč" };
+            let chooser = gtk::FileDialog::builder().title(title).modal(true).build();
+            if let Some(ssh) = crate::portable::home_dir().map(|home| home.join(".ssh")).filter(|_| !is_database) {
                 chooser.set_initial_folder(Some(&gtk::gio::File::for_path(ssh)));
             }
             let identity = identity.clone();
@@ -453,6 +473,7 @@ pub fn edit_server(
             initial_dir: dir.text().trim().to_owned(),
             options: options.text().trim().to_owned(),
             save_password: save.is_active(),
+            tls: Tls::ALL[tls.selected() as usize],
             ..server.clone()
         };
         if let Err(error) = edited.validate() {
@@ -490,7 +511,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         .transient_for(parent)
         .modal(true)
         .title("Vzdálené servery")
-        .default_width(620)
+        .default_width(720)
         .default_height(440)
         .build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -510,14 +531,15 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let connect = gtk::Button::with_mnemonic("_Připojit");
     connect.add_css_class("suggested-action");
-    let add = gtk::Button::with_mnemonic("_Nový…");
+    let add = gtk::Button::with_mnemonic("_Nový SSH…");
+    let add_database = gtk::Button::with_mnemonic("Nová _databáze…");
     let edit = gtk::Button::with_mnemonic("_Upravit…");
-    let duplicate = gtk::Button::with_mnemonic("_Duplikovat");
+    let duplicate = gtk::Button::with_mnemonic("Dup_likovat");
     let delete = gtk::Button::with_mnemonic("_Smazat");
     let close = gtk::Button::with_mnemonic("Za_vřít");
     close.set_hexpand(true);
     close.set_halign(gtk::Align::End);
-    for button in [&connect, &add, &edit, &duplicate, &delete, &close] {
+    for button in [&connect, &add, &add_database, &edit, &duplicate, &delete, &close] {
         row.append(button);
     }
     content.append(&row);
@@ -547,7 +569,10 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                 let texts = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 let title = gtk::Label::new(Some(&server.display_name()));
                 title.set_xalign(0.0);
-                let mut detail_text = format!("{} — {}", server.label(), server.auth.label());
+                let mut detail_text = match server.protocol {
+                    Protocol::MySql => format!("{} — databáze MariaDB / MySQL", server.label()),
+                    _ => format!("{} — {}", server.label(), server.auth.label()),
+                };
                 if (actions.has_password)(&server.id) {
                     detail_text.push_str(" — heslo v trezoru");
                 }
@@ -640,6 +665,13 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
     {
         let open_editor = Rc::clone(&open_editor);
         add.connect_clicked(move |_| open_editor(Server::new()));
+    }
+    {
+        let open_editor = Rc::clone(&open_editor);
+        add_database.connect_clicked(move |_| {
+            let protocol = Protocol::MySql;
+            open_editor(Server { protocol, port: protocol.port(), user: String::new(), ..Server::new() })
+        });
     }
     {
         let open_editor = Rc::clone(&open_editor);

@@ -755,6 +755,7 @@ pub fn change_server(job: &str, arguments: &[String]) -> String {
                     protocol: Protocol::parse(protocol),
                     share: share.trim().to_owned(),
                     domain: domain.trim().to_owned(),
+                    tls: new.tls,
                 })
             }
             ("remove", [id]) => servers.remove(id),

@@ -50,6 +50,8 @@ pub struct FileEntry {
     pub has_acl: bool,
     /// Windows attributes (read-only, hidden, …) of a local file; `None` elsewhere.
     pub attributes: Option<u32>,
+    /// Shown instead of permissions, e.g. the number of rows of a table in a database.
+    pub detail: String,
 }
 
 impl FileEntry {
@@ -77,6 +79,7 @@ impl FileEntry {
             target_is_dir: false,
             has_acl: false,
             attributes: None,
+            detail: String::new(),
         }
     }
 
@@ -106,6 +109,9 @@ impl FileEntry {
     pub fn mode_text(&self) -> String {
         if self.is_parent() {
             return String::new();
+        }
+        if !self.detail.is_empty() {
+            return self.detail.clone();
         }
         if let Some(attributes) = self.attributes {
             return sys::format_attributes(attributes);
@@ -225,6 +231,7 @@ pub fn entry_from_metadata(
         target_is_dir,
         has_acl: kind != EntryKind::Symlink && crate::xattr::has_extended_acl(&path),
         attributes: sys::attributes_of(metadata),
+        detail: String::new(),
         path,
     }
 }
@@ -360,6 +367,7 @@ pub fn read_archive_directory(archive: &Path, inner: &Path, show_hidden: bool) -
                 target_is_dir: false,
                 has_acl: false,
                 attributes: None,
+                detail: String::new(),
             })
         })
         .collect();

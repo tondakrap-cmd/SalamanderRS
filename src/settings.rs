@@ -85,6 +85,7 @@ pub fn open(parent: &gtk::ApplicationWindow) {
     for section in SECTIONS {
         stack.add_titled(&section_page(section), Some(section.id), section.title);
     }
+    stack.add_titled(&crate::sql_ui::settings_page(&window, parent), Some("databases"), "Databáze");
     let sidebar = gtk::StackSidebar::new();
     sidebar.set_stack(&stack);
     sidebar.set_size_request(150, -1);

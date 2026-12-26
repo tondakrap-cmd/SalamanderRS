@@ -356,7 +356,7 @@ pub struct TableColumn {
 pub struct TableValue {
     /// Without line breaks.
     pub shown: String,
-    /// As it is in the table, when it is shown differently.
+    /// As it is in the table, when it is shown differently, e.g. always when it is `cut`.
     pub raw: Option<String>,
     /// It is only the beginning of a long value.
     pub cut: bool,
@@ -369,6 +369,16 @@ impl TableValue {
             shown.push('…');
         }
         TableValue { raw: (shown != raw).then_some(raw), shown, cut }
+    }
+
+    /// Bytes it takes.
+    pub fn size(&self) -> usize {
+        self.shown.len() + self.raw.as_ref().map_or(0, String::len)
+    }
+
+    /// `whole` was read later; it is still the same value as far as this one goes.
+    pub fn is_beginning_of(&self, whole: &TableValue) -> bool {
+        if self.cut { whole.raw().starts_with(self.raw()) } else { whole.raw() == self.raw() }
     }
 
     pub fn raw(&self) -> &str {

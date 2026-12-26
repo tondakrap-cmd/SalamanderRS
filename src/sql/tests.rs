@@ -58,7 +58,11 @@ impl Database {
     fn start(encrypted: bool) -> Option<Database> {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
+        // A server that starts deletes temporary files of another one in the same directory.
+        let files = temp.path().join("tmp");
+        fs::create_dir(&files).unwrap();
         let mut install = Command::new("mariadb-install-db");
+        install.env("TMPDIR", &files);
         install.args(["--no-defaults", "--auth-root-authentication-method=normal", "--skip-test-db"]).arg(format!("--datadir={}", data.display()));
         let is_root = Command::new("id").arg("-u").output().is_ok_and(|output| output.stdout == b"0\n");
         if is_root {
@@ -73,6 +77,7 @@ impl Database {
         // The server would not read other letters here in UTF-8.
         fs::write(&init, "CREATE USER 'tester'@'%' IDENTIFIED BY 'first';\nGRANT ALL ON *.* TO 'tester'@'%' WITH GRANT OPTION;\n").unwrap();
         let mut command = Command::new("mariadbd");
+        command.env("TMPDIR", &files);
         command.args(["--no-defaults", "--bind-address=127.0.0.1", "--skip-name-resolve", "--character-set-server=utf8mb4"]);
         command.arg(format!("--port={port}")).arg(format!("--datadir={}", data.display()));
         command.arg(format!("--socket={}", temp.path().join("s").display())).arg(format!("--init-file={}", init.display()));
@@ -349,6 +354,8 @@ fn whole_values(database: &Database, root: &Place) {
         "CREATE TABLE sal_dlouhe.texty (a VARCHAR(20) COLLATE utf8mb4_czech_ci, d DATE, k VARBINARY(4), t TEXT, PRIMARY KEY(a, d, k)) CHARSET utf8mb4".to_owned(),
         format!("INSERT INTO sal_dlouhe.texty VALUES ('kůň\\'\\\\', '2024-01-31', x'00ff', '{long}'), ('kůň', '2024-01-31', x'00ff', REPEAT('y', 1500))"),
         "CREATE TABLE sal_dlouhe.bez_klice (t TEXT)".to_owned(),
+        "CREATE TABLE sal_dlouhe.mezery (t TEXT)".to_owned(),
+        format!("INSERT INTO sal_dlouhe.mezery VALUES {}", vec!["(REPEAT(' ', 1000))"; 50].join(", ")),
         format!("INSERT INTO sal_dlouhe.bez_klice VALUES ('{long}')"),
     ] {
         admin.query_drop(statement).unwrap();
@@ -377,8 +384,17 @@ fn whole_values(database: &Database, root: &Place) {
     let beginning: String = long.chars().take(1000).collect();
     assert!(without.is_read(0, &[0]));
     assert_eq!(value(&without, 0, 0), (beginning, true));
-    admin.query_drop("DELETE FROM sal_dlouhe.cisla WHERE kratke = 2").unwrap();
+    // Somebody changes the row and leaves its key: an old value does not get among new ones.
+    for change in ["kratke = 3", "kratke = NULL", "kratke = 2, t = REPEAT('z', 1500)", "t = 'z'", "t = NULL"] {
+        admin.query_drop(format!("UPDATE sal_dlouhe.cisla SET {change} WHERE b IS NOT NULL")).unwrap();
+        assert!(numbers.values(1, &[0, 1, 2, 3]).is_err(), "{change}");
+    }
+    admin.query_drop("DELETE FROM sal_dlouhe.cisla WHERE b IS NOT NULL").unwrap();
     assert!(numbers.values(1, &[1]).is_err());
+    // Values that look short take memory, too.
+    let place = root.join("sal_dlouhe").join("mezery");
+    let rows = |text| read_table(&place, document::Limit { rows: 100, text }).unwrap().table.rows.len();
+    assert_eq!((rows(10_000), rows(1_000_000)), (10, 50));
 }
 
 fn check(database: &Database) {
@@ -723,9 +739,10 @@ fn settings(database: &Database) {
 
     // Without a read-only session there is none, neither the first nor a later one.
     let off = through.connect(Tls::Off, None).unwrap();
+    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
     relay.set(Fault::ReadOnly);
     assert!(off.job_session().err().unwrap().contains("jen pro čtení"));
-    let number = off.browse(|session| Ok(session.connection_id())).unwrap();
+    assert_eq!(off.browse(|session| Ok(session.connection_id())).unwrap(), number);
     database.admin().query_drop(format!("KILL {number}")).unwrap();
     assert!(off.browse(|session| session.query_drop("SELECT 1")).unwrap_err().contains("jen pro čtení"));
     assert!(through.connect(Tls::Off, None).err().unwrap().contains("jen pro čtení"));
@@ -771,23 +788,47 @@ fn cancel(database: &Database, connection: &Connection, admin: &mut mysql::Conn)
     }
 }
 
-/// The server accepts the connection and says nothing.
+/// The server accepts the connection and says nothing, at once or only when the library connects.
+/// It keeps its end open.
 #[test]
 fn cancelling_disconnects_from_a_silent_server() {
-    use std::io::Read;
+    use std::io::{Read, Write};
+    for greets_first in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Database::server(listener.local_addr().unwrap().port(), "me");
+        let cancel = std::sync::Arc::new(Cancel::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let cancel = std::sync::Arc::clone(&cancel);
+            move || {
+                let handler = move |_, _: &str| greets_first.then(|| Secret::from_str("x"));
+                sender.send(Connection::connect(server, Box::new(handler), &cancel).map(drop))
+            }
+        });
+        let (mut client, _) = listener.accept().unwrap();
+        if greets_first {
+            client.write_all(b"x").unwrap();
+            client = listener.accept().unwrap().0;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+        // Only the library makes anybody wait.
+        let limit = Duration::from_secs(if greets_first { 15 } else { 3 });
+        assert_eq!(receiver.recv_timeout(limit).unwrap().unwrap_err(), crate::remote::conn::CANCELLED);
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // The library may still say goodbye.
+        client.read_to_end(&mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
+fn nobody_is_asked_for_a_password_to_a_server_that_hangs_up() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Database::server(listener.local_addr().unwrap().port(), "me");
-    let cancel = std::sync::Arc::new(Cancel::default());
-    let connecting = std::thread::spawn({
-        let cancel = std::sync::Arc::clone(&cancel);
-        move || Connection::connect(server, Box::new(|_, _| panic!("asked for a password")), &cancel)
-    });
-    let (mut client, _) = listener.accept().unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    cancel.cancel();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
-    assert_eq!(connecting.join().unwrap().err().unwrap(), crate::remote::conn::CANCELLED);
+    let closing = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    let error = Connection::connect(server, Box::new(|_, _| panic!("asked for a password")), &Cancel::default()).err().unwrap();
+    assert!(error.contains("spojení") && error != crate::remote::conn::CANCELLED, "{error}");
+    closing.join().unwrap();
 }
 
 /// Only the connection of the beginning is asked, and not after failures.

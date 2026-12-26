@@ -22,6 +22,8 @@ use super::Totals;
 /// The server gives up a statement for the panel or the viewer after this time.
 const BROWSE_LIMIT: Duration = Duration::from_secs(60);
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
+/// Nobody can end waiting of the library during a login, not even when the user has cancelled it.
+const LOGIN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 /// Sessions kept for further use.
 const MAX_IDLE: usize = 2;
 const PASSWORD_ATTEMPTS: usize = 3;
@@ -91,6 +93,7 @@ pub fn connected(id: &str) -> Result<Arc<Connection>, String> {
 pub fn describe(error: &Error) -> String {
     match error {
         Error::MySqlError(error) => format!("{} (chyba {})", error.message, error.code),
+        Error::IoError(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => "server neodpovídá".to_owned(),
         Error::IoError(error) => format!("spojení selhalo: {error}"),
         Error::TlsError(error) => format!("šifrování selhalo: {error}"),
         Error::DriverError(DriverError::ConnectTimeout) => "server neodpovídá".to_owned(),
@@ -135,6 +138,7 @@ fn wait_for_server(server: &Server, cancel: &Cancel) -> Result<(), String> {
     loop {
         check(cancel)?;
         match stream.peek(&mut [0]) {
+            Ok(0) => return Err("server hned zavřel spojení".to_owned()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock && started.elapsed() < BROWSE_LIMIT => {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -194,9 +198,9 @@ fn prepare(session: &mut Conn, limit: Option<Duration>) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens the first session and finds out whether it can be encrypted.
+/// Opens a session only for the login and finds out whether it can be encrypted.
 fn first_session(server: &Server, password: &Secret, cancel: &Cancel) -> Result<(Conn, Encryption), Error> {
-    let open = |encryption| open(server, password, encryption, BROWSE_LIMIT + CONNECT_LIMIT).map(|session| (session, encryption));
+    let open = |encryption| open(server, password, encryption, LOGIN_LIMIT).map(|session| (session, encryption));
     match server.tls {
         Tls::Off => open(Encryption::None),
         Tls::Verify => open(Encryption::Verified),
@@ -256,7 +260,8 @@ impl Connection {
                     check(cancel)?;
                     let (version, is_mariadb) = version_text(&version.unwrap_or_default());
                     prepare(&mut session, Some(BROWSE_LIMIT))?;
-                    let idle = Mutex::new(vec![session]);
+                    // It is not kept, because the server has little time to answer in it.
+                    let idle = Mutex::default();
                     return Ok(Arc::new(Connection { server, encryption, version, is_mariadb, password, idle, totals: Mutex::default(), readings: AtomicU64::new(0) }));
                 }
                 Err(Error::MySqlError(error)) if error.code == ACCESS_DENIED && attempt < PASSWORD_ATTEMPTS => {

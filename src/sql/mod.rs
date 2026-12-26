@@ -529,28 +529,36 @@ pub struct Shown {
 
 impl Shown {
     /// Values of these columns in a row as they are in the table; `None` for NULL. Values that
-    /// were not read whole are read now (blocking), unless there is no way to find the row.
+    /// were not read whole are read now (blocking), unless there is no way to find the row. It is
+    /// an error when the row is not the same any more.
     pub fn values(&self, row: usize, columns: &[usize]) -> Result<Vec<Option<document::TableValue>>, String> {
-        let copy = |value: &document::TableValue| document::TableValue::new(value.raw().to_owned(), value.cut);
-        let known = |column: &usize| self.table.rows[row].get(*column).and_then(Option::as_ref);
-        let mut values: Vec<_> = columns.iter().map(|column| known(column).map(copy)).collect();
-        let long: Vec<usize> = (0..columns.len()).filter(|index| values[*index].as_ref().is_some_and(|value| value.cut)).collect();
-        let (false, Some(condition), Some(database), Some(table)) = (long.is_empty(), &self.rows[row], &self.place.database, &self.place.table) else {
-            return Ok(values);
+        let known: Vec<Option<&document::TableValue>> =
+            columns.iter().map(|column| self.table.rows[row].get(*column).and_then(Option::as_ref)).collect();
+        let (false, Some(condition), Some(database), Some(table)) =
+            (self.is_read(row, columns), &self.rows[row], &self.place.database, &self.place.table)
+        else {
+            let copy = |value: &document::TableValue| document::TableValue::new(value.raw().to_owned(), value.cut);
+            return Ok(known.into_iter().map(|value| value.map(copy)).collect());
         };
         // Another connection may lead to another server.
         if !self.connection.is_current() {
             return Err("spojení se serverem mezitím skončilo; otevřete tabulku znovu".to_owned());
         }
-        let list: Vec<String> = long.iter().map(|index| expression(&self.columns[columns[*index]], Some(WHOLE))).collect();
+        // Also the values already known, so that all come from the same row at the same time.
+        let list: Vec<String> = columns.iter().map(|column| expression(&self.columns[*column], Some(WHOLE))).collect();
         let statement = format!("SELECT {} FROM {}.{} WHERE {condition} LIMIT 2", list.join(", "), quote(database), quote(table));
         let mut found: Vec<Vec<Option<Value>>> = self.connection.browse(|session| session.query_map(&statement, mysql::Row::unwrap_raw))?;
-        let (Some(row), true) = (found.pop(), found.is_empty()) else {
-            return Err("řádek mezitím někdo změnil nebo smazal".to_owned());
-        };
-        for (index, value) in long.into_iter().zip(row) {
-            let value = read_value(value.unwrap_or(Value::NULL), self.columns[columns[index]].kind, WHOLE);
-            values[index] = Some(value.ok_or("hodnotu mezitím někdo smazal, nebo je pro server moc dlouhá")?);
+        const CHANGED: &str = "řádek mezitím někdo změnil nebo smazal; otevřete tabulku znovu";
+        let (Some(values), true) = (found.pop(), found.is_empty()) else { return Err(CHANGED.to_owned()) };
+        let read = |(value, column): (Option<Value>, &usize)| read_value(value.unwrap_or(Value::NULL), self.columns[*column].kind, WHOLE);
+        let values: Vec<_> = values.into_iter().zip(columns).map(read).collect();
+        for (known, value) in known.into_iter().zip(&values) {
+            match (known, value) {
+                (None, None) => {}
+                (Some(known), Some(value)) if known.is_beginning_of(value) => {}
+                (Some(known), None) if known.cut => return Err("hodnotu mezitím někdo smazal, nebo je pro server moc dlouhá".to_owned()),
+                _ => return Err(CHANGED.to_owned()),
+            }
         }
         Ok(values)
     }
@@ -620,10 +628,11 @@ pub fn read_table(place: &Place, limit: document::Limit) -> Result<Shown, String
             }
             let key_values = values.split_off(columns.len().min(values.len()));
             let parts: Option<Vec<String>> = key.iter().zip(key_values).map(|(index, value)| same(&columns[*index], &value?)).collect();
-            conditions.push(parts.filter(|parts| !parts.is_empty()).map(|parts| parts.join(" AND ")));
+            let condition = parts.filter(|parts| !parts.is_empty()).map(|parts| parts.join(" AND "));
             let cells: Vec<_> =
                 values.into_iter().zip(&columns).map(|(value, column)| read_value(value.unwrap_or(Value::NULL), column.kind, CELL)).collect();
-            size += cells.iter().flatten().map(|value| value.shown.len()).sum::<usize>();
+            size += condition.as_ref().map_or(0, String::len) + cells.iter().flatten().map(document::TableValue::size).sum::<usize>();
+            conditions.push(condition);
             rows.push(cells);
         }
         Ok((columns, rows, conditions, more))

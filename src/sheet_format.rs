@@ -110,7 +110,7 @@ impl SheetNumber {
             return plain(self.value);
         };
         let value = if code.percent { self.value * 100.0 } else { self.value };
-        let mut number = format!("{:.*}", most.min(15), value.abs());
+        let mut number = rounded(value.abs(), most.min(15));
         while most > shown && number.ends_with('0') && number.len() - number.find('.').unwrap_or_default() > shown + 1 {
             number.pop();
         }
@@ -187,6 +187,26 @@ impl SheetNumber {
     }
 }
 
+/// A number that is not negative with this many decimal places. As Excel does it, the 15 digits
+/// it keeps are rounded, and a half goes up; `format!` would round it to an even digit.
+fn rounded(value: f64, decimals: usize) -> String {
+    let scientific = format!("{value:.14e}");
+    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: u64 = digits.replace('.', "").parse().unwrap_or_default();
+    // Digits after the last one that is shown.
+    let extra = 14 - exponent.parse::<i64>().unwrap_or_default() - decimals as i64;
+    let mut number = match u32::try_from(extra) {
+        Ok(extra) => 10u64.checked_pow(extra).map_or(0, |unit| (digits + unit / 2) / unit).to_string(),
+        Err(_) if digits == 0 => "0".to_owned(),
+        Err(_) => format!("{digits}{}", "0".repeat(extra.unsigned_abs() as usize)),
+    };
+    if decimals > 0 {
+        number = format!("{number:0>width$}", width = decimals + 1);
+        number.insert(number.len() - decimals, '.');
+    }
+    number
+}
+
 /// The number with at most 15 significant digits, as many as Excel keeps.
 fn plain(value: f64) -> String {
     let magnitude = value.abs();
@@ -237,6 +257,17 @@ mod tests {
             (5.0, "_-* #,##0.00_-", "5,00"),
             (-0.001, "0.00", "0,00"),
             (5.0, "[Magenta]0.00", "5,00"),
+            // Halves go away from zero, also those a binary number has a little less of.
+            (2.5, "0", "3"),
+            (-2.5, "0", "-3"),
+            (0.125, "0%", "13 %"),
+            (0.285, "0%", "29 %"),
+            (1.005, "0.00", "1,01"),
+            (999.995, "#,##0.00", "1\u{a0}000,00"),
+            (0.5, "0", "1"),
+            (0.05, "0", "0"),
+            (0.0, "0.00", "0,00"),
+            (1e17, "0.0", "100000000000000000,0"),
         ] {
             assert_eq!(show(value, format), expected, "{format}");
         }

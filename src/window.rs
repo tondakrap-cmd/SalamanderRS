@@ -3282,6 +3282,7 @@ mod tests {
         wait_for("archive again", || shown() == ["inside.txt"]);
 
         operations_from_the_tree();
+        crate::pdf_view::tests::pages_that_fail(|what, done| wait_for(what, done));
     }
 
     /// What operations started in the tree of the preview act on.

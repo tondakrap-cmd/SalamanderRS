@@ -142,10 +142,12 @@ pub fn page_size(pdf: &Pdf, page: usize) -> Option<(f32, f32)> {
     (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0).then_some((width, height))
 }
 
+pub const PAGE_FAILED: &str = "Stranu nelze zobrazit.";
+
 /// Draws a page. `scale` is in pixels per point and is reduced for pages that would be larger
 /// than `max_side`.
 pub fn draw_page(pdf: &Pdf, page: usize, scale: f32, max_side: u32, cancel: &Arc<AtomicBool>) -> Result<Picture, String> {
-    let failed = || "Stranu nelze zobrazit.".to_owned();
+    let failed = || PAGE_FAILED.to_owned();
     let (width, height) = page_size(pdf, page).ok_or_else(failed)?;
     let scale = scale.min(max_side.min(raster::MAX_SIDE) as f32 / width.max(height));
     let size = [width, height].map(|side| ((side * scale).round() as u32).clamp(1, raster::MAX_SIDE));
@@ -242,18 +244,20 @@ impl WordWriter<'_> {
                             self.truncated = true;
                             break;
                         }
-                        let cells: Vec<_> = row
-                            .cells
-                            .iter()
-                            .enumerate()
-                            .map(|(column, cell)| {
-                                let mut text = String::new();
-                                self.blocks(&cell.blocks, depth + 1, &mut text);
-                                (column, CellText { text: one_line(&text), right: false })
-                            })
-                            .filter(|(_, cell)| !cell.text.is_empty())
-                            .collect();
-                        size += cells.iter().map(|(_, cell)| cell.text.len()).sum::<usize>();
+                        let mut cells = Vec::new();
+                        for (column, cell) in row.cells.iter().enumerate() {
+                            if size >= self.limit {
+                                self.truncated = true;
+                                break;
+                            }
+                            let mut text = String::new();
+                            self.blocks(&cell.blocks, depth + 1, &mut text);
+                            let text = one_line(&text);
+                            if !text.is_empty() {
+                                size += text.len();
+                                cells.push((column, CellText { text, right: false }));
+                            }
+                        }
                         rows.push(cells);
                     }
                     self.truncated |= !write_table(&rows, self.limit, output);
@@ -361,27 +365,34 @@ impl SheetWriter {
         self.sheets.push((format!("List {name}{hidden}"), Vec::new()));
     }
 
-    /// False when there is no room for more.
+    /// False when there is no room for more. Cells are read only while there is some: many can
+    /// share one long text of the file.
     fn row(&mut self, index: u32, cells: impl Iterator<Item = (u32, Value, String)>, date_1904: bool) -> bool {
         if self.rows >= self.limit.rows || self.size >= self.limit.text {
             self.truncated = true;
             return false;
         }
-        let mut cells: Vec<_> = cells
-            .filter_map(|(column, value, format)| {
-                let cell = cell_text(&value, &format, date_1904);
-                (!cell.text.is_empty()).then_some((column, cell))
-            })
-            .collect();
-        // A damaged file can have them in any order, or some twice.
-        cells.sort_by_key(|(column, _)| *column);
-        cells.dedup_by_key(|(column, _)| *column);
-        if let Some((_, rows)) = self.sheets.last_mut().filter(|_| !cells.is_empty()) {
-            self.rows += 1;
-            self.size += cells.iter().map(|(_, cell)| cell.text.len() + 3).sum::<usize>();
-            rows.push((index, cells));
+        let mut shown = Vec::new();
+        for (column, value, format) in cells {
+            if self.size >= self.limit.text {
+                self.truncated = true;
+                break;
+            }
+            let mut cell = cell_text(&value, &format, date_1904);
+            if !cell.text.is_empty() {
+                self.truncated |= cut(&mut cell.text, self.limit.text - self.size);
+                self.size += cell.text.len() + 3;
+                shown.push((column, cell));
+            }
         }
-        true
+        // A damaged file can have them in any order, or some twice.
+        shown.sort_by_key(|(column, _)| *column);
+        shown.dedup_by_key(|(column, _)| *column);
+        if let Some((_, rows)) = self.sheets.last_mut().filter(|_| !shown.is_empty()) {
+            self.rows += 1;
+            rows.push((index, shown));
+        }
+        !self.truncated
     }
 
     /// `count` is the number of all sheets.
@@ -428,6 +439,16 @@ impl SheetWriter {
     }
 }
 
+/// The formula of a cell whose result the file does not have; nothing is calculated here.
+fn or_formula(value: Value, formula: Option<&str>) -> Value {
+    match (value, formula) {
+        // The text is in another cell that shares it.
+        (Value::Empty, Some("")) => Value::Text("(vzorec bez uloženého výsledku)".into()),
+        (Value::Empty, Some(formula)) => Value::Text(format!("={formula}").into()),
+        (value, _) => value,
+    }
+}
+
 fn cell_text(value: &Value, format: &str, date_1904: bool) -> CellText {
     let (text, right) = match value {
         Value::Empty => (String::new(), false),
@@ -468,7 +489,8 @@ fn read_xls(data: &[u8], mut writer: SheetWriter) -> Result<Text, String> {
             let index = row[0].0.row;
             let cells = row.iter().map(|(at, cell)| {
                 let format = cell.format.and_then(|format| workbook.formats.get(usize::from(format)));
-                (at.col, cell.value.clone(), format.map(|format| format.number_format.clone()).unwrap_or_default())
+                let value = or_formula(cell.value.clone(), cell.formula.as_ref().map(|formula| formula.text.as_str()));
+                (at.col, value, format.map(|format| format.number_format.clone()).unwrap_or_default())
             });
             if !writer.row(index, cells, workbook.date_1904) {
                 break;
@@ -499,7 +521,9 @@ fn read_xlsx(data: &[u8], mut writer: SheetWriter) -> Result<Text, String> {
                 if format.is_empty() && matches!(cell.value, craft_xlsx::CellValue::Date(_)) {
                     format = builtin_format(22).unwrap_or_default();
                 }
-                (cell.at.col, cell.value.resolve(&strings, workbook.date_1904), format.to_owned())
+                let value = cell.value.resolve(&strings, workbook.date_1904);
+                let value = or_formula(value, cell.formula.as_ref().map(|formula| formula.text.as_str()));
+                (cell.at.col, value, format.to_owned())
             });
             // An error is the only way to stop.
             if writer.row(row.index, cells, workbook.date_1904) { Ok(()) } else { Err(Error::TooLarge(String::new())) }
@@ -721,6 +745,32 @@ pub mod tests {
             let text = files.text("a.xlsx", &data, Limit { text, ..LIMIT });
             assert!(text.truncated && (9_990..=LIMIT.text).contains(&text.text.len()), "{}", text.text.len());
         }
+    }
+
+    /// Text that has no room is not even read; the cells can share one long string.
+    #[test]
+    fn wide_rows_are_read_only_to_the_limit() {
+        let mut read = 0;
+        let mut writer = SheetWriter { limit: LIMIT, rows: 0, size: 0, truncated: false, sheets: Vec::new() };
+        writer.sheet("a", Visibility::Visible);
+        let text: Arc<str> = "x".repeat(3000).into();
+        let cells = (0..128).inspect(|_| read += 1).map(|column| (column, Value::Text(text.clone()), String::new()));
+        assert!(!writer.row(0, cells, false));
+        assert!(read <= 5, "{read}");
+        assert!(writer.size <= LIMIT.text + 3, "{}", writer.size);
+        let text = writer.finish("Excel", 1);
+        assert!(text.truncated && text.text.contains("1 │ xxx") && text.text.len() <= LIMIT.text);
+    }
+
+    #[test]
+    fn formulas_without_results() {
+        let rows = r#"<row r="1"><c r="A1"><f>SUM(1,2)</f></c><c r="B1"><f>SUM(1,2)</f><v></v></c>
+            <c r="C1"><f>SUM(1,2)</f><v>3</v></c><c r="D1"><f>1-1</f><v>0</v></c>
+            <c r="E1"><f t="shared" si="0"/></c><c r="F1" t="str"><f>""</f><v></v></c></row>"#;
+        let data = craft_xlsx::testing::workbook(&[("a", rows)], &[]).unwrap();
+        let text = Files::new().text("a.xlsx", &data, LIMIT).text;
+        let line = text.lines().last().unwrap();
+        assert_eq!(line, "1 │ =SUM(1,2) │ =SUM(1,2) │ 3 │ 0 │ (vzorec bez uloženého výsledku)");
     }
 
     #[test]

@@ -31,9 +31,15 @@ enum Place {
     Same,
 }
 
+/// Draws a page at a scale in pixels per point, as [`document::draw_page`].
+type Draw = dyn Fn(&Pdf, usize, f32, &Arc<AtomicBool>) -> Result<Picture, String> + Send + Sync;
+
 struct State {
     root: gtk::ScrolledWindow,
     picture: gtk::Picture,
+    /// Why the page is not visible.
+    failure: gtk::Label,
+    draw_page: Arc<Draw>,
     pdf: Arc<Pdf>,
     page: Cell<usize>,
     /// 1 fits the width of the window.
@@ -59,17 +65,30 @@ pub struct PdfView(Rc<State>);
 
 impl PdfView {
     pub fn new(pdf: Pdf) -> PdfView {
+        PdfView::with_drawing(pdf, Arc::new(|pdf, page, scale, cancel| document::draw_page(pdf, page, scale, MAX_SIDE, cancel)))
+    }
+
+    fn with_drawing(pdf: Pdf, draw_page: Arc<Draw>) -> PdfView {
         let picture = gtk::Picture::new();
         picture.set_focusable(true);
         picture.set_halign(gtk::Align::Center);
         picture.set_valign(gtk::Align::Start);
+        let failure = gtk::Label::new(None);
+        failure.set_valign(gtk::Align::Start);
+        failure.set_margin_top(48);
+        failure.add_css_class("dim-label");
+        let page = gtk::Overlay::new();
+        page.set_child(Some(&picture));
+        page.add_overlay(&failure);
         let root = gtk::ScrolledWindow::new();
         // A bar that comes and goes would change the width again and again.
         root.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Always);
-        root.set_child(Some(&picture));
+        root.set_child(Some(&page));
         let state = Rc::new(State {
             root,
             picture,
+            failure,
+            draw_page,
             pdf: Arc::new(pdf),
             page: Cell::new(0),
             zoom: Cell::new(1.0),
@@ -121,7 +140,7 @@ impl PdfView {
         self.0.picture.grab_focus();
     }
 
-    /// Called when another page or size is shown.
+    /// Called when another page or size is shown, or the page cannot be.
     pub fn connect_changed(&self, changed: impl Fn() + 'static) {
         self.0.changed.replace(Some(Box::new(changed)));
     }
@@ -132,7 +151,11 @@ impl PdfView {
             zoom if (zoom - 1.0).abs() < 0.01 => String::new(),
             zoom => format!(", {:.0} % šířky", zoom * 100.0),
         };
-        format!("PDF, strana {} z {}{zoom}", state.page.get() + 1, state.pdf.pages().len())
+        let failure = match state.failure.text() {
+            text if text.is_empty() => String::new(),
+            text => format!(": {text}"),
+        };
+        format!("PDF, strana {} z {}{zoom}{failure}", state.page.get() + 1, state.pdf.pages().len())
     }
 
     /// Handles a key; false when it means nothing here.
@@ -205,6 +228,7 @@ impl State {
         }
         self.page.set(page);
         self.turning.set(true);
+        self.failure.set_text("");
         self.draw(place);
         self.notify();
     }
@@ -244,12 +268,20 @@ impl State {
         });
     }
 
-    fn show(&self, picture: Option<Picture>, size: (i32, i32), place: Place) {
+    fn show(&self, picture: Result<Picture, String>, size: (i32, i32), place: Place) {
         let adjustment = self.root.vadjustment();
         let position = adjustment.value() / adjustment.upper().max(1.0);
         self.turning.set(false);
         self.picture.set_size_request(size.0, size.1);
-        self.picture.set_paintable(picture.map(texture).as_ref());
+        let (picture, failure) = match picture {
+            Ok(picture) => (Some(texture(picture)), String::new()),
+            Err(failure) => (None, failure),
+        };
+        self.picture.set_paintable(picture.as_ref());
+        if self.failure.text() != failure {
+            self.failure.set_text(&failure);
+            self.notify();
+        }
         self.to_bottom.set(false);
         match place {
             Place::Top => adjustment.set_value(0.0),
@@ -275,15 +307,16 @@ async fn draw_later(weak: Weak<State>, width: i32, place: Place, cancel: Arc<Ato
         let size = (shown as i32, (shown * f64::from(page_height / page_width)).min(1e6) as i32);
         let scale = shown * f64::from(state.root.scale_factor()) / f64::from(page_width);
         let (sender, receiver) = async_channel::bounded(1);
-        let (pdf, cancel) = (Arc::clone(&state.pdf), Arc::clone(&cancel));
+        let (pdf, cancel, draw_page) = (Arc::clone(&state.pdf), Arc::clone(&cancel), Arc::clone(&state.draw_page));
         std::thread::spawn(move || {
-            let _ = sender.send_blocking(document::draw_page(&pdf, page, scale as f32, MAX_SIDE, &cancel));
+            let _ = sender.send_blocking(draw_page(&pdf, page, scale as f32, &cancel));
         });
         (receiver, size)
     }) else {
         return;
     };
-    let picture = receiver.recv().await.ok().and_then(Result::ok);
+    // Nothing comes when the drawing panicked.
+    let picture = receiver.recv().await.unwrap_or_else(|_| Err(document::PAGE_FAILED.to_owned()));
     if let Some(state) = weak.upgrade().filter(|_| is_needed()) {
         state.show(picture, size, place);
     }
@@ -295,4 +328,56 @@ pub fn texture(picture: Picture) -> gdk::Texture {
     // The page is opaque, so it does not matter that the colors are multiplied by alpha.
     let format = gdk::MemoryFormat::R8g8b8a8;
     gdk::MemoryTexture::new(picture.width as i32, picture.height as i32, format, &pixels, stride).upcast()
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Called from the only test with widgets, with a function that handles events until
+    /// something is true.
+    pub fn pages_that_fail(wait_for: impl Fn(&str, &dyn Fn() -> bool)) {
+        let pdf = craft_pdf::open(Arc::new(document::tests::pdf(&[(100, 100); 4])), None).unwrap();
+        // The second page fails, the third one panics, and a failure of the fourth one comes
+        // when it is let go.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (released, late) = (Mutex::new(released), Arc::new(AtomicBool::new(false)));
+        let is_late = Arc::clone(&late);
+        let view = PdfView::with_drawing(pdf, Arc::new(move |_, page, _, _| match page {
+            0 => Ok(Picture { width: 1, height: 1, pixels: vec![0; 4] }),
+            1 => Err("Chyba.".to_owned()),
+            2 => panic!("a page that cannot be drawn"),
+            _ => {
+                is_late.store(true, Ordering::Relaxed);
+                released.lock().unwrap().recv().unwrap();
+                Err("Pozdní chyba.".to_owned())
+            }
+        }));
+        let statuses = Rc::new(RefCell::new(Vec::new()));
+        let (seen, weak) = (Rc::clone(&statuses), Rc::downgrade(&view.0));
+        view.connect_changed(move || seen.borrow_mut().extend(weak.upgrade().map(|state| PdfView(state).status())));
+        let is_visible = || view.0.picture.paintable().is_some();
+
+        view.0.root.hadjustment().set_page_size(300.0);
+        wait_for("first page", &is_visible);
+        view.key(Key::Right);
+        assert_eq!(view.status(), "PDF, strana 2 z 4");
+        wait_for("failure", &|| view.status() == "PDF, strana 2 z 4: Chyba.");
+        assert!(!is_visible());
+        // The window with the status is told.
+        assert_eq!(statuses.borrow().last(), Some(&view.status()));
+        view.key(Key::Right);
+        wait_for("panic", &|| view.status() == "PDF, strana 3 z 4: Stranu nelze zobrazit.");
+
+        view.key(Key::Right);
+        wait_for("fourth page", &|| late.load(Ordering::Relaxed));
+        view.key(Key::Home);
+        wait_for("first page again", &is_visible);
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        wait_for("late failure", &|| start.elapsed() > Duration::from_millis(200));
+        assert!(is_visible());
+        assert_eq!(view.status(), "PDF, strana 1 z 4");
+    }
 }

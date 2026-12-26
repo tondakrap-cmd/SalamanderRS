@@ -173,11 +173,8 @@ fn vault_store(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, server:
 }
 
 fn vault_forget(server: &Server) -> Result<(), String> {
-    if let Some(mut vault) = Vault::load(&vault::default_path())? {
-        if vault.contains(&server.id) {
-            vault.remove(&server.id)?;
-            log::log(&server.label(), "VAULT", "uložené heslo smazáno");
-        }
+    if vault::forget(&vault::default_path(), &server.id)? {
+        log::log(&server.label(), "VAULT", "uložené heslo smazáno");
     }
     Ok(())
 }
@@ -288,6 +285,14 @@ impl Link {
         }
     }
 
+    /// Disconnects without waiting for the server; from now on nobody can use it.
+    fn forget(self) {
+        match self {
+            Link::Ssh(connection) => remote::conn::forget(&connection.server.id),
+            Link::Sql(connection) => drop(std::thread::spawn(move || connection.disconnect())),
+        }
+    }
+
     /// What to say about a new connection.
     fn announcement(&self) -> String {
         let label = self.server().label();
@@ -354,7 +359,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
             deleted: Box::new(|server| {
                 let _ = vault_forget(server);
                 if let Some(connection) = Link::get(&server.id) {
-                    std::thread::spawn(move || connection.disconnect());
+                    connection.forget();
                 }
             }),
             has_password: Box::new(vault_has),
@@ -573,7 +578,7 @@ fn confirm_interruption(
 fn disconnect(state: &Rc<WindowState>, id: &str) {
     let Some(connection) = Link::get(id) else { return };
     let label = connection.server().label();
-    std::thread::spawn(move || connection.disconnect());
+    connection.forget();
     for panel in [&state.left, &state.right] {
         panel.leave_server(id);
     }
@@ -677,7 +682,10 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
             return show_error(window, "Nelze sledovat změny upravovaného souboru");
         };
         let pending = Rc::new(std::cell::Cell::new(false));
+        // An editor may save by itself, so only the first failure in a row opens a window.
+        let failed = Rc::new(std::cell::Cell::new(false));
         let weak_state = Rc::downgrade(&state);
+        let weak_window = window.downgrade();
         let remote_dir = remote_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
         let local_path = local.clone();
         monitor.connect_changed(move |_, _, _, event| {
@@ -686,13 +694,17 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
             }
             // Editors save in bursts; upload once things settle.
             let pending = Rc::clone(&pending);
+            let failed = Rc::clone(&failed);
             let weak_state = weak_state.clone();
+            let weak_window = weak_window.clone();
             let connection = Arc::clone(&upload_connection);
             let local_path = local_path.clone();
             let remote_dir = remote_dir.clone();
             glib::timeout_add_local_once(Duration::from_millis(500), move || {
                 pending.set(false);
                 let (sender, receiver) = async_channel::bounded(1);
+                let connection = connection.current();
+                let (label, copy) = (connection.label(), local_path.clone());
                 std::thread::spawn(move || {
                     let result = transfer::upload(&connection, &[local_path], &remote_dir, true, &AtomicBool::new(false), &mut |_| {});
                     let _ = sender.send_blocking(result);
@@ -701,11 +713,21 @@ pub(super) fn remote_edit(window: &gtk::ApplicationWindow, state: &Rc<WindowStat
                     let (Ok(result), Some(state)) = (receiver.recv().await, weak_state.upgrade()) else { return };
                     match result.errors.first() {
                         None => {
+                            failed.set(false);
                             state.flash("Změny nahrány na server");
                             state.left.reload();
                             state.right.reload();
                         }
-                        Some(error) => state.flash(&format!("Nahrání na server selhalo: {}", error.error)),
+                        Some(error) => {
+                            state.flash(&format!("Nahrání na server selhalo: {}", error.error));
+                            if let Some(window) = weak_window.upgrade().filter(|_| !failed.replace(true)) {
+                                show_error(&window, &format!(
+                                    "Změny souboru {} se nenahrály na server {label}: {}\n\nUpravená kopie zůstala v {}, \
+                                     ale nejdéle do příštího spuštění programu. Uložte si ji jinam.",
+                                    wait::name(&copy), error.error, copy.to_string_lossy(),
+                                ));
+                            }
+                        }
                     }
                 });
             });

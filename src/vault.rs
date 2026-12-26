@@ -217,9 +217,32 @@ impl Vault {
     }
 }
 
+/// Removes what is stored under `id`; says whether there was anything.
+pub fn forget(path: &Path, id: &str) -> Result<bool, String> {
+    let Some(mut vault) = Vault::load(path)?.filter(|vault| vault.contains(id)) else { return Ok(false) };
+    vault.remove(id).map(|()| true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_tells_about_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("vault");
+        assert_eq!(forget(&path, "a"), Ok(false));
+        let (mut vault, key) = Vault::create_with(&path, &Secret::from_str("master password"), fast()).unwrap();
+        vault.set(&key, "a", &Secret::from_str("x")).unwrap();
+        // The vault cannot be written.
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(forget(&path, "a").is_err());
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        assert_eq!(forget(&path, "a"), Ok(true));
+        assert_eq!(forget(&path, "a"), Ok(false));
+        // A directory cannot be read.
+        assert!(forget(temp.path(), "a").is_err());
+    }
 
     fn fast() -> KdfParams {
         KdfParams {

@@ -31,8 +31,8 @@ pub struct Connection {
 #[derive(Default)]
 struct Sessions {
     open: Vec<Killer>,
-    /// How many times the connection was closed.
-    closings: u32,
+    /// Nobody may open another one, not even who has got the connection before.
+    closed: bool,
 }
 
 const CLOSED: &str = "server byl odpojen";
@@ -246,7 +246,7 @@ impl Connection {
         };
         remembered.connected.store(true, Ordering::Relaxed);
         log::log(&label, "CONNECTED", &format!("SFTP v{}, domov {}", sftp.version, super::path_text(&home)));
-        let sessions = Mutex::new(Sessions { open: vec![sftp.killer()], closings: 0 });
+        let sessions = Mutex::new(Sessions { open: vec![sftp.killer()], closed: false });
         let connection = Arc::new(Connection {
             server,
             home,
@@ -270,18 +270,23 @@ impl Connection {
         self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A separate SFTP session for a long transfer, multiplexed over the ControlMaster. A file
-    /// opened by F4 before the disconnect can still be uploaded where it came from.
-    pub fn session(&self) -> Result<Sftp, String> {
-        let closings = self.sessions().closings;
-        let session = spawn_sftp(&self.server, &self.control_path, &self.askpass)?;
-        self.track(session, closings)
+    /// This connection, or the current one when the user has connected to the same server again.
+    pub fn current(self: &Arc<Self>) -> Arc<Connection> {
+        get(&self.server.id).filter(|current| current.server.same_target(&self.server)).unwrap_or_else(|| Arc::clone(self))
     }
 
-    /// Notes a session, unless the connection was closed since there were so many `closings`.
-    fn track(&self, session: Sftp, closings: u32) -> Result<Sftp, String> {
+    /// A separate SFTP session for a long transfer, multiplexed over the ControlMaster.
+    pub fn session(&self) -> Result<Sftp, String> {
+        if self.sessions().closed {
+            return Err(CLOSED.to_owned());
+        }
+        self.track(spawn_sftp(&self.server, &self.control_path, &self.askpass)?)
+    }
+
+    /// Notes a session, unless the connection was closed while it was being opened.
+    fn track(&self, session: Sftp) -> Result<Sftp, String> {
         let mut sessions = self.sessions();
-        if sessions.closings != closings {
+        if sessions.closed {
             session.killer().kill();
             return Err(CLOSED.to_owned());
         }
@@ -294,7 +299,7 @@ impl Connection {
     /// connection of its own and would go on, e.g. delete what it has moved.
     fn interrupt(&self) {
         let mut sessions = self.sessions();
-        sessions.closings += 1;
+        sessions.closed = true;
         sessions.open.drain(..).for_each(|session| session.kill());
     }
 
@@ -303,9 +308,6 @@ impl Connection {
         let mut session = self.browse.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for attempt in 0..2 {
             if session.is_none() {
-                if self.sessions().closings > 0 {
-                    return Err(CLOSED.to_owned());
-                }
                 *session = Some(self.session()?);
             }
             match operation(session.as_mut().expect("session present")) {
@@ -405,7 +407,7 @@ pub mod tests {
 
     /// Registered like a real connection, but without ssh.
     pub fn registered(server: &Server, session: Option<Sftp>) -> Arc<Connection> {
-        let sessions = Mutex::new(Sessions { open: session.iter().map(Sftp::killer).collect(), closings: 0 });
+        let sessions = Mutex::new(Sessions { open: session.iter().map(Sftp::killer).collect(), closed: false });
         let connection = Arc::new(Connection {
             server: server.clone(),
             home: PathBuf::from("/"),
@@ -420,7 +422,7 @@ pub mod tests {
 
     /// As if `session` was opened by [`Connection::session`].
     pub fn with_session(connection: &Connection, session: Sftp) -> Sftp {
-        connection.track(session, 0).unwrap()
+        connection.track(session).unwrap()
     }
 
     /// The server does not answer to browsing until this is dropped.
@@ -440,7 +442,7 @@ pub mod tests {
         assert!(job.stat(Path::new("/")).is_err());
         assert_eq!(closed.browse(|sftp| sftp.stat(Path::new("/"))).err().unwrap(), CLOSED);
         // One that was only being opened.
-        assert_eq!(closed.track(late, 0).err().unwrap(), CLOSED);
+        assert_eq!(closed.track(late).err().unwrap(), CLOSED);
         assert!(other.stat(Path::new("/")).is_ok());
         kept.disconnect();
     }
@@ -467,15 +469,23 @@ pub mod tests {
         // Only the user may decide to interrupt what runs over it.
         assert!(is_old(&server));
 
-        // Nobody gets it from now on, however long its end takes.
+        // Nobody gets it from now on, however long its end takes, and who has got it before, e.g.
+        // a file opened by F4, does not connect again.
+        assert!(Arc::ptr_eq(&old.current(), &old));
         forget(&server.id);
         assert!(get(&server.id).is_none());
+        assert_eq!(old.session().err().unwrap(), CLOSED);
         // The old one does not take the new one with it.
         let new = registered(&moved, None);
         old.disconnect();
         assert!(get_for(&moved).is_some_and(|connection| Arc::ptr_eq(&connection, &new)));
+        // Nor does it go to another server.
+        assert!(Arc::ptr_eq(&old.current(), &old));
         new.disconnect();
         assert!(get(&server.id).is_none());
+        let again = registered(&Server { name: "jiné jméno".to_owned(), ..server }, None);
+        assert!(Arc::ptr_eq(&old.current(), &again));
+        again.disconnect();
     }
 
     #[test]

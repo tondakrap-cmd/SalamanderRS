@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::backup::{Format, Options};
 use super::*;
+use crate::remote::conn::Cancel;
 use crate::remote::servers::{Protocol, Tls};
 use crate::sodium::Secret;
 
@@ -110,7 +111,7 @@ impl Database {
     fn connect(&self, tls: Tls, identity: Option<&Path>) -> Result<Connected, String> {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, tls, identity: identity.map(Path::to_owned), ..self.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(false))
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default())
     }
 
     /// A session that can change data.
@@ -285,7 +286,7 @@ impl Account<'_> {
     fn connect(&self) -> Connected {
         let password = self.password.clone();
         let server = Server { id: Server::new().id, user: self.name.clone(), ..self.database.server.clone() };
-        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(false)).unwrap()
+        Connection::connect(server, Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default()).unwrap()
     }
 
     fn quoted(&self) -> String {
@@ -335,6 +336,51 @@ fn files(directory: &Path) -> BTreeMap<String, String> {
     entries.map(|entry| (entry.file_name().into_string().unwrap(), content(&entry.path()))).collect()
 }
 
+/// Long values are read whole by the key of their row, whatever it consists of.
+fn whole_values(database: &Database, root: &Place) {
+    let _created = Created::new(database, &["sal_dlouhe"]);
+    let mut admin = database.admin();
+    let long = "příliš  dlouhé\n".repeat(400);
+    let bytes = "00ff27".repeat(100);
+    for statement in [
+        "CREATE TABLE sal_dlouhe.cisla (id BIGINT UNSIGNED PRIMARY KEY, t MEDIUMTEXT, b BLOB, kratke INT)".to_owned(),
+        // They differ only in the digits a floating point number does not have.
+        format!("INSERT INTO sal_dlouhe.cisla VALUES (18446744073709551614, REPEAT('x', 1500), NULL, 1), (18446744073709551615, '{long}', x'{bytes}', 2)"),
+        "CREATE TABLE sal_dlouhe.texty (a VARCHAR(20) COLLATE utf8mb4_czech_ci, d DATE, k VARBINARY(4), t TEXT, PRIMARY KEY(a, d, k)) CHARSET utf8mb4".to_owned(),
+        format!("INSERT INTO sal_dlouhe.texty VALUES ('kůň\\'\\\\', '2024-01-31', x'00ff', '{long}'), ('kůň', '2024-01-31', x'00ff', REPEAT('y', 1500))"),
+        "CREATE TABLE sal_dlouhe.bez_klice (t TEXT)".to_owned(),
+        format!("INSERT INTO sal_dlouhe.bez_klice VALUES ('{long}')"),
+    ] {
+        admin.query_drop(statement).unwrap();
+    }
+    let read = |table: &str| read_table(&root.join("sal_dlouhe").join(table), document::Limit { rows: 100, text: 1_000_000 }).unwrap();
+    let value = |shown: &Shown, row: usize, column: usize| {
+        let value = shown.values(row, &[column]).unwrap().remove(0).unwrap();
+        (value.raw().to_owned(), value.cut)
+    };
+    let numbers = read("cisla");
+    let shown = numbers.table.rows[1][1].as_ref().unwrap();
+    assert!(shown.cut && shown.shown.ends_with('…') && !numbers.is_read(1, &[1]) && numbers.is_read(1, &[0, 3]));
+    assert_eq!(value(&numbers, 1, 1), (long.clone(), false));
+    assert_eq!(value(&numbers, 1, 2), (format!("0x{}", bytes.to_uppercase()), false));
+    assert_eq!(value(&numbers, 0, 1), ("x".repeat(1500), false));
+    let row = numbers.values(1, &[0, 1, 2, 3]).unwrap();
+    assert_eq!(row[1].as_ref().unwrap().raw(), long);
+    assert_eq!(row[3].as_ref().unwrap().raw(), "2");
+    assert!(numbers.values(0, &[2]).unwrap()[0].is_none());
+    let texts = read("texty");
+    let mut found = [value(&texts, 0, 3), value(&texts, 1, 3)];
+    found.sort();
+    assert_eq!(found, [(long.clone(), false), ("y".repeat(1500), false)]);
+    // Nothing tells which row it is.
+    let without = read("bez_klice");
+    let beginning: String = long.chars().take(1000).collect();
+    assert!(without.is_read(0, &[0]));
+    assert_eq!(value(&without, 0, 0), (beginning, true));
+    admin.query_drop("DELETE FROM sal_dlouhe.cisla WHERE kratke = 2").unwrap();
+    assert!(numbers.values(1, &[1]).is_err());
+}
+
 fn check(database: &Database) {
     let _created = Created::new(database, &["sal_firma", "sal_kopie", "sal1firma"]);
     database.fill();
@@ -354,11 +400,15 @@ fn check(database: &Database) {
     assert_eq!(names[5].1, VIEW);
     assert!(read_directory(&root.join("SAL_FIRMA_neni")).is_err());
     let limit = document::Limit { rows: 2, text: 100_000 };
-    let table = read_table(&firma.join("zakaznici"), limit).unwrap();
+    let shown = read_table(&firma.join("zakaznici"), limit).unwrap();
+    let table = &shown.table;
     assert!(table.status.contains("prvních 2 řádků, tabulka pokračuje") && table.rows.len() == 2, "{}", table.status);
     assert!(table.rows.iter().all(|row| row.len() == table.columns.len()));
-    let has = |text: &str| table.rows.iter().flatten().any(|value| value.as_deref() == Some(text));
+    let has = |text: &str| table.rows.iter().flatten().any(|value| value.as_ref().is_some_and(|value| value.shown == text));
     assert!(has("0x00FF10") && has("POINT(1 2)") && table.rows.iter().flatten().any(Option::is_none), "{:?}", table.rows);
+    // Line breaks are only shown as spaces.
+    assert_eq!(shown.values(0, &[2]).unwrap()[0].as_ref().unwrap().raw(), "první\nřádek; \"uvozovky\"");
+    whole_values(&database, &root);
     let text = read_table_text(&firma.join("zakaznici"), limit).unwrap().text;
     assert!(text.contains("Žluťoučký kůň") && text.contains("NULL"), "{text}");
     assert!(read_table_text(&firma.join("divná/tabulka%?.x"), limit).unwrap().text.contains('7'));
@@ -374,13 +424,16 @@ fn check(database: &Database) {
     // What is known about a database is shown also in the list of databases.
     let listed = || read_directory(&root).unwrap().entries.into_iter().find(|entry| entry.path == firma.path()).unwrap();
     assert!(listed().total.is_some());
-    connection.set_totals("sal_firma", Totals::default());
+    let slow = connection.begin_reading();
+    connection.set_totals("sal_firma", connection.begin_reading(), Totals::default());
+    // A reading that began earlier and ends later.
+    connection.set_totals("sal_firma", slow, Totals { size: 1, ..Totals::default() });
     assert_eq!(known_database(&firma).unwrap().total, Some(0));
-    let totals = count_database(&firma).unwrap();
+    let totals = count_database(&connection, &firma).unwrap();
     assert!(totals.size > 0 && totals.rows > 0);
     let entry = listed();
     assert_eq!((entry.total, entry.detail), (Some(totals.size), format!("~{}", format_bytes_exact(totals.rows))));
-    assert!(count_database(&root.join("sal_neni")).is_err() && known_database(&root.join("sal_neni")).is_none());
+    assert!(count_database(&connection, &root.join("sal_neni")).is_err() && known_database(&root.join("sal_neni")).is_none());
     // The server itself refuses changes.
     assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
 
@@ -620,6 +673,7 @@ fn check(database: &Database) {
         settings(database);
     }
     cancel(database, &connection, &mut admin);
+    count(database, &connection);
     connection.disconnect();
     assert!(read_directory(&root).is_err());
 }
@@ -684,9 +738,9 @@ fn settings(database: &Database) {
     assert!(conn::get_for(&verified).is_none() && conn::get(&off.server.id).is_none());
     let password = database.password.clone();
     let handler = move |_, _: &str| Some(Secret::from_str(&password));
-    assert!(Connection::connect(verified, Box::new(handler.clone()), &AtomicBool::new(false)).is_err());
+    assert!(Connection::connect(verified, Box::new(handler.clone()), &Cancel::default()).is_err());
     // The old one does not take the new one with it.
-    let new = Connection::connect(off.server.clone(), Box::new(handler), &AtomicBool::new(false)).unwrap();
+    let new = Connection::connect(off.server.clone(), Box::new(handler), &Cancel::default()).unwrap();
     off.disconnect();
     assert!(conn::get(&new.server.id).is_some());
     new.disconnect();
@@ -717,6 +771,63 @@ fn cancel(database: &Database, connection: &Connection, admin: &mut mysql::Conn)
     }
 }
 
+/// The server accepts the connection and says nothing.
+#[test]
+fn cancelling_disconnects_from_a_silent_server() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Database::server(listener.local_addr().unwrap().port(), "me");
+    let cancel = std::sync::Arc::new(Cancel::default());
+    let connecting = std::thread::spawn({
+        let cancel = std::sync::Arc::clone(&cancel);
+        move || Connection::connect(server, Box::new(|_, _| panic!("asked for a password")), &cancel)
+    });
+    let (mut client, _) = listener.accept().unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    cancel.cancel();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(connecting.join().unwrap().err().unwrap(), crate::remote::conn::CANCELLED);
+}
+
+/// Only the connection of the beginning is asked, and not after failures.
+fn count(database: &Database, connection: &Connected) {
+    let root = Place::root(&connection.server.id);
+    let missing: Vec<Place> = (0..5).map(|number| root.join(&format!("sal_neni{number}"))).collect();
+    let mut results = Vec::new();
+    count_databases(connection, missing, |_, result| {
+        results.push(result);
+        true
+    });
+    assert!(results.len() == 3 && results.iter().all(Result::is_err), "{results:?}");
+
+    let places = vec![root.join("sal_firma"), root.join("sal_kopie")];
+    let (mut found, mut new) = (0, None);
+    count_databases(connection, places.clone(), |_, result| {
+        result.unwrap();
+        found += 1;
+        let password = database.password.clone();
+        new = Some(Connection::connect(connection.server.clone(), Box::new(move |_, _| Some(Secret::from_str(&password))), &Cancel::default()).unwrap());
+        true
+    });
+    let new = new.unwrap();
+    assert!(found == 1 && !connection.is_current() && places.iter().all(|place| new.totals(place.name()).is_none()));
+    count_databases(connection, places, |_, _| panic!("the old connection was used"));
+    new.disconnect();
+}
+
+#[test]
+fn copied_row_is_for_a_spreadsheet() {
+    let value = |text: &str| Some(document::TableValue::new(text.to_owned(), false));
+    let column = |kind: ColumnKind, declared: &str| Column { name: "a".into(), kind, declared: declared.into(), key: false };
+    let (text, number) = (column(ColumnKind::Text, "text"), column(ColumnKind::Integer, "int"));
+    let row = |columns: &[&Column], values: &[Option<document::TableValue>]| row_text(&columns.iter().map(|column| (*column).clone()).collect::<Vec<_>>(), values);
+    assert_eq!(row(&[&text, &text, &text, &text], &[value("a  b"), None, value("dva\nřádky \"x\""), value("\"")]), "a  b\t\t\"dva\nřádky \"\"x\"\"\"\t\"\"\"\"");
+    assert_eq!(row(&[&text, &text, &number, &text], &[value("=1+1"), value("-1+1"), value("-5"), value("-5")]), "'=1+1\t'-1+1\t-5\t-5");
+    // Nothing is known about columns of some tables of the server.
+    assert_eq!(row(&[&column(ColumnKind::Other, "")], &[value("=1+1")]), "'=1+1");
+}
+
 #[test]
 fn mariadb_without_encryption() {
     let Some(database) = Database::start(false) else { return };
@@ -732,12 +843,17 @@ fn mariadb_without_encryption() {
     let result = Connection::connect(server, Box::new(move |_, _| {
         *count.lock().unwrap() += 1;
         Some(Secret::from_str("wrong"))
-    }), &AtomicBool::new(false));
+    }), &Cancel::default());
     assert!(result.err().unwrap().contains("1045"));
     assert_eq!(*asked.lock().unwrap(), 3);
     // Cancelled while the server was answering.
     let password = database.password.clone();
-    let result = Connection::connect(database.server.clone(), Box::new(move |_, _| Some(Secret::from_str(&password))), &AtomicBool::new(true));
+    let cancel = std::sync::Arc::new(Cancel::default());
+    let cancelling = std::sync::Arc::clone(&cancel);
+    let result = Connection::connect(database.server.clone(), Box::new(move |_, _| {
+        cancelling.cancel();
+        Some(Secret::from_str(&password))
+    }), &cancel);
     assert_eq!(result.err().unwrap(), crate::remote::conn::CANCELLED);
     assert!(conn::get(&database.server.id).is_none());
 }

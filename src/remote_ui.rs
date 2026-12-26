@@ -12,7 +12,7 @@ use crate::names::Typed;
 use crate::remote::servers::{self, AuthMethod, Protocol, Server, Tls};
 use crate::sodium::Secret;
 use crate::stored::StoredFile;
-use crate::vault;
+use crate::vault::{self, Vault};
 
 pub(crate) fn dialog(parent: &impl IsA<gtk::Window>, title: &str, width: i32) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
@@ -550,19 +550,20 @@ pub struct ManagerActions {
     pub saved: Box<dyn Fn(&Server, Option<Secret>)>,
     pub forget_password: Box<dyn Fn(&Server) -> Result<(), String>>,
     pub deleted: Box<dyn Fn(&Server)>,
-    pub has_password: Box<dyn Fn(&str) -> bool>,
+    pub vault: Box<dyn Fn() -> Option<Vault>>,
 }
 
-/// Every word of the filter is in the name, the address or the kind of the server.
+/// Every word of the filter is in the name or the address of the server; `ssh` and `sql` mean its
+/// kind.
 fn passes(server: &Server, filter: &str) -> bool {
-    let kind = match server.protocol {
-        Protocol::MySql => "sql databáze mariadb mysql",
-        _ => "ssh sftp",
-    };
-    let text = format!("{}\n{}\n{kind}", server.display_name(), server.label()).to_lowercase();
-    filter.split_whitespace().all(|word| {
-        let word = Typed::new(word);
-        word.seen(&text).contains(&word.text)
+    let text = format!("{}\n{}", server.display_name(), server.label()).to_lowercase();
+    filter.split_whitespace().all(|word| match word.to_lowercase().as_str() {
+        "sql" => server.protocol == Protocol::MySql,
+        "ssh" => server.protocol != Protocol::MySql,
+        _ => {
+            let word = Typed::new(word);
+            word.seen(&text).contains(&word.text)
+        }
     })
 }
 
@@ -680,6 +681,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                 filter.set_text("");
             }
             list.remove_all();
+            let vault = (actions.vault)();
             let mut selected_row = None;
             for server in servers.borrow().iter().filter(shown) {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -694,7 +696,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
                     Protocol::MySql => format!("{} — databáze MariaDB / MySQL", server.label()),
                     _ => format!("{} — {}", server.label(), server.auth.label()),
                 };
-                if (actions.has_password)(&server.id) {
+                if vault.as_ref().is_some_and(|vault| vault.contains(&server.id)) {
                     detail_text.push_str(" — heslo v trezoru");
                 }
                 let detail = gtk::Label::new(Some(&detail_text));
@@ -749,7 +751,7 @@ pub fn server_manager(parent: &gtk::ApplicationWindow, actions: ManagerActions) 
         let actions = Rc::clone(&actions);
         Rc::new(move |server: Server| {
             let Some(window) = window.upgrade() else { return };
-            let has_password = (actions.has_password)(&server.id);
+            let has_password = (actions.vault)().is_some_and(|vault| vault.contains(&server.id));
             let servers = Rc::clone(&servers);
             let refresh = Rc::clone(&refresh);
             let (save, report) = (Rc::clone(&save), Rc::clone(&report));
@@ -887,6 +889,16 @@ mod tests {
         assert_eq!(found("ucetni sql"), (false, true));
         assert_eq!(found("ucetni ssh"), (false, false));
         assert_eq!(found("me@nas"), (true, false));
+
+        // The kind is not looked for in names and addresses.
+        let ssh = Server { host: "sql-backup.example".to_owned(), ..ssh };
+        let database = Server { host: "ssh.example".to_owned(), ..database };
+        let found = |filter: &str| (passes(&ssh, filter), passes(&database, filter));
+        assert_eq!(found("sql"), (false, true));
+        assert_eq!(found("ssh"), (true, false));
+        assert_eq!(found("ssh sql-"), (true, false));
+        assert_eq!(found("sql ssh.ex"), (false, true));
+        assert_eq!(found("sql zalohy"), (false, false));
     }
 
     #[test]

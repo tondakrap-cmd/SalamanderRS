@@ -30,9 +30,18 @@ pub const VIEW: &str = "pohled";
 /// Rows of a table in the viewer and in the preview.
 pub const SHOWN_ROWS: usize = 1000;
 
-/// Characters of a cell and bytes of a binary cell that are shown.
-const CELL_CHARS: usize = 1000;
-const CELL_BYTES: usize = 32;
+/// How much of a value is read.
+#[derive(Clone, Copy)]
+struct Cut {
+    chars: usize,
+    /// Of a binary value.
+    bytes: usize,
+}
+
+/// In the list of rows.
+const CELL: Cut = Cut { chars: 1000, bytes: 32 };
+/// When the user wants the whole value. Old servers send nothing over 1 MiB.
+const WHOLE: Cut = Cut { chars: 250_000, bytes: 250_000 };
 
 /// The server, a database or a table.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -287,9 +296,10 @@ fn list(place: &Place) -> Result<(Connected, Vec<FileEntry>), String> {
             names.into_iter().map(|name| database_entry(&connection, place.join(&name))).collect()
         }
         Some(database) => {
+            let reading = connection.begin_reading();
             let objects = connection.browse(|session| objects(session, database))?;
             let objects = objects.ok_or_else(|| format!("databáze „{database}“ neexistuje"))?;
-            connection.set_totals(database, Totals::of(&objects));
+            connection.set_totals(database, reading, Totals::of(&objects));
             let entry = |object: Object| FileEntry {
                 modified: object.modified.map(time),
                 detail: object.detail(),
@@ -323,13 +333,32 @@ pub fn known_database(place: &Place) -> Option<FileEntry> {
     Some(database_entry(&connection, place.clone()))
 }
 
+/// After so many failures in a row nobody asks the server any more.
+const MAX_FAILED: usize = 3;
+
+/// Finds out the totals of databases of the connection one by one and gives them to `found`,
+/// until it returns `false`, there are too many failures or the connection is not current any more.
+pub fn count_databases(connection: &Connection, places: Vec<Place>, mut found: impl FnMut(Place, Result<Totals, String>) -> bool) {
+    let mut failed = 0;
+    for place in places {
+        if !connection.is_current() {
+            return;
+        }
+        let result = count_database(connection, &place);
+        failed = if result.is_err() { failed + 1 } else { 0 };
+        if !connection.is_current() || !found(place, result) || failed == MAX_FAILED {
+            return;
+        }
+    }
+}
+
 /// Finds out the totals of a database, also for the next listings.
-pub fn count_database(place: &Place) -> Result<Totals, String> {
+fn count_database(connection: &Connection, place: &Place) -> Result<Totals, String> {
     let database = place.database.as_ref().ok_or("není to databáze")?;
-    let connection = conn::connected(&place.id)?;
+    let reading = connection.begin_reading();
     let objects = connection.browse(|session| objects(session, database))?;
     let totals = Totals::of(&objects.ok_or("databáze už neexistuje")?);
-    connection.set_totals(database, totals);
+    connection.set_totals(database, reading, totals);
     Ok(totals)
 }
 
@@ -399,6 +428,8 @@ pub struct Column {
     pub kind: ColumnKind,
     /// As the server writes it, e.g. `varchar(80)`.
     pub declared: String,
+    /// It is a part of the key that tells rows apart.
+    pub key: bool,
 }
 
 fn column_kind(data_type: &str) -> ColumnKind {
@@ -416,45 +447,139 @@ fn column_kind(data_type: &str) -> ColumnKind {
 
 pub fn columns(session: &mut mysql::Conn, database: &str, table: &str) -> mysql::Result<Vec<Column>> {
     let statement = format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM information_schema.COLUMNS WHERE {} AND {} ORDER BY ORDINAL_POSITION",
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLUMN_KEY FROM information_schema.COLUMNS WHERE {} AND {} ORDER BY ORDINAL_POSITION",
         matches("TABLE_SCHEMA", database),
         matches("TABLE_NAME", table)
     );
     let column = |row: Vec<Option<String>>| {
-        let [name, data_type, declared] = <[_; 3]>::try_from(row).ok()?;
+        let [name, data_type, declared, key] = <[_; 4]>::try_from(row).ok()?;
         let kind = column_kind(&data_type?.to_lowercase());
-        Some(Column { name: name?, kind, declared: declared.unwrap_or_default() })
+        Some(Column { name: name?, kind, declared: declared.unwrap_or_default(), key: key.as_deref() == Some("PRI") })
     };
     Ok(rows(session, &statement)?.into_iter().filter_map(column).collect())
 }
 
-/// What to select to get the value, or only its beginning, as a text or bytes.
-fn expression(column: &Column, short: bool) -> String {
+/// What to select to get the value as a text or bytes, or only its beginning. One more character
+/// than wanted tells that it goes on.
+fn expression(column: &Column, cut: Option<Cut>) -> String {
     let name = quote(&column.name);
-    match column.kind {
-        ColumnKind::Text if short => format!("LEFT({name}, {})", CELL_CHARS + 1),
-        ColumnKind::Geometry if short => format!("LEFT(ST_AsText({name}), {})", CELL_CHARS + 1),
-        ColumnKind::Geometry => format!("ST_AsText({name})"),
+    match (column.kind, cut) {
+        (ColumnKind::Text, Some(cut)) => format!("LEFT({name}, {})", cut.chars + 1),
+        (ColumnKind::Geometry, Some(cut)) => format!("LEFT(ST_AsText({name}), {})", cut.chars + 1),
+        (ColumnKind::Geometry, None) => format!("ST_AsText({name})"),
         // Not every server lets a vector be cut.
-        ColumnKind::Binary if short && column.declared.starts_with("vector") => format!("LEFT(HEX({name}), {})", 2 * CELL_BYTES + 1),
-        ColumnKind::Binary if short => format!("HEX(LEFT({name}, {}))", CELL_BYTES + 1),
-        ColumnKind::Bits => format!("{name} + 0"),
+        (ColumnKind::Binary, Some(cut)) if column.declared.starts_with("vector") => format!("LEFT(HEX({name}), {})", 2 * cut.bytes + 1),
+        (ColumnKind::Binary, Some(cut)) => format!("HEX(LEFT({name}, {}))", cut.bytes + 1),
+        (ColumnKind::Bits, _) => format!("{name} + 0"),
         _ => name,
     }
 }
 
-/// `None` for NULL.
-fn shown(value: Value, kind: ColumnKind) -> Option<String> {
+/// The value read by [`expression`] with the same `cut`; `None` for NULL.
+fn read_value(value: Value, kind: ColumnKind, cut: Cut) -> Option<document::TableValue> {
     let mut text = text(value)?;
+    let mut long = false;
     if kind == ColumnKind::Binary {
-        let long = text.len() > 2 * CELL_BYTES;
-        text.truncate(2 * CELL_BYTES);
-        text = format!("0x{text}{}", if long { "…" } else { "" });
-    } else if let Some((end, _)) = text.char_indices().nth(CELL_CHARS) {
+        long = text.len() > 2 * cut.bytes;
+        text.truncate(2 * cut.bytes);
+        text.insert_str(0, "0x");
+    } else if let Some((end, _)) = text.char_indices().nth(cut.chars) {
+        long = true;
         text.truncate(end);
-        text.push('…');
     }
-    Some(document::one_line(&text))
+    Some(document::TableValue::new(text, long))
+}
+
+/// Columns that tell the rows apart, when their values can be written in a condition.
+fn key(columns: &[Column]) -> Vec<usize> {
+    let key: Vec<usize> = (0..columns.len()).filter(|index| columns[*index].key).collect();
+    let exact = |column: &Column| {
+        !matches!(column.kind, ColumnKind::Bits | ColumnKind::Geometry) && !["float", "double"].iter().any(|kind| column.declared.starts_with(kind))
+    };
+    if key.iter().all(|index| exact(&columns[*index])) { key } else { Vec::new() }
+}
+
+/// `column` has the value read from it before.
+fn same(column: &Column, value: &Value) -> Option<String> {
+    let bytes = match value {
+        Value::Bytes(bytes) => bytes.clone(),
+        value => text(value.clone())?.into_bytes(),
+    };
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let is_number = !bytes.is_empty() && bytes.iter().all(|byte| byte.is_ascii_digit() || b"-.".contains(byte));
+    let value = match column.kind {
+        // Large numbers compared with a text would lose their last digits.
+        ColumnKind::Integer | ColumnKind::Decimal => String::from_utf8(bytes).ok().filter(|_| is_number)?,
+        ColumnKind::Binary => format!("x'{hex}'"),
+        // Such a text takes the collation of the column.
+        _ => format!("_utf8mb4 x'{hex}'"),
+    };
+    Some(format!("{} = {value}", quote(&column.name)))
+}
+
+/// The beginning of a table for the viewer, which can also get long values whole.
+pub struct Shown {
+    pub table: std::sync::Arc<document::Table>,
+    connection: Connected,
+    place: Place,
+    columns: Vec<Column>,
+    /// A condition for every row, `None` when the table has no key.
+    rows: Vec<Option<String>>,
+}
+
+impl Shown {
+    /// Values of these columns in a row as they are in the table; `None` for NULL. Values that
+    /// were not read whole are read now (blocking), unless there is no way to find the row.
+    pub fn values(&self, row: usize, columns: &[usize]) -> Result<Vec<Option<document::TableValue>>, String> {
+        let copy = |value: &document::TableValue| document::TableValue::new(value.raw().to_owned(), value.cut);
+        let known = |column: &usize| self.table.rows[row].get(*column).and_then(Option::as_ref);
+        let mut values: Vec<_> = columns.iter().map(|column| known(column).map(copy)).collect();
+        let long: Vec<usize> = (0..columns.len()).filter(|index| values[*index].as_ref().is_some_and(|value| value.cut)).collect();
+        let (false, Some(condition), Some(database), Some(table)) = (long.is_empty(), &self.rows[row], &self.place.database, &self.place.table) else {
+            return Ok(values);
+        };
+        // Another connection may lead to another server.
+        if !self.connection.is_current() {
+            return Err("spojení se serverem mezitím skončilo; otevřete tabulku znovu".to_owned());
+        }
+        let list: Vec<String> = long.iter().map(|index| expression(&self.columns[columns[*index]], Some(WHOLE))).collect();
+        let statement = format!("SELECT {} FROM {}.{} WHERE {condition} LIMIT 2", list.join(", "), quote(database), quote(table));
+        let mut found: Vec<Vec<Option<Value>>> = self.connection.browse(|session| session.query_map(&statement, mysql::Row::unwrap_raw))?;
+        let (Some(row), true) = (found.pop(), found.is_empty()) else {
+            return Err("řádek mezitím někdo změnil nebo smazal".to_owned());
+        };
+        for (index, value) in long.into_iter().zip(row) {
+            let value = read_value(value.unwrap_or(Value::NULL), self.columns[columns[index]].kind, WHOLE);
+            values[index] = Some(value.ok_or("hodnotu mezitím někdo smazal, nebo je pro server moc dlouhá")?);
+        }
+        Ok(values)
+    }
+
+    /// All of these values are already known, as far as they can be.
+    pub fn is_read(&self, row: usize, columns: &[usize]) -> bool {
+        let is_long = |column: &usize| self.table.rows[row].get(*column).and_then(Option::as_ref).is_some_and(|value| value.cut);
+        self.rows[row].is_none() || !columns.iter().any(is_long)
+    }
+
+    pub fn row_text(&self, values: &[Option<document::TableValue>]) -> String {
+        row_text(&self.columns, values)
+    }
+}
+
+/// Values of a row for a spreadsheet: quoted ones with line breaks go into one cell and texts are
+/// not taken for formulas.
+fn row_text(columns: &[Column], values: &[Option<document::TableValue>]) -> String {
+    let field = |(column, value): (&Column, &Option<document::TableValue>)| {
+        let mut text = value.as_ref().map_or("", document::TableValue::raw).to_owned();
+        if column.kind == ColumnKind::Text || column.declared.is_empty() {
+            text = csv::without_formula(text);
+        }
+        match text.contains(['\t', '\n', '\r']) || text.starts_with('"') {
+            true => format!("\"{}\"", text.replace('"', "\"\"")),
+            false => text,
+        }
+    };
+    columns.iter().zip(values).map(field).collect::<Vec<_>>().join("\t")
 }
 
 fn shown_rows(number: usize, more: bool) -> String {
@@ -465,7 +590,7 @@ fn shown_rows(number: usize, more: bool) -> String {
 }
 
 /// The beginning of a table.
-pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Table, String> {
+pub fn read_table(place: &Place, limit: document::Limit) -> Result<Shown, String> {
     let (Some(database), Some(table)) = (&place.database, &place.table) else {
         return Err("není to tabulka".to_owned());
     };
@@ -473,42 +598,48 @@ pub fn read_table(place: &Place, limit: document::Limit) -> Result<document::Tab
     let label = connection.label();
     log::log(&label, "VIEW", &place.inner());
     let result = connection.browse(|session| {
-        let columns = columns(session, database, table)?;
-        let list: Vec<String> = columns.iter().map(|column| expression(column, true)).collect();
+        let mut columns = columns(session, database, table)?;
+        let key = key(&columns);
+        let mut list: Vec<String> = columns.iter().map(|column| expression(column, Some(CELL))).collect();
+        list.extend(key.iter().map(|index| quote(&columns[*index].name)));
         let list = if list.is_empty() { "*".to_owned() } else { list.join(", ") };
         // One more tells whether the table goes on.
         let statement = format!("SELECT {list} FROM {}.{} LIMIT {}", quote(database), quote(table), limit.rows + 1);
         let mut result = session.query_iter(statement)?;
-        let columns: Vec<(String, ColumnKind)> = match columns.is_empty() {
-            true => result.columns().as_ref().iter().map(|column| (column.name_str().into_owned(), ColumnKind::Other)).collect(),
-            false => columns.into_iter().map(|column| (column.name, column.kind)).collect(),
-        };
-        let mut rows = Vec::new();
+        if columns.is_empty() {
+            let column = |name: String| Column { name, kind: ColumnKind::Other, declared: String::new(), key: false };
+            columns = result.columns().as_ref().iter().map(|found| column(found.name_str().into_owned())).collect();
+        }
+        let (mut rows, mut conditions) = (Vec::new(), Vec::new());
         let (mut size, mut more) = (0, false);
         for row in result.by_ref() {
-            let row = row?;
+            let mut values = row?.unwrap_raw();
             if rows.len() == limit.rows || size >= limit.text {
                 more = true;
                 continue;
             }
-            let values = row.unwrap_raw().into_iter().zip(&columns);
-            let cells: Vec<_> = values.map(|(value, (_, kind))| shown(value.unwrap_or(Value::NULL), *kind)).collect();
-            size += cells.iter().flatten().map(String::len).sum::<usize>();
+            let key_values = values.split_off(columns.len().min(values.len()));
+            let parts: Option<Vec<String>> = key.iter().zip(key_values).map(|(index, value)| same(&columns[*index], &value?)).collect();
+            conditions.push(parts.filter(|parts| !parts.is_empty()).map(|parts| parts.join(" AND ")));
+            let cells: Vec<_> =
+                values.into_iter().zip(&columns).map(|(value, column)| read_value(value.unwrap_or(Value::NULL), column.kind, CELL)).collect();
+            size += cells.iter().flatten().map(|value| value.shown.len()).sum::<usize>();
             rows.push(cells);
         }
-        let columns = columns.into_iter().map(|(name, kind)| document::TableColumn {
-            name: document::one_line(&name),
-            right: matches!(kind, ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Bits),
-        });
-        Ok((columns.collect(), rows, more))
+        Ok((columns, rows, conditions, more))
     });
-    let (columns, rows, more): (Vec<_>, Vec<_>, _) = result.inspect_err(|error| log::log(&label, "ERROR", error))?;
-    Ok(document::Table { status: shown_rows(rows.len(), more), columns, rows })
+    let (columns, rows, conditions, more) = result.inspect_err(|error| log::log(&label, "ERROR", error))?;
+    let heading = |column: &Column| document::TableColumn {
+        name: document::one_line(&column.name),
+        right: matches!(column.kind, ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Bits),
+    };
+    let table = document::Table { status: shown_rows(rows.len(), more), columns: columns.iter().map(heading).collect(), rows };
+    Ok(Shown { table: std::sync::Arc::new(table), connection, place: place.clone(), columns, rows: conditions })
 }
 
 /// The beginning of a table as columns of a text.
 pub fn read_table_text(place: &Place, limit: document::Limit) -> Result<document::Text, String> {
-    let table = read_table(place, limit)?;
+    let table = std::sync::Arc::into_inner(read_table(place, limit)?.table).expect("nobody else has the table");
     let status = table.status.clone();
     let (text, cut) = table.into_text(limit.text);
     // With its spaces the text can be cut earlier. Two of its whole lines are the heading.
@@ -526,6 +657,7 @@ pub fn describe(place: &Place) -> Result<String, String> {
     ];
     let Some(database) = &place.database else { return Ok(lines.join("\n")) };
     let Some(table) = &place.table else {
+        let reading = connection.begin_reading();
         let found = connection.browse(|session| {
             let statement = "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE ";
             let charset = rows(session, &(statement.to_owned() + &matches("SCHEMA_NAME", database)))?;
@@ -533,7 +665,7 @@ pub fn describe(place: &Place) -> Result<String, String> {
         });
         let (charset, objects) = found?;
         let totals = Totals::of(&objects);
-        connection.set_totals(database, totals);
+        connection.set_totals(database, reading, totals);
         let number = |kind| objects.iter().filter(|object| object.kind == kind).count();
         lines.push(format!("Tabulek: {}, pohledů: {}", number(ObjectKind::Table), number(ObjectKind::View)));
         lines.push(format!("Velikost: {}", crate::model::format_bytes(totals.size)));

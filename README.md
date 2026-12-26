@@ -193,8 +193,10 @@ složka, tím větší plocha
   ukončí. Údaje zůstanou v seznamu do odpojení, doplní je i Alt+Enter a otevření databáze. Čas změny
   některé servery neznají nebo ho po restartu zapomenou
 - tabulka se zobrazí jako mřížka s pevným záhlavím a čísly řádků: šířka sloupců se mění tažením okraje
-  záhlaví (dvojklik ji přizpůsobí obsahu), Enter ukáže celou hodnotu, Ctrl+C zkopíruje buňku
-  a Ctrl+Shift+C řádek. Ctrl+F hledá, F nechá jen řádky, které text obsahují — z těch načtených
+  záhlaví (dvojklik ji přizpůsobí obsahu), Enter ukáže celou hodnotu i s konci řádků, Ctrl+C ji
+  zkopíruje a Ctrl+Shift+C zkopíruje celý řádek pro tabulkový procesor (text, který by se tam spustil jako vzorec,
+  dostane na začátek apostrof). Dlouhé hodnoty se dočtou ze serveru podle primárního klíče; bez něj, nebo
+  nad 250 000 znaků, je k dispozici jen začátek a program na to upozorní. Ctrl+F hledá, F nechá jen řádky, které text obsahují — z těch načtených
 - F5 do složky v druhém panelu databázi nebo vybrané tabulky zálohuje:
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
     procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí

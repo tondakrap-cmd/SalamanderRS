@@ -2055,7 +2055,8 @@ impl Panel {
                     if entry.is_marked() {
                         marked_paths.insert(item.path.clone());
                     }
-                    if let Some(size) = entry.known_dir_size() {
+                    // Not the size of a database, which the listing knows better.
+                    if let Ok(size) = u64::try_from(entry.dir_size()) {
                         dir_sizes.insert(item.path.clone(), size);
                     }
                 });

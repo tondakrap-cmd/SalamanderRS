@@ -351,11 +351,36 @@ pub struct TableColumn {
     pub right: bool,
 }
 
+/// A value of a table of a database.
+#[derive(Debug)]
+pub struct TableValue {
+    /// Without line breaks.
+    pub shown: String,
+    /// As it is in the table, when it is shown differently.
+    pub raw: Option<String>,
+    /// It is only the beginning of a long value.
+    pub cut: bool,
+}
+
+impl TableValue {
+    pub fn new(raw: String, cut: bool) -> TableValue {
+        let mut shown = one_line(&raw);
+        if cut {
+            shown.push('…');
+        }
+        TableValue { raw: (shown != raw).then_some(raw), shown, cut }
+    }
+
+    pub fn raw(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.shown)
+    }
+}
+
 /// The beginning of a table of a database.
 pub struct Table {
     pub columns: Vec<TableColumn>,
-    /// `None` for NULL. Values have no line breaks.
-    pub rows: Vec<Vec<Option<String>>>,
+    /// `None` for NULL.
+    pub rows: Vec<Vec<Option<TableValue>>>,
     /// How much of the table it is.
     pub status: String,
 }
@@ -367,7 +392,7 @@ impl Table {
         let rights: Vec<bool> = self.columns.iter().map(|column| column.right).collect();
         let heading = self.columns.into_iter().map(|column| (column.name, false)).collect();
         let rows = self.rows.into_iter().map(|row| {
-            row.into_iter().zip(&rights).map(|(value, right)| (value.unwrap_or_else(|| "NULL".to_owned()), *right)).collect()
+            row.into_iter().zip(&rights).map(|(value, right)| (value.map_or_else(|| "NULL".to_owned(), |value| value.shown), *right)).collect()
         });
         let cell = |(mut text, right): (String, bool)| {
             if text.chars().count() > MAX_COLUMN_WIDTH {

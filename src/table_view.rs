@@ -3,14 +3,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, pango};
 
-use crate::dialogs;
-use crate::document::Table;
+use crate::document::{Table, TableValue};
 use crate::names::Typed;
+use crate::sql::Shown;
 
 /// Space on both sides of a text in a cell.
 const PADDING: f32 = 6.0;
@@ -26,12 +27,12 @@ const NULL: &str = "NULL";
 const ACCENT: gdk::RGBA = gdk::RGBA::new(0.21, 0.52, 0.89, 1.0);
 const FOUND: gdk::RGBA = gdk::RGBA::new(0.96, 0.76, 0.07, 0.35);
 
-fn shown(value: &Option<String>) -> &str {
-    value.as_deref().unwrap_or(NULL)
+fn shown(value: &Option<TableValue>) -> &str {
+    value.as_ref().map_or(NULL, |value| &value.shown)
 }
 
 /// The value contains what the user looks for.
-fn contains(value: &Option<String>, typed: &Typed) -> bool {
+fn contains(value: &Option<TableValue>, typed: &Typed) -> bool {
     typed.seen(&shown(value).to_lowercase()).contains(&typed.text)
 }
 
@@ -61,6 +62,8 @@ enum Place {
     Nothing,
 }
 
+/// What to do with the values of the row with this index.
+type Then = Box<dyn FnOnce(&gtk::Window, usize, Vec<Option<TableValue>>)>;
 type Callback = RefCell<Option<Box<dyn Fn()>>>;
 
 mod imp {
@@ -77,7 +80,7 @@ mod imp {
         pub hscroll_policy: Cell<gtk::ScrollablePolicy>,
         #[property(get, set, override_interface = gtk::Scrollable, builder(gtk::ScrollablePolicy::Minimum))]
         pub vscroll_policy: Cell<gtk::ScrollablePolicy>,
-        pub table: RefCell<Rc<Table>>,
+        pub table: RefCell<Arc<Table>>,
         /// Rows that pass the filter.
         pub rows: RefCell<Vec<usize>>,
         pub widths: RefCell<Vec<f32>>,
@@ -98,7 +101,7 @@ mod imp {
                 vadjustment: RefCell::default(),
                 hscroll_policy: Cell::new(gtk::ScrollablePolicy::Minimum),
                 vscroll_policy: Cell::new(gtk::ScrollablePolicy::Minimum),
-                table: RefCell::new(Rc::new(Table { columns: Vec::new(), rows: Vec::new(), status: String::new() })),
+                table: RefCell::new(Arc::new(Table { columns: Vec::new(), rows: Vec::new(), status: String::new() })),
                 rows: RefCell::default(),
                 widths: RefCell::default(),
                 cursor: Cell::default(),
@@ -175,7 +178,7 @@ glib::wrapper! {
 }
 
 impl TableGrid {
-    fn new(table: Rc<Table>) -> TableGrid {
+    fn new(table: Arc<Table>) -> TableGrid {
         let grid: TableGrid = glib::Object::new();
         let widths = (0..table.columns.len()).map(|column| grid.fitting_width(&table, column, MAX_WIDTH)).collect();
         grid.imp().widths.replace(widths);
@@ -254,8 +257,8 @@ impl TableGrid {
         }
     }
 
-    fn table(&self) -> Rc<Table> {
-        Rc::clone(&self.imp().table.borrow())
+    fn table(&self) -> Arc<Table> {
+        Arc::clone(&self.imp().table.borrow())
     }
 
     // ---- Sizes ----
@@ -344,19 +347,11 @@ impl TableGrid {
 
     // ---- Cursor ----
 
-    /// The number of the row in the table, the name of the column and the value.
-    fn current(&self) -> Option<(usize, String, Option<String>)> {
+    /// The current row and column of the table.
+    fn current(&self) -> Option<(usize, usize)> {
         let (row, column) = self.imp().cursor.get();
         let row = *self.imp().rows.borrow().get(row)?;
-        let table = self.table();
-        Some((row, table.columns.get(column)?.name.clone(), table.rows[row].get(column)?.clone()))
-    }
-
-    /// Values of the current row for a spreadsheet.
-    fn current_row(&self) -> Option<String> {
-        let row = *self.imp().rows.borrow().get(self.imp().cursor.get().0)?;
-        let table = self.table();
-        Some(table.rows[row].iter().map(shown).collect::<Vec<_>>().join("\t"))
+        (column < self.table().rows[row].len()).then_some((row, column))
     }
 
     fn move_to(&self, row: usize, column: usize) {
@@ -544,10 +539,59 @@ fn bold() -> pango::AttrList {
     attributes
 }
 
+/// GTK takes a zero character for the end of a text.
+fn without_zeros(text: &str) -> String {
+    text.replace('\0', "\u{2400}")
+}
+
+/// Shows a whole value, also with its line breaks.
+fn show_whole(parent: &gtk::Window, title: &str, text: &str, note: Option<&str>) {
+    let window = gtk::Window::builder().transient_for(parent).modal(true).title(title).default_width(640).default_height(400).build();
+    let view = gtk::TextView::new();
+    view.set_editable(false);
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    for set in [gtk::TextView::set_left_margin, gtk::TextView::set_right_margin, gtk::TextView::set_top_margin, gtk::TextView::set_bottom_margin] {
+        set(&view, 8);
+    }
+    let buffer = view.buffer();
+    buffer.set_text(&without_zeros(text));
+    buffer.place_cursor(&buffer.start_iter());
+    let scrolled = gtk::ScrolledWindow::new();
+    scrolled.set_vexpand(true);
+    scrolled.set_child(Some(&view));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.append(&scrolled);
+    if let Some(note) = note {
+        let label = gtk::Label::new(Some(note));
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_margin_top(6);
+        label.set_margin_bottom(6);
+        label.set_margin_start(8);
+        label.set_margin_end(8);
+        content.append(&label);
+    }
+    window.set_child(Some(&content));
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        let Some(window) = weak.upgrade().filter(|_| key == gdk::Key::Escape) else { return glib::Propagation::Proceed };
+        window.close();
+        glib::Propagation::Stop
+    });
+    window.add_controller(keys);
+    window.present();
+    view.grab_focus();
+}
+
+/// Why a value is not whole.
+const ONLY_BEGINNING: &str = "Jen začátek hodnoty: je příliš dlouhá, nebo tabulka nemá klíč, podle kterého by se dala dočíst.";
+
 /// Opens the table in a window of its own. Keys: Esc closes, Ctrl+F/F7 search, F filters the
 /// rows, F3/Shift+F3 next/previous, Enter shows the whole value, Ctrl+C copies it and
 /// Ctrl+Shift+C the row.
-pub fn open(parent: &gtk::ApplicationWindow, title: &str, table: Table) {
+pub fn open(parent: &gtk::ApplicationWindow, title: &str, shown_table: Shown) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(false)
@@ -585,8 +629,9 @@ pub fn open(parent: &gtk::ApplicationWindow, title: &str, table: Table) {
     value.set_single_line_mode(true);
     content.append(&value);
 
-    let table = Rc::new(table);
-    let grid = TableGrid::new(Rc::clone(&table));
+    let shown_table = Arc::new(shown_table);
+    let table = Arc::clone(&shown_table.table);
+    let grid = TableGrid::new(Arc::clone(&table));
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_vexpand(true);
     scrolled.set_overlay_scrolling(false);
@@ -602,7 +647,7 @@ pub fn open(parent: &gtk::ApplicationWindow, title: &str, table: Table) {
     window.set_child(Some(&content));
 
     let show_status = {
-        let (grid, status, table) = (grid.downgrade(), status.downgrade(), Rc::clone(&table));
+        let (grid, status, table) = (grid.downgrade(), status.downgrade(), Arc::clone(&table));
         move || {
             let (Some(grid), Some(status)) = (grid.upgrade(), status.upgrade()) else { return };
             let shown = grid.imp().rows.borrow().len();
@@ -648,20 +693,62 @@ pub fn open(parent: &gtk::ApplicationWindow, title: &str, table: Table) {
         let (weak, value) = (grid.downgrade(), value.downgrade());
         move || {
             let (Some(grid), Some(value)) = (weak.upgrade(), value.upgrade()) else { return };
-            let text = grid.current().map(|(_, name, value)| format!("{name}: {}", shown(&value))).unwrap_or_default();
+            let table = grid.table();
+            let text = grid.current().map(|(row, column)| format!("{}: {}", table.columns[column].name, shown(&table.rows[row][column])));
+            let text = text.unwrap_or_default();
             value.set_text(&text);
             grid.update_property(&[gtk::accessible::Property::Label(&text)]);
         }
     };
     show_value();
     grid.imp().on_move.replace(Some(Box::new(show_value)));
-    {
-        let (weak, weak_window) = (grid.downgrade(), window.downgrade());
-        grid.imp().on_open.replace(Some(Box::new(move || {
-            let (Some(grid), Some(window)) = (weak.upgrade(), weak_window.upgrade()) else { return };
-            if let Some((row, name, value)) = grid.current() {
-                dialogs::info(&window, &format!("{name} — řádek {}", row + 1), shown(&value));
+    // Gives the values of the current row as they are in the table to `then`, with the text for
+    // the status line; long ones have to be read first.
+    let read: Rc<dyn Fn(Vec<usize>, Then)> = {
+        let (weak_grid, weak_status, weak_window) = (grid.downgrade(), status.downgrade(), window.downgrade());
+        let shown_table = Arc::clone(&shown_table);
+        let show_status = show_status.clone();
+        let reading = Rc::new(Cell::new(false));
+        Rc::new(move |columns: Vec<usize>, then: Then| {
+            let (Some(grid), Some(status)) = (weak_grid.upgrade(), weak_status.upgrade()) else { return };
+            let Some((row, _)) = grid.current().filter(|_| !reading.get()) else { return };
+            reading.set(true);
+            let (sender, receiver) = async_channel::bounded(1);
+            let source = Arc::clone(&shown_table);
+            let is_read = source.is_read(row, &columns);
+            let work = move || drop(sender.send_blocking(source.values(row, &columns)));
+            if is_read {
+                work();
+            } else {
+                status.set_text("Dočítám celou hodnotu…");
+                std::thread::spawn(work);
             }
+            let (weak_window, reading, show_status) = (weak_window.clone(), Rc::clone(&reading), show_status.clone());
+            glib::spawn_future_local(async move {
+                let result = receiver.recv().await;
+                reading.set(false);
+                show_status();
+                let (Ok(result), Some(window)) = (result, weak_window.upgrade()) else { return };
+                match result {
+                    Ok(values) => then(&window, row, values),
+                    Err(error) => {
+                        let message = format!("Celou hodnotu nelze přečíst: {error}");
+                        gtk::AlertDialog::builder().modal(true).message(message).build().show(Some(&window));
+                    }
+                }
+            });
+        })
+    };
+    {
+        let (weak, read) = (grid.downgrade(), Rc::clone(&read));
+        grid.imp().on_open.replace(Some(Box::new(move || {
+            let Some((grid, (_, column))) = weak.upgrade().and_then(|grid| grid.current().map(|current| (grid, current))) else { return };
+            let name = grid.table().columns[column].name.clone();
+            read(vec![column], Box::new(move |window, row, values| {
+                let value = values.into_iter().next().flatten();
+                let note = value.as_ref().filter(|value| value.cut).map(|_| ONLY_BEGINNING);
+                show_whole(window, &format!("{name} — řádek {}", row + 1), value.as_ref().map_or(NULL, TableValue::raw), note);
+            }));
         })));
     }
 
@@ -710,10 +797,20 @@ pub fn open(parent: &gtk::ApplicationWindow, title: &str, table: Table) {
                 grid.grab_focus();
             }
             Key::c | Key::C if ctrl && grid.has_focus() => {
-                let text = if shift { grid.current_row() } else { grid.current().map(|(.., value)| value.unwrap_or_default()) };
-                if let Some(text) = text {
-                    grid.clipboard().set_text(&text);
-                }
+                let Some((_, column)) = grid.current() else { return glib::Propagation::Stop };
+                let columns = if shift { (0..grid.table().columns.len()).collect() } else { vec![column] };
+                let shown_table = Arc::clone(&shown_table);
+                read(columns, Box::new(move |window, _, values| {
+                    let text = match shift {
+                        true => shown_table.row_text(&values),
+                        false => values.iter().flatten().map(TableValue::raw).collect(),
+                    };
+                    window.clipboard().set_text(&without_zeros(&text));
+                    if values.iter().flatten().any(|value| value.cut) {
+                        let message = format!("Zkopírováno. {ONLY_BEGINNING}");
+                        gtk::AlertDialog::builder().modal(true).message(message).build().show(Some(window));
+                    }
+                }));
             }
             _ => return glib::Propagation::Proceed,
         }
@@ -732,7 +829,7 @@ mod tests {
     use crate::document::TableColumn;
 
     fn table() -> Table {
-        let row = |cells: [&str; 2]| cells.map(|cell| (cell != "-").then(|| cell.to_owned())).to_vec();
+        let row = |cells: [&str; 2]| cells.map(|cell| (cell != "-").then(|| TableValue::new(cell.to_owned(), false))).into();
         Table {
             columns: ["jméno", "město"].map(|name| TableColumn { name: name.to_owned(), right: false }).into(),
             rows: vec![row(["Žofie", "Praha"]), row(["Karel", "-"]), row(["Jan", "Žďár"]), row(["Prokop", "Brno"])],

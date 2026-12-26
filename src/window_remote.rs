@@ -25,7 +25,7 @@ use crate::model::count_items;
 use crate::ops::OpKind;
 use crate::panel::Panel;
 use crate::remote::askpass::PromptKind;
-use crate::remote::conn::{Connection, CANCELLED};
+use crate::remote::conn::{Cancel, Connection, CANCELLED};
 use crate::remote::servers::{self, Protocol, Server};
 use crate::remote::{self, log, transfer};
 use crate::remote_ui;
@@ -142,10 +142,7 @@ fn vault_get(state: &Rc<WindowState>, id: &str) -> Option<Secret> {
 }
 
 fn vault_has(id: &str) -> bool {
-    Vault::load(&vault::default_path())
-        .ok()
-        .flatten()
-        .is_some_and(|vault| vault.contains(id))
+    Vault::load(&vault::default_path()).ok().flatten().is_some_and(|vault| vault.contains(id))
 }
 
 /// Stores a password, perhaps only after the vault is unlocked, and then runs `stored`.
@@ -272,7 +269,7 @@ impl Link {
         ssh.chain(sql::conn::all().into_iter().map(Link::Sql)).collect()
     }
 
-    fn connect(server: Server, handler: remote::conn::PromptHandler, cancel: &AtomicBool) -> Result<Link, String> {
+    fn connect(server: Server, handler: remote::conn::PromptHandler, cancel: &Cancel) -> Result<Link, String> {
         match server.protocol {
             Protocol::MySql => sql::conn::Connection::connect(server, handler, cancel).map(Link::Sql),
             _ => Connection::connect(server, handler, cancel).map(Link::Ssh),
@@ -375,7 +372,7 @@ pub(super) fn open_server_manager(window: &gtk::ApplicationWindow, state: &Rc<Wi
                     connection.forget();
                 }
             }),
-            has_password: Box::new(vault_has),
+            vault: Box::new(|| Vault::load(&vault::default_path()).ok().flatten()),
         },
     );
 }
@@ -438,13 +435,13 @@ fn start_connection(
         return;
     }
     let label = server.label();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(Cancel::default());
     let progress_cancel = Arc::clone(&cancel);
     let (sender, receiver) = async_channel::bounded(1);
     let waiting = receiver.clone();
     let progress = dialogs::Progress::new(window, &format!("Připojuji k {}", server.display_name()), move || {
-        progress_cancel.store(true, Ordering::Relaxed);
-        // The server may not answer for long; nobody waits for it any more.
+        progress_cancel.cancel();
+        // Looking up its address cannot be ended; nobody waits for it any more.
         waiting.close();
     });
     progress.update(&format!("{} {label}", if server.protocol == Protocol::MySql { "databáze" } else { "ssh" }));
@@ -454,7 +451,7 @@ fn start_connection(
     let handler_cancel = Arc::clone(&cancel);
     let handler_label = label.clone();
     let handler: remote::conn::PromptHandler = Box::new(move |kind, message| {
-        if handler_cancel.load(Ordering::Relaxed) {
+        if handler_cancel.is_cancelled() {
             return None;
         }
         if kind == PromptKind::Password {
@@ -486,7 +483,7 @@ fn start_connection(
         glib::spawn_future_local(async move {
             while let Ok(request) = prompt_receiver.recv().await {
                 let Some(window) = weak_window.upgrade() else { break };
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() {
                     continue;
                 }
                 let PromptRequest { kind, message, reply } = request;
@@ -544,7 +541,7 @@ fn start_connection(
         let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
         state.busy.set(false);
         match result {
-            Ok(connection) if cancel.load(Ordering::Relaxed) => {
+            Ok(connection) if cancel.is_cancelled() => {
                 std::thread::spawn(move || connection.disconnect());
                 state.flash("Připojení zrušeno");
             }

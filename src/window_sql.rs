@@ -22,8 +22,6 @@ use crate::wait;
 
 /// Bytes of the values shown by the viewer.
 const MAX_TABLE: usize = 10 * 1024 * 1024;
-/// Databases that fail one after another, before the rest is given up.
-const MAX_FAILED: usize = 3;
 
 pub(super) const SQL_UNSUPPORTED: &str =
     "Databáze jsou zatím jen pro čtení. K dispozici je procházení, F3 nebo Enter na tabulce (prvních \
@@ -85,49 +83,43 @@ pub(super) fn count_databases(window: &gtk::ApplicationWindow, state: &Rc<Window
     if places.is_empty() {
         return;
     }
+    let connection = match sql::conn::connected(&root.id) {
+        Ok(connection) => connection,
+        Err(error) => return show_error(window, &error),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     state.counting.replace(Some(Arc::clone(&cancel)));
     let count = places.len();
     state.flash(&format!("Zjišťuji velikosti databází: 0 z {count}   ({KEY} ukončí)"));
     let (sender, receiver) = async_channel::unbounded();
-    let worker_cancel = Arc::clone(&cancel);
+    let (worker_cancel, worker_connection) = (Arc::clone(&cancel), Arc::clone(&connection));
     std::thread::spawn(move || {
-        for place in places {
-            if worker_cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = sql::count_database(&place);
-            if sender.send_blocking((place, result)).is_err() {
-                return;
-            }
-        }
+        sql::count_databases(&worker_connection, places, |place, result| {
+            sender.send_blocking((place, result)).is_ok() && !worker_cancel.load(Ordering::Relaxed)
+        });
     });
     let (weak_state, weak_window) = (Rc::downgrade(state), window.downgrade());
     glib::spawn_future_local(async move {
-        let (mut done, mut size, mut failed, mut in_row) = (0, 0, Vec::new(), 0);
+        let (mut done, mut size, mut failed) = (0, 0, Vec::new());
         while let Ok((place, result)) = receiver.recv().await {
             let Some(state) = weak_state.upgrade() else { return cancel.store(true, Ordering::Relaxed) };
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
+            // The user has disconnected or connected anew, or the panel shows something else.
+            if !connection.is_current() || panel.sql().is_none_or(|shown| shown.id != root.id) {
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
             done += 1;
             match result {
                 Ok(totals) => {
-                    in_row = 0;
                     size += totals.size;
                     if let Some(entry) = sql::known_database(&place) {
                         panel.update_entry(entry);
                     }
                 }
-                Err(error) => {
-                    in_row += 1;
-                    failed.push(format!("{}: {error}", place.name()));
-                }
-            }
-            // The server does not answer any more, or the panel shows something else.
-            if in_row == MAX_FAILED || sql::conn::get(&root.id).is_none() || panel.sql().is_none_or(|shown| shown.id != root.id) {
-                cancel.store(true, Ordering::Relaxed);
-                break;
+                Err(error) => failed.push(format!("{}: {error}", place.name())),
             }
             state.flash(&format!("Zjišťuji velikosti databází: {done} z {count}   ({KEY} ukončí)"));
         }

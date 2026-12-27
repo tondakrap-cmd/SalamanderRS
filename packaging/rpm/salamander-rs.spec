@@ -54,6 +54,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Sun Dec 27 2026 Salamander RS contributors - 0.18.0-1
+- Cancelling a login to an SSH or database server ends it at once
+- Filter in the list of servers, sizes of databases, tables shown as a grid
+
 * Sat Dec 26 2026 Salamander RS contributors - 0.17.0-1
 - MariaDB and MySQL servers in the panels, read only, with a backup to SQL or CSV
 - Changed settings of a connected SSH server make a new connection

@@ -187,6 +187,27 @@ enum Fault {
     CutOnce,
 }
 
+/// Finds the request for a read-only session, which may arrive in parts.
+#[derive(Default)]
+struct ReadOnlyRequest {
+    /// End of what has arrived already.
+    before: Vec<u8>,
+}
+
+impl ReadOnlyRequest {
+    const TEXT: &'static [u8] = b"TRANSACTION READ ONLY";
+
+    /// Place of the last byte of the request among the new bytes.
+    fn end_in(&mut self, new: &[u8]) -> Option<usize> {
+        let known = self.before.len();
+        self.before.extend(new);
+        let end = self.before.windows(Self::TEXT.len()).position(|part| part == Self::TEXT).map(|start| start + Self::TEXT.len() - 1 - known);
+        // Too short for a whole request, which is thus never found twice.
+        self.before.drain(..self.before.len().saturating_sub(Self::TEXT.len() - 1));
+        end
+    }
+}
+
 impl Relay {
     fn to(server: &Server) -> Relay {
         use std::io::{Read, Write};
@@ -206,22 +227,23 @@ impl Relay {
                 let (cancel, sent) = (std::sync::Arc::clone(&cancel), std::sync::Arc::clone(&sent));
                 std::thread::spawn(move || {
                     let mut buffer = [0; 4096];
+                    let mut request = ReadOnlyRequest::default();
                     while let Ok(size @ 1..) = client.read(&mut buffer) {
                         let mut fault = fault.lock().unwrap();
                         if *fault == Fault::CutOnce {
                             *fault = Fault::None;
                             break;
                         }
-                        let text = b"TRANSACTION READ ONLY";
+                        let end = request.end_in(&buffer[..size]);
                         sent.lock().unwrap().extend(&buffer[..size]);
-                        if buffer[..size].windows(text.len()).any(|part| part == text) {
+                        if end.is_some() {
                             if let Some(cancel) = cancel.lock().unwrap().take() {
                                 sent.lock().unwrap().clear();
                                 cancel.cancel();
                             }
                         }
-                        if let Some(start) = buffer[..size].windows(text.len()).position(|part| part == text).filter(|_| *fault == Fault::ReadOnly) {
-                            buffer[start + text.len() - 1] = b'X';
+                        if let Some(end) = end.filter(|_| *fault == Fault::ReadOnly) {
+                            buffer[end] = b'X';
                         }
                         drop(fault);
                         if server.write_all(&buffer[..size]).is_err() {
@@ -238,6 +260,34 @@ impl Relay {
 
     fn set(&self, fault: Fault) {
         *self.fault.lock().unwrap() = fault;
+    }
+}
+
+#[test]
+fn relay_knows_a_request_that_arrives_in_parts() {
+    use std::io::{Read, Write};
+    let request = b"SET SESSION TRANSACTION READ ONLY";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::to(&Server { host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), ..Server::new() });
+    for split in [1, 13, request.len() - 4, request.len() - 1, request.len()] {
+        for fault in [Fault::None, Fault::ReadOnly] {
+            relay.set(fault);
+            let cancel = std::sync::Arc::new(Cancel::default());
+            relay.cancel.lock().unwrap().replace(std::sync::Arc::clone(&cancel));
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut arrived = vec![0; request.len()];
+            // The second part leaves when the first one is behind the relay.
+            client.write_all(&request[..split]).unwrap();
+            server.read_exact(&mut arrived[..split]).unwrap();
+            assert_eq!(cancel.is_cancelled(), split == request.len(), "{split}");
+            client.write_all(&request[split..]).unwrap();
+            server.read_exact(&mut arrived[split..]).unwrap();
+            assert!(cancel.is_cancelled(), "{split}");
+            let last = if fault == Fault::ReadOnly { b'X' } else { b'Y' };
+            assert_eq!((&arrived[..request.len() - 1], arrived[request.len() - 1]), (&request[..request.len() - 1], last), "{split}");
+        }
     }
 }
 

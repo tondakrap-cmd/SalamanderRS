@@ -1,10 +1,10 @@
 //! Backups made by the official `mariadb-dump` or `mysqldump`: finding the program, running it
-//! and dividing its output into files.
+//! and dividing its output into files. Restoring them by the client `mariadb` or `mysql`.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -13,11 +13,21 @@ use super::conn::{Connection, Encryption};
 
 /// Names of the program, the preferred one first.
 const NAMES: [&str; 2] = ["mariadb-dump", "mysqldump"];
+const CLIENTS: [&str; 2] = ["mariadb", "mysql"];
 pub const NOT_FOUND: &str = "Zálohu do SQL dělá program mariadb-dump (nebo mysqldump) a ten na počítači není. \
      Nainstalujte klientské programy MariaDB, nebo cestu k němu zadejte v Nástroje → Nastavení → Databáze. \
      Export do CSV funguje i bez něj.";
-const NO_AUTHORITY: &str = "mysqldump neumí ověřit certifikát serveru bez souboru s certifikátem autority. \
-     Doplňte ho v nastavení serveru (Certifikát CA), nebo použijte mariadb-dump.";
+const NO_CLIENT: &str = "Obnovu dělá program mariadb (nebo mysql) a ten na počítači není. Bývá ve stejné složce jako mariadb-dump; \
+     nainstalujte klientské programy MariaDB, nebo cestu k mariadb-dump zadejte v Nástroje → Nastavení → Databáze.";
+const NO_AUTHORITY: &str = "Program MySQL neumí ověřit certifikát serveru bez souboru s certifikátem autority. \
+     Doplňte ho v nastavení serveru (Certifikát CA), nebo použijte programy MariaDB.";
+/// The beginning of the last line of a complete output.
+pub const END: &[u8] = b"-- Dump completed";
+/// `mariadb-dump` begins with it. Older clients and the one of MySQL would end there with an error,
+/// and what it is for is done by `binary-mode`.
+const SANDBOX: &[u8] = b"/*M!999999\\-";
+/// What the server may set for every new session and what a file of a backup does not set.
+const SESSION: &[u8] = b"SET NAMES utf8mb4; SET SESSION autocommit = 1 /*M!100100 , max_statement_time = 0 */; ";
 /// Longer lines are passed on in parts; every heading is shorter.
 const LINE_PART: u64 = 64 * 1024;
 
@@ -78,10 +88,21 @@ pub fn find(configured: Option<&Path>, is_mariadb: bool) -> Result<Program, Stri
         let wrong = || format!("Program pro zálohu z nastavení nejde spustit: {}", path.to_string_lossy());
         return examine(path.to_path_buf()).ok_or_else(wrong);
     }
+    search(None, NAMES, is_mariadb).ok_or_else(|| NOT_FOUND.to_owned())
+}
+
+/// The client that restores backups, preferably from the directory of the program in the settings.
+pub fn find_client(configured: Option<&Path>, is_mariadb: bool) -> Result<Program, String> {
+    let near = configured.and_then(Path::parent).map(Path::to_path_buf);
+    search(near, CLIENTS, is_mariadb).ok_or_else(|| NO_CLIENT.to_owned())
+}
+
+/// The program that best fits the server.
+fn search(first: Option<PathBuf>, names: [&str; 2], is_mariadb: bool) -> Option<Program> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     // An empty item of PATH is the current directory, where anything can be.
-    let directories = std::env::split_paths(&search).filter(|dir| dir.is_absolute()).chain(usual_directories());
-    let candidates = directories.flat_map(|dir| NAMES.map(|name| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))));
+    let directories = first.into_iter().chain(std::env::split_paths(&search)).filter(|dir| dir.is_absolute()).chain(usual_directories());
+    let candidates = directories.flat_map(|dir| names.map(|name| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))));
     let mut other = None;
     let mut seen = Vec::new();
     for path in candidates.filter(|path| path.is_file()) {
@@ -90,12 +111,12 @@ pub fn find(configured: Option<&Path>, is_mariadb: bool) -> Result<Program, Stri
         }
         seen.push(path.clone());
         match examine(path) {
-            Some(program) if program.is_mariadb == is_mariadb => return Ok(program),
+            Some(program) if program.is_mariadb == is_mariadb => return Some(program),
             Some(program) => other = other.or(Some(program)),
             None => {}
         }
     }
-    other.ok_or_else(|| NOT_FOUND.to_owned())
+    other
 }
 
 /// A value in the file with options.
@@ -166,6 +187,64 @@ fn public_authorities() -> Option<PathBuf> {
     known.map(PathBuf::from).into_iter().find(|path| path.is_file())
 }
 
+/// How a program gets to the server.
+struct Access<'a> {
+    /// The beginning of the file with options.
+    options: String,
+    /// The password, when it is not in the options.
+    password: Option<&'a str>,
+}
+
+impl Access<'_> {
+    fn new<'a>(program: &Program, connection: &'a Connection) -> Result<Access<'a>, String> {
+        let server = &connection.server;
+        let password = std::str::from_utf8(connection.password().as_bytes()).unwrap_or_default();
+        // In a file, the names of tables neither make the command too long nor lose their accents
+        // on Windows.
+        let mut file = "[client]\n".to_owned();
+        file += &option("host", &server.host)?;
+        file += &format!("port={}\nprotocol=tcp\n", server.port);
+        file += &option("user", &server.user)?;
+        if connection.encryption == Encryption::Verified {
+            match server.identity.clone().or_else(|| if program.is_mariadb { None } else { public_authorities() }) {
+                Some(path) => file += &option("ssl-ca", &path.to_string_lossy())?,
+                // It knows the authorities of the system.
+                None if program.is_mariadb => {}
+                None => return Err(NO_AUTHORITY.to_owned()),
+            }
+        }
+        file += match (program.is_mariadb, connection.encryption) {
+            (true, Encryption::None) => "skip-ssl\n",
+            (true, Encryption::Unverified) => "ssl\nskip-ssl-verify-server-cert\n",
+            (true, Encryption::Verified) => "ssl\nssl-verify-server-cert\n",
+            (false, Encryption::None) => "ssl-mode=DISABLED\nloose-get-server-public-key\n",
+            (false, Encryption::Unverified) => "ssl-mode=REQUIRED\n",
+            (false, Encryption::Verified) => "ssl-mode=VERIFY_IDENTITY\n",
+        };
+        // The environment of a process is a safer place, but not every program on Windows reads it
+        // in UTF-8.
+        let in_file = cfg!(windows) && !password.is_ascii();
+        if in_file {
+            file += &option("password", password)?;
+        }
+        Ok(Access { options: file, password: (!in_file && !password.is_empty()).then_some(password) })
+    }
+
+    fn command(&self, program: &Program, options: &OptionsFile) -> Command {
+        let mut argument = std::ffi::OsString::from("--defaults-file=");
+        argument.push(options.path());
+        let mut command = silent(&program.path);
+        command.arg(argument).stderr(Stdio::piped()).env_remove("MYSQL_PWD");
+        // The program of MySQL would prefer the server and the account from ~/.mylogin.cnf to ours
+        // even with --defaults-file. This names another such file, which does not exist.
+        command.env("MYSQL_TEST_LOGIN_FILE", options.path().with_file_name("none"));
+        if let Some(password) = self.password {
+            command.env("MYSQL_PWD", password);
+        }
+        command
+    }
+}
+
 /// Runs the program. Its output goes to `sink`; a failure of the sink ends the program.
 pub fn run(
     program: &Program,
@@ -174,37 +253,9 @@ pub fn run(
     cancel: &AtomicBool,
     sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>,
 ) -> Result<(), Failure> {
-    let server = &connection.server;
-    let password = std::str::from_utf8(connection.password().as_bytes()).unwrap_or_default();
-    // In a file, the names of tables neither make the command too long nor lose their accents
-    // on Windows.
-    let mut file = "[client]\n".to_owned();
-    file += &option("host", &server.host)?;
-    file += &format!("port={}\nprotocol=tcp\n", server.port);
-    file += &option("user", &server.user)?;
-    if connection.encryption == Encryption::Verified {
-        match server.identity.clone().or_else(|| if program.is_mariadb { None } else { public_authorities() }) {
-            Some(path) => file += &option("ssl-ca", &path.to_string_lossy())?,
-            // It knows the authorities of the system.
-            None if program.is_mariadb => {}
-            None => return Err(NO_AUTHORITY.to_owned().into()),
-        }
-    }
-    file += match (program.is_mariadb, connection.encryption) {
-        (true, Encryption::None) => "skip-ssl\n",
-        (true, Encryption::Unverified) => "ssl\nskip-ssl-verify-server-cert\n",
-        (true, Encryption::Verified) => "ssl\nssl-verify-server-cert\n",
-        (false, Encryption::None) => "ssl-mode=DISABLED\nloose-get-server-public-key\n",
-        (false, Encryption::Unverified) => "ssl-mode=REQUIRED\n",
-        (false, Encryption::Verified) => "ssl-mode=VERIFY_IDENTITY\n",
-    };
-    // The environment of a process is a safer place, but not every program on Windows reads it
-    // in UTF-8.
-    let in_file = cfg!(windows) && !password.is_ascii();
-    if in_file {
-        file += &option("password", password)?;
-    }
-    file += "[mysqldump]\ndefault-character-set=utf8mb4\nsingle-transaction\nquick\nhex-blob\nno-tablespaces\n";
+    let access = Access::new(program, connection)?;
+    let mut file = access.options.clone();
+    file += "[mysqldump]\ndefault-character-set=utf8mb4\nsingle-transaction\nquick\nhex-blob\nno-tablespaces\nmax-allowed-packet=1G\n";
     if !program.is_mariadb {
         // Only for MySQL 8 and only for replication.
         file += "loose-column-statistics=0\nloose-set-gtid-purged=OFF\n";
@@ -217,17 +268,8 @@ pub fn run(
     }
 
     let options = OptionsFile::new(&file)?;
-    let mut argument = std::ffi::OsString::from("--defaults-file=");
-    argument.push(options.path());
-    let mut command = silent(&program.path);
-    command.arg(argument).args(request.options).arg("--").arg(request.database).args(request.tables);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("MYSQL_PWD");
-    // The program of MySQL would prefer the server and the account from ~/.mylogin.cnf to ours
-    // even with --defaults-file. This names another such file, which does not exist.
-    command.env("MYSQL_TEST_LOGIN_FILE", options.path().with_file_name("none"));
-    if !in_file && !password.is_empty() {
-        command.env("MYSQL_PWD", password);
-    }
+    let mut command = access.command(program, &options);
+    command.args(request.options).arg("--").arg(request.database).args(request.tables).stdout(Stdio::piped());
     run_command(command, cancel, |output| {
         // The options are read before anything is written, so the file need not stay for hours.
         output.fill_buf()?;
@@ -236,9 +278,131 @@ pub fn run(
     })
 }
 
-fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>) -> Result<(), Failure> {
-    let mut child = command.spawn().map_err(|error| format!("nelze spustit program pro zálohu: {error}"))?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+/// Numbers of warnings that say the server has stored something else than what it got: the
+/// session of a backup is not strict, so such a thing is not an error.
+const CHANGED: [u32; 10] = [1048, 1263, 1264, 1265, 1292, 1300, 1364, 1366, 1406, 1411];
+/// The table is not quite like the original one: a shortened key, another engine.
+const DIFFERENT: [u32; 3] = [1071, 1266, 1286];
+
+/// What the server has warned about, as pairs of whether data have changed and a text.
+#[derive(Default)]
+struct Warnings(Vec<(bool, String)>);
+
+impl Warnings {
+    const MAX: usize = 5;
+
+    /// `line` is e.g. `Warning (Code 1265): Data truncated for column 'a' at row 1`.
+    fn add(&mut self, line: &str) {
+        let code = line.split_once(" (Code ").and_then(|(_, rest)| rest.split_once("): ")).and_then(|(code, _)| code.trim().parse().ok());
+        let Some(code) = code else { return };
+        let is_change = CHANGED.contains(&code);
+        if (is_change || DIFFERENT.contains(&code)) && self.0.iter().filter(|(change, _)| *change == is_change).count() < Self::MAX {
+            self.0.push((is_change, line.to_owned()));
+        }
+    }
+
+    fn texts(&self, is_change: bool) -> String {
+        self.0.iter().filter(|(change, _)| *change == is_change).map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// The longest statement in the file, in bytes. A line break in data is escaped, so a line that
+/// ends with a semicolon ends a statement.
+pub fn longest_statement(path: &Path, cancel: &AtomicBool) -> io::Result<u64> {
+    let mut input = BufReader::with_capacity(256 * 1024, fs::File::open(path)?);
+    let (mut longest, mut current) = (0, 0);
+    let mut line = Vec::new();
+    while !cancel.load(Ordering::Relaxed) {
+        line.clear();
+        if (&mut input).take(LINE_PART).read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        current += line.len() as u64;
+        longest = longest.max(current);
+        if line.ends_with(b";\n") || line.ends_with(b";\r\n") {
+            current = 0;
+        }
+    }
+    Ok(longest)
+}
+
+/// Lets the client read a file of a backup into the database. `progress` gets the number of bytes read.
+/// Returns what the server has made different without calling it an error. The database stays,
+/// because it can be the only copy left.
+pub fn feed(program: &Program, connection: &Connection, database: &str, mut input: Box<dyn BufRead>, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<Option<String>, String> {
+    let access = Access::new(program, connection)?;
+    let mut file = access.options.clone();
+    file += "[mysql]\n";
+    file += &option("database", database)?;
+    // In the binary mode nothing in the file is a command for the client, which could start a
+    // program. After a lost connection the rest would come to a session without its settings.
+    file += "default-character-set=utf8mb4\nbinary-mode\nbatch\nshow-warnings\ncomments\nskip-reconnect\nlocal-infile=0\nmax-allowed-packet=1G\n";
+    let options = OptionsFile::new(&file)?;
+    let mut command = access.command(program, &options);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut warnings = Warnings::default();
+    let known = &mut warnings;
+    let result = supervise(command, cancel, "přečíst zálohu", |stdin, stdout| {
+        std::thread::scope(|scope| {
+            if let Some(stdout) = stdout {
+                // The client must not wait for somebody to read them.
+                scope.spawn(move || for_each_line(&mut BufReader::new(stdout), |line, begins| {
+                    if begins {
+                        known.add(String::from_utf8_lossy(line).trim_end());
+                    }
+                    Ok(())
+                }));
+            }
+            // It is closed before the scope waits for the end of the warnings.
+            let mut output = stdin.ok_or(io::ErrorKind::BrokenPipe)?;
+            output.write_all(SESSION)?;
+            if input.fill_buf()?.starts_with(SANDBOX) {
+                input.read_until(b'\n', &mut Vec::new())?;
+                // Errors have numbers of lines.
+                output.write_all(b"\n")?;
+            }
+            let mut size = 0;
+            loop {
+                let part = input.fill_buf()?;
+                if part.is_empty() {
+                    return output.flush();
+                }
+                output.write_all(part)?;
+                let read = part.len();
+                input.consume(read);
+                size += read as u64;
+                progress(size);
+                // More than what fits in the pipe: the client reads it, so it has read the options.
+                if size > 256 * 1024 {
+                    options.remove();
+                }
+            }
+        })
+    });
+    result.map_err(|failure| failure.message)?;
+    let report = |is_change, text: &str| Some(warnings.texts(is_change)).filter(|texts| !texts.is_empty()).map(|texts| format!("{text}: {texts}"));
+    Ok(report(true, "POZOR, server při obnově změnil některé hodnoty, porovnejte je s původními")
+        .or_else(|| report(false, "obnoveno, ale server něco vytvořil jinak")))
+}
+
+/// Runs a program that writes a backup.
+fn run_command(command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut dyn BufRead) -> io::Result<()>) -> Result<(), Failure> {
+    supervise(command, cancel, "zapsat zálohu", |_, stdout| {
+        stdout.map_or(Ok(()), |stdout| sink(&mut BufReader::with_capacity(256 * 1024, stdout)))
+    })
+}
+
+/// Runs a program until its end or until the user cancels it. `talk` gets its input and output;
+/// when that fails, the program ends, too, and `what` could not be done.
+fn supervise(
+    mut command: Command,
+    cancel: &AtomicBool,
+    what: &str,
+    talk: impl FnOnce(Option<ChildStdin>, Option<ChildStdout>) -> io::Result<()>,
+) -> Result<(), Failure> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command.spawn().map_err(|error| format!("nelze spustit {program}: {error}"))?;
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let child = Mutex::new(child);
     let kill = || drop(child.lock().unwrap().kill());
     let done = AtomicBool::new(false);
@@ -261,8 +425,9 @@ fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let written = stdout.map_or(Ok(()), |stdout| sink(&mut BufReader::with_capacity(256 * 1024, stdout)));
-        if written.is_err() {
+        let written = talk(stdin, stdout);
+        // A program that has closed its input has an error of its own to tell.
+        if written.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::BrokenPipe) {
             kill();
         }
         // The end of the output comes before the end of the program, which the thread above may
@@ -282,13 +447,13 @@ fn run_command(mut command: Command, cancel: &AtomicBool, sink: impl FnOnce(&mut
     let lines: Vec<&str> = messages.lines().map(str::trim).filter(|line| !line.is_empty() && !is_warning(line)).collect();
     let message = match status {
         Ok(status) if status.success() && written.is_ok() => return Ok(()),
-        Ok(status) if lines.is_empty() => format!("program pro zálohu skončil s chybou ({status})"),
+        Ok(status) if lines.is_empty() => format!("{program} skončil s chybou ({status})"),
         Ok(_) => lines.join("\n"),
         Err(error) => error.to_string(),
     };
     match written {
         Ok(()) => Err(Failure { message, is_output_complete: true }),
-        Err(error) if lines.is_empty() => Err(format!("nelze zapsat zálohu: {error}").into()),
+        Err(error) if lines.is_empty() => Err(format!("nelze {what}: {error}").into()),
         // An incomplete output is what comes of the failure.
         Err(_) => Err(message.into()),
     }
@@ -310,7 +475,7 @@ fn for_each_line(input: &mut dyn BufRead, mut each: impl FnMut(&[u8], bool) -> i
 
 /// The last line of a complete output.
 fn is_end(line: &[u8]) -> bool {
-    line.starts_with(b"-- Dump completed")
+    line.starts_with(END)
 }
 
 fn incomplete() -> io::Error {

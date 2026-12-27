@@ -31,6 +31,8 @@ pub struct Config {
     pub update_check: bool,
     /// The program for backups of databases; found by itself when not set.
     pub dump_program: Option<PathBuf>,
+    /// Restoring of a backup never touches a database that exists.
+    pub protect_databases: bool,
     /// Why the stored settings could not be read. They are not replaced then.
     pub unread: Option<String>,
 }
@@ -53,6 +55,7 @@ impl Default for Config {
             filter_anywhere: true,
             update_check: true,
             dump_program: None,
+            protect_databases: true,
             unread: None,
         }
     }
@@ -220,6 +223,8 @@ impl Config {
                 "filter_anywhere" => config.filter_anywhere = flag(),
                 "update_check" => config.update_check = flag(),
                 "dump_program" => config.dump_program = path(),
+                // Only a clear word takes the protection away.
+                "protect_databases" => config.protect_databases = value.trim() != "false",
                 _ => {
                     if let Some(index) = key
                         .strip_prefix("hotpath")
@@ -250,7 +255,7 @@ impl Config {
         output.push_str(&format!(
             "show_hidden={}\nwidth={}\nheight={}\nmaximized={}\npaned_position={}\n\
              column_ext={}\ncolumn_permissions={}\ncolumn_owner={}\nparent_entry={}\n\
-             filter_anywhere={}\nupdate_check={}\n",
+             filter_anywhere={}\nupdate_check={}\nprotect_databases={}\n",
             self.show_hidden,
             self.width,
             self.height,
@@ -262,6 +267,7 @@ impl Config {
             self.show_parent_entry,
             self.filter_anywhere,
             self.update_check,
+            self.protect_databases,
         ));
         output
     }
@@ -289,6 +295,7 @@ mod tests {
             filter_anywhere: false,
             update_check: false,
             dump_program: Some(PathBuf::from("/opt/maria db/mariadb-dump")),
+            protect_databases: false,
             unread: None,
         };
         config.hotpaths[1] = Some(PathBuf::from("/srv/data"));

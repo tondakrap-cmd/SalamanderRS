@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 use super::backup::{Format, Options};
+use super::restore::{Backup, Item};
 use super::*;
 use crate::remote::conn::Cancel;
 use crate::remote::servers::{Protocol, Tls};
@@ -56,6 +57,10 @@ impl Database {
 
     /// `None` where MariaDB is not installed.
     fn start(encrypted: bool) -> Option<Database> {
+        Database::start_with(encrypted, &[])
+    }
+
+    fn start_with(encrypted: bool, options: &[&str]) -> Option<Database> {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         // A server that starts deletes temporary files of another one in the same directory.
@@ -84,6 +89,7 @@ impl Database {
         if is_root {
             command.arg("--user=root");
         }
+        command.args(options);
         if encrypted {
             assert!(certificates(temp.path()), "openssl has failed");
             for (option, file) in [("ssl-ca", "ca.pem"), ("ssl-cert", "server.pem"), ("ssl-key", "server.key")] {
@@ -126,10 +132,13 @@ impl Database {
             let options = options.prefer_socket(false).user(Some(self.server.user.as_str())).pass(Some(self.password.as_str()));
             mysql::Conn::new(options.ssl_opts(tls))
         };
-        match open(Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true))) {
+        let mut session = match open(Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true))) {
             Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)) => open(None).unwrap(),
             result => result.unwrap(),
-        }
+        };
+        session.query_drop("SET NAMES utf8mb4").unwrap();
+        session.query_drop("SET SESSION sql_mode = CONCAT(REPLACE(REPLACE(REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ''), 'ANSI_QUOTES', ''), 'ANSI', '')), autocommit = 1").unwrap();
+        session
     }
 
     fn fill(&self) {
@@ -308,6 +317,13 @@ impl Created<'_> {
         }
         created
     }
+
+    /// A database that something else is going to create.
+    fn expect(&mut self, name: &str) {
+        let there: Option<String> = self.database.admin().query_first(format!("SHOW DATABASES LIKE '{name}'")).unwrap();
+        assert!(there.is_none(), "{name} exists");
+        self.names.push(name.to_owned());
+    }
 }
 
 impl Drop for Created<'_> {
@@ -398,7 +414,7 @@ fn files(directory: &Path) -> BTreeMap<String, String> {
     let content = |path: &Path| {
         let text = fs::read_to_string(path).unwrap();
         let lines = text.lines().filter(|line| !line.starts_with("-- Host:") && !line.starts_with("-- Dump completed"));
-        lines.collect::<Vec<_>>().join("\n").replace("sal_kopie", "sal_firma")
+        lines.collect::<Vec<_>>().join("\n").replace("sal_kopie", "sal_firma").replace("sal_obnova", "sal_firma")
     };
     let entries = fs::read_dir(directory).unwrap().map(|entry| entry.unwrap());
     entries.map(|entry| (entry.file_name().into_string().unwrap(), content(&entry.path()))).collect()
@@ -751,6 +767,7 @@ fn check(database: &Database) {
     reader.disconnect();
     drop(account);
 
+    restoring(database, &connection, &first);
     hidden_triggers(database, &connection);
     if database.process.is_some() {
         settings(database);
@@ -759,6 +776,124 @@ fn check(database: &Database) {
     count(database, &connection);
     connection.disconnect();
     assert!(read_directory(&root).is_err());
+}
+
+/// The backup in `a/sal_firma` becomes another database.
+fn restoring(database: &Database, connection: &Connection, original: &BTreeMap<String, String>) {
+    use std::sync::atomic::Ordering;
+    const NEW: &str = "sal_obnova";
+    let mut created = Created::new(database, &[]);
+    created.expect(NEW);
+    let mut admin = database.admin();
+    let temp = database.temp.path();
+    let source = temp.join("a/sal_firma");
+    let read = |directory: &Path| Backup::read(directory).unwrap();
+    let item = |directory: &Path, overwrite: bool| Item { backup: read(directory), target: NEW.into(), overwrite };
+    let run = |item: Item| restore::run(connection, &[item], None, &AtomicBool::new(false), &mut |_| {});
+    let is_there = || restore::existing(connection, &[NEW.to_owned()]).unwrap() == [NEW];
+    let again = |name: &str| {
+        let options = Options { dest: temp.join(name), format: Format::Sql, overwrite: false, program: None };
+        let result = backup::run(connection, &[Place::root(&connection.server.id).join(NEW)], &options, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        files(&temp.join(name).join(NEW))
+    };
+    let same = |found: BTreeMap<String, String>| {
+        for (name, content) in original {
+            assert!(found[name] == *content, "{name}: {}\n---- instead of ----\n{content}", found[name]);
+        }
+        assert_eq!(found.len(), original.len());
+    };
+    assert_eq!(read(&source).database, "sal_firma");
+    let result = run(item(&source, false));
+    assert!(result.errors.is_empty() && result.done == 9, "{result:?}");
+    same(again("r1"));
+    // `same` would not see a view that still reads the original database.
+    for entry in fs::read_dir(temp.join("r1").join(NEW)).unwrap().map(|entry| entry.unwrap()) {
+        assert!(!fs::read_to_string(entry.path()).unwrap().contains("sal_firma"), "{:?}", entry.path());
+    }
+
+    // What exists, stays as it is.
+    admin.query_drop(format!("INSERT INTO {NEW}.prazdna VALUES (8)")).unwrap();
+    let result = run(item(&source, false));
+    assert!(result.done == 0 && result.errors[0].error.contains("už existuje"), "{result:?}");
+    let rows: Option<u32> = admin.query_first(format!("SELECT COUNT(*) FROM {NEW}.prazdna")).unwrap();
+    assert_eq!(rows, Some(1));
+    // Unless the user wants to replace it, and then only what is in the backup.
+    admin.query_drop(format!("CREATE TABLE {NEW}.navic (a INT)")).unwrap();
+    let result = run(item(&source, true));
+    assert!(result.errors.is_empty() && result.done == 9, "{result:?}");
+    let mut found = again("r2");
+    assert!(found.remove("navic.sql").is_some());
+    found.insert("_0_databaze.sql".into(), original["_0_databaze.sql"].clone());
+    same(found);
+    let result = run(Item { target: "mysql".into(), ..item(&source, true) });
+    assert!(result.done == 0 && result.errors[0].error.contains("pro sebe"), "{result:?}");
+    admin.query_drop(format!("DROP DATABASE {NEW}")).unwrap();
+
+    // Changes one file of a copy of the backup.
+    let changed = |file: &str, change: &dyn Fn(&str) -> String| {
+        let copy = temp.join("changed");
+        let _ = fs::remove_dir_all(&copy);
+        fs::create_dir(&copy).unwrap();
+        for entry in fs::read_dir(&source).unwrap().map(|entry| entry.unwrap()) {
+            fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        let text = fs::read_to_string(copy.join(file)).unwrap();
+        fs::write(copy.join(file), change(&text)).unwrap();
+        copy
+    };
+    // A failure in tables leaves nothing there, not even the tables before it.
+    let copy = changed("zakaznici.sql", &|text| text.replace("INSERT INTO", "INSRT INTO"));
+    let result = run(item(&copy, false));
+    assert!(result.done == 0 && result.errors.len() == 1 && result.errors[0].error.contains("ERROR 1064"), "{result:?}");
+    assert!(result.errors[0].error.contains("odstranil") && !is_there(), "{result:?}");
+    // A file that was cut, is known before anything begins.
+    let copy = changed("zakaznici.sql", &|text| text[..text.len() / 2].to_owned());
+    assert!(Backup::read(&copy).unwrap_err().contains("zakaznici.sql"));
+    // Nothing in a backup starts programs.
+    let started = temp.join("started");
+    for command in ["\\!", "system"] {
+        let copy = changed("prazdna.sql", &|text| text.replace("CREATE TABLE", &format!("{command} touch '{}'\nCREATE TABLE", started.display())));
+        let result = run(item(&copy, false));
+        assert!(!result.errors.is_empty() && !started.exists() && !is_there(), "{command}: {result:?}");
+    }
+    // Without procedures the data are still of use.
+    let copy = changed("_1_procedury.sql", &|text| text.replace("PROCEDURE `soucet`", "PROCDURE `soucet`"));
+    let result = run(item(&copy, false));
+    assert!(result.done == 8 && result.errors.len() == 1 && result.errors[0].error.contains("data jsou obnovená"), "{result:?}");
+    let found = again("r3");
+    assert!(found["zakaznici.sql"] == original["zakaznici.sql"] && found["_3_triggery.sql"] == original["_3_triggery.sql"]);
+    admin.query_drop(format!("DROP DATABASE {NEW}")).unwrap();
+
+    // The user cancels a long restoring.
+    let long = format!("INSERT INTO `prazdna` VALUES {};\n", vec!["(1)"; 200_000].join(","));
+    let copy = changed("prazdna.sql", &|text| text.replace("/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;", &format!("{}\n/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;", long.repeat(20))));
+    for overwrite in [false, true] {
+        if overwrite {
+            admin.query_drop(format!("CREATE DATABASE {NEW}")).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut cancelled = None;
+        let result = restore::run(connection, &[item(&copy, overwrite)], None, &cancel, &mut |path| {
+            if path.to_string_lossy().contains("prazdna") {
+                cancel.store(true, Ordering::Relaxed);
+                cancelled.get_or_insert_with(std::time::Instant::now);
+            }
+        });
+        assert!(result.cancelled && is_there() == overwrite, "{result:?}");
+        assert!(cancelled.unwrap().elapsed() < Duration::from_secs(20));
+        assert_eq!(result.errors.iter().filter(|error| error.error.contains("jen zčásti")).count(), usize::from(overwrite), "{result:?}");
+    }
+    admin.query_drop(format!("DROP DATABASE {NEW}")).unwrap();
+
+    // An account that can only read changes nothing.
+    let account = Account::with(database, "SELECT, SHOW VIEW");
+    let reader = account.connect();
+    let result = restore::run(&reader, &[item(&source, false)], None, &AtomicBool::new(false), &mut |_| {});
+    assert!(result.done == 0 && result.errors[0].error.contains("nejde vytvořit") && !is_there(), "{result:?}");
+    reader.disconnect();
+    // Sessions for browsing are read-only all the time.
+    assert!(connection.browse(|session| session.query_drop("DELETE FROM sal_firma.prazdna")).is_err());
 }
 
 /// A right that only seems to be to the database does not let the account replace a backup with
@@ -996,6 +1131,11 @@ fn mariadb_with_encryption() {
         let place = Place::root(&connection.server.id).join("sal_firma");
         let result = backup::run(&connection, &[place], &options, &AtomicBool::new(false), &mut |_| {});
         assert!(result.errors.is_empty() && result.done == 2, "{result:?}");
+        // Neither has the program for restoring a problem.
+        let backup = Backup::read(&options.dest.join("sal_firma")).unwrap();
+        let result = restore::run(&connection, &[Item { backup, target: "sal_zpet".into(), overwrite: false }], None, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty() && result.done == 1, "{result:?}");
+        database.admin().query_drop("DROP DATABASE sal_zpet").unwrap();
         connection.disconnect();
     }
     assert!(database.connect(Tls::Verify, None).is_err());
@@ -1004,9 +1144,293 @@ fn mariadb_with_encryption() {
 #[test]
 fn server_from_the_environment() {
     if let Some(database) = Database::given() {
-        check(&database);
-        login_file(&database);
+        // A server that is set up badly on purpose is only for the other test.
+        if std::env::var_os("SALAMANDER_TEST_AWKWARD").is_none() {
+            check(&database);
+            login_file(&database);
+        }
+        awkward(&database);
     }
+}
+
+/// Everything that makes backups of others lose letters or end in the middle.
+#[test]
+fn mariadb_with_awkward_settings() {
+    let options = [
+        "--character-set-server=latin1",
+        "--skip-character-set-client-handshake",
+        "--init-connect=SET NAMES cp1250, autocommit = 0",
+        "--sql-mode=ANSI,NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES,PAD_CHAR_TO_FULL_LENGTH,NO_ZERO_DATE",
+        "--autocommit=0",
+        "--max-allowed-packet=2M",
+        "--max-statement-time=2",
+        "--default-time-zone=+05:30",
+    ];
+    if let Some(database) = Database::start_with(false, &options) {
+        awkward(&database);
+        kills(&database);
+    }
+    // What people really have in the settings.
+    if let Some(database) = Database::start_with(false, &["--character-set-server=cp1250", "--init-connect=SET NAMES utf8"]) {
+        awkward(&database);
+    }
+    // Does not tell capital letters from others.
+    if let Some(database) = Database::start_with(false, &["--lower-case-table-names=1"]) {
+        capitals(&database);
+    }
+}
+
+/// Values come through a backup byte by byte, whatever the settings and the encodings are.
+fn awkward(database: &Database) {
+    const ENCODINGS: [&str; 12] =
+        ["latin1", "latin2", "cp1250", "cp852", "keybcs2", "macce", "utf8", "utf8mb4", "ucs2", "utf16", "cp1251", "ascii"];
+    let _created = Created::new(database, &["sal_kody"]);
+    let mut created = Created::new(database, &[]);
+    created.expect("sal_kody_nova");
+    let mut admin = database.admin();
+    // The server runs `init_connect` only for those who are no administrators.
+    let rights = "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, LOCK TABLES, CREATE VIEW, SHOW VIEW, TRIGGER, \
+                  EVENT, CREATE ROUTINE, ALTER ROUTINE, EXECUTE";
+    let account = Account::granted(database, &[(rights, "sal_kody"), (rights, "sal_kody_nova")]);
+    let connection = account.connect();
+    let mut session = connection.writable_session().unwrap();
+    let mut run = |statement: &str| session.query_drop(statement).unwrap_or_else(|error| panic!("{error}: {statement}"));
+    run("ALTER DATABASE sal_kody CHARACTER SET cp1250");
+    run("USE sal_kody");
+    let columns: Vec<String> = ENCODINGS.iter().map(|name| format!("c_{name} VARCHAR(60) CHARACTER SET {name}")).collect();
+    run(&format!("CREATE TABLE `žluťoučká tabulka` (id INT PRIMARY KEY AUTO_INCREMENT, `sloupec ěšč` INT COMMENT 'řeřicha', {}) COMMENT 'Příliš žluťoučký kůň'", columns.join(", ")));
+    let texts = [
+        "Příliš žluťoučký kůň úpěl ďábelské ódy".to_owned(),
+        "ĚŠČŘŽÝÁÍÉÚŮŤĎŇÓ \\\\ \\' \" ` % _".to_owned(),
+        "řádek\\nřádek\\r\\n\\t\\0\\Z;\\n-- Dump completed\\nDELIMITER ;;\\n".to_owned(),
+        "končí mezerou  ".to_owned(),
+        String::new(),
+    ];
+    for text in &texts {
+        for name in ENCODINGS {
+            run(&format!("INSERT IGNORE INTO `žluťoučká tabulka` (c_{name}) VALUES ('{text}')"));
+        }
+    }
+    // UTF-8 in a column that says latin1: what programs with a wrong encoding leave there. It is
+    // for the user to repair; the backup must not make it worse.
+    run("INSERT INTO `žluťoučká tabulka` (c_latin1, c_utf8mb4, c_utf16) VALUES (x'C59965C599C2A080FF', '😀 a ů', '😀')");
+    run("CREATE TABLE hodnoty (id BIGINT UNSIGNED, d DOUBLE, n DECIMAL(65,30), b VARBINARY(300), l LONGBLOB, e ENUM('žába','kůň') CHARACTER SET cp1250, \
+         s SET('á','č') CHARACTER SET latin2, t TIMESTAMP NULL, dt DATETIME(6), z DATE, y YEAR, bi BIT(64), j JSON, g BIGINT AS (y + 1) STORED)");
+    let all: String = (0..=255u8).map(|byte| format!("{byte:02x}")).collect();
+    run(&format!("INSERT INTO hodnoty (id, d, n, b, l, e, s, t, dt, z, y, bi, j) VALUES \
+         (18446744073709551614, 1.7976931348623157e308, 12345678901234567890123456789012345.123456789012345678901234567890, x'{all}', x'{all}', 'kůň', 'á,č', \
+          '2026-03-29 02:30:00', '2026-12-31 23:59:59.999999', '0000-00-00', 2026, b'1', '{{\"klíč\": \"ů\"}}'), \
+         (0, 0.1, -0.1, '', NULL, NULL, '', NULL, NULL, NULL, NULL, NULL, NULL), (1, 0.30000000000000004, 1, x'5c27220a0d001a', REPEAT('x', 700000), 'žába', 'č', \
+          '2026-10-25 02:30:00', '0000-00-00 00:00:00', '2026-02-28', 1901, b'0', '[]')"));
+    // An encoding with two bytes, whose second byte can be a backslash, and zero as a number.
+    run("CREATE TABLE nula (id INT PRIMARY KEY AUTO_INCREMENT, t VARCHAR(20) CHARACTER SET sjis, u TEXT CHARACTER SET gbk)");
+    run("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
+    run("INSERT INTO nula VALUES (0, x'955C8E5C', x'815C'), (5, NULL, 'x')");
+    run("SET SESSION sql_mode = ''");
+    run("CREATE VIEW pohled AS SELECT id, 'žlutá ěšč' AS `barva ř` FROM nula WHERE CONCAT('ř', id) <> 'ř9'");
+    // Made by a program in another encoding, and then the database gets another one.
+    let latin2 = b"SET NAMES latin2;\n\
+        CREATE PROCEDURE postup(x VARCHAR(20)) COMMENT '\xf8e\xf8icha' SELECT '\xe8e\xb9tina', x;\n\
+        CREATE EVENT udalost ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 02:00:00' DO SELECT '\xe8';\n";
+    let client = dump::find_client(None, connection.is_mariadb).unwrap();
+    dump::feed(&client, &connection, "sal_kody", Box::new(&latin2[..]), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    // MySQL has a binary log, and then usually only an administrator may make triggers.
+    let trigger = b"SET NAMES latin2;\nCREATE TRIGGER spoust BEFORE INSERT ON nula FOR EACH ROW SET NEW.t = CONCAT(NEW.t, '\xe8');\n";
+    let created_trigger = dump::feed(&client, &connection, "sal_kody", Box::new(&trigger[..]), &AtomicBool::new(false), &mut |_| {});
+    let has_trigger = created_trigger.is_ok();
+    assert!(has_trigger || created_trigger.unwrap_err().contains("ERROR 1419 "));
+    session.query_drop("ALTER DATABASE sal_kody CHARACTER SET latin1").unwrap();
+    if connection.is_mariadb {
+        session.query_drop("CREATE SEQUENCE poradi START WITH 7 INCREMENT BY 3").unwrap();
+        session.query_drop("SELECT NEXTVAL(poradi)").unwrap();
+    }
+    drop(session);
+
+    // Every value of every table in hexadecimal digits, and what routines are made of.
+    let content = |database: &str| {
+        let mut session = connection.job_session().unwrap();
+        session.query_drop("SET SESSION time_zone = '+00:00'").unwrap();
+        let mut content = Vec::new();
+        let columns = rows(&mut session, &format!("SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{database}' ORDER BY TABLE_NAME, ORDINAL_POSITION")).unwrap();
+        for column in &columns {
+            let (table, name) = (column[0].as_deref().unwrap(), column[1].as_deref().unwrap());
+            let statement = format!("SELECT HEX(CAST({} AS BINARY)) FROM {}.{}", quote(name), quote(database), quote(table));
+            content.push(format!("{column:?} {:?}", rows(&mut session, &statement).unwrap()));
+        }
+        for (what, name) in [("PROCEDURE", "postup"), ("TRIGGER", "spoust"), ("EVENT", "udalost")] {
+            if what == "TRIGGER" && !has_trigger {
+                continue;
+            }
+            let mut row: mysql::Row = session.query_first(format!("SHOW CREATE {what} {}.{name}", quote(database))).unwrap().unwrap();
+            // MySQL also tells when a trigger was made.
+            content.push(format!("{:?}", (0..row.len().min(6)).map(|index| row.take::<mysql::Value, _>(index)).collect::<Vec<_>>()));
+        }
+        let encoding: Option<String> = session.query_first(format!("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{database}'")).unwrap();
+        content.push(format!("{encoding:?}"));
+        content
+    };
+    let same = |found: &[String], expected: &[String]| {
+        assert_eq!(found.len(), expected.len());
+        for (found, expected) in found.iter().zip(expected) {
+            assert!(found == expected, "{found:.3000}\n---- instead of ----\n{expected:.3000}");
+        }
+    };
+    let backup = |name: &str, format: Format| {
+        let options = Options { dest: database.temp.path().join(name), format, overwrite: false, program: None };
+        let place = Place::root(&connection.server.id).join("sal_kody");
+        let result = backup::run(&connection, &[place], &options, &AtomicBool::new(false), &mut |_| {});
+        (options.dest.join("sal_kody"), result)
+    };
+    if connection.imposed_encoding().unwrap().is_some() {
+        // The program for backups would write other names.
+        let (directory, result) = backup("w0", Format::Sql);
+        assert!(result.errors.len() == 1 && result.errors[0].error.contains("s diakritikou") && !directory.exists(), "{:?}", result.errors);
+        let (directory, result) = backup("w0", Format::Csv);
+        assert!(result.errors.is_empty() && directory.join("žluťoučká tabulka.csv").is_file(), "{:?}", result.errors);
+        let mut session = connection.writable_session().unwrap();
+        session.query_drop("RENAME TABLE sal_kody.`žluťoučká tabulka` TO sal_kody.tabulka").unwrap();
+        session.query_drop("ALTER TABLE sal_kody.tabulka CHANGE `sloupec ěšč` sloupec INT COMMENT 'řeřicha'").unwrap();
+        session.query_drop("CREATE OR REPLACE VIEW sal_kody.pohled AS SELECT id, 'žlutá ěšč' AS barva FROM sal_kody.nula").unwrap();
+    }
+    let before = content("sal_kody");
+    let backup = |name: &str| backup(name, Format::Sql);
+    let restore = |directory: &Path, overwrite: bool| {
+        let item = Item { backup: Backup::read(directory).unwrap(), target: "sal_kody_nova".into(), overwrite };
+        restore::run(&connection, &[item], None, &AtomicBool::new(false), &mut |_| {})
+    };
+    let (directory, result) = backup("w1");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let result = restore(&directory, false);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    same(&content("sal_kody_nova"), &before);
+    // Nothing that the server only warns about stays a secret.
+    let hodnoty = directory.join("hodnoty.sql");
+    let text = fs::read_to_string(&hodnoty).unwrap();
+    fs::write(&hodnoty, text.replace("`y` year(4)", "`y` tinyint(4)").replace("`y` year ", "`y` tinyint ")).unwrap();
+    let result = restore(&directory, true);
+    assert!(result.errors.len() == 1 && result.errors[0].error.contains("změnil") && result.errors[0].error.contains("'y'"), "{:?}", result.errors);
+    fs::write(&hodnoty, text).unwrap();
+    // Neither the original one nor the encoding of a replaced one is any different.
+    same(&content("sal_kody"), &before);
+    admin.query_drop("ALTER DATABASE sal_kody_nova CHARACTER SET utf8mb4").unwrap();
+    let result = restore(&directory, true);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let mut replaced = content("sal_kody_nova");
+    assert!(replaced.pop().unwrap().contains("utf8mb4"));
+    same(&replaced, &before[..before.len() - 1]);
+    // A failure among the routines does not leave it changed either.
+    let events = directory.join("_4_udalosti.sql");
+    let text = fs::read(&events).unwrap();
+    let position = text.windows(6).position(|part| part == b"EVENT ").unwrap();
+    let position = position + text[position..].windows(9).position(|part| part == b"`udalost`").unwrap();
+    let begin = text[position + 9..].windows(9).position(|part| part == b"`udalost`").unwrap() + position + 9;
+    let broken = [&text[..begin], b"###", &text[begin..]].concat();
+    fs::write(&events, broken).unwrap();
+    let result = restore(&directory, true);
+    assert!(result.errors.len() == 1 && result.errors[0].error.contains("data jsou obnovená"), "{:?}", result.errors);
+    assert!(content_encoding(&mut admin, "sal_kody_nova").contains("utf8mb4"));
+    admin.query_drop("DROP DATABASE sal_kody_nova").unwrap();
+
+    // What the program for backups cannot write is told, and the rest is there.
+    let mut session = connection.writable_session().unwrap();
+    session.query_drop("CREATE TABLE sal_kody.ztraty (id INT, w VARCHAR(9) CHARACTER SET cp1250, f FLOAT, g FLOAT(10,2))").unwrap();
+    session.query_drop("INSERT INTO sal_kody.ztraty VALUES (1, 'ěšč', 1.5, 1.23), (2, x'81', 0.1, 1234567.25), (3, NULL, 16777215, NULL)").unwrap();
+    let (directory, result) = backup("w2");
+    let errors: Vec<&str> = result.errors.iter().map(|error| error.error.as_str()).collect();
+    assert!(errors.len() == 2 && errors[0].contains("cp1250 nemají význam, je 1.") && errors[1].contains("„f“") && errors[1].contains("je 1."), "{errors:?}");
+    assert!(directory.join("ztraty.sql").is_file());
+    session.query_drop("DROP TABLE sal_kody.ztraty").unwrap();
+
+    // A row that the server would not take back is known before anything begins.
+    let limit: u64 = session.query_first("SELECT @@max_allowed_packet").unwrap().unwrap();
+    // Settings of a server change only when it is there for this.
+    if limit <= 4 << 20 && (database.process.is_some() || std::env::var_os("SALAMANDER_TEST_AWKWARD").is_some()) {
+        session.query_drop(format!("INSERT INTO sal_kody.hodnoty (id, l) VALUES (9, REPEAT('x', {}))", limit * 3 / 4)).unwrap();
+        let (directory, result) = backup("w3");
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let result = restore(&directory, false);
+        assert!(result.errors.len() == 1 && result.errors[0].error.contains(&format!("max_allowed_packet = {}", limit * 2)), "{:?}", result.errors);
+        assert!(restore::existing(&connection, &["sal_kody_nova".into()]).unwrap().is_empty());
+        admin.query_drop(format!("SET GLOBAL max_allowed_packet = {}", limit * 2)).unwrap();
+        let connection = account.connect();
+        let item = Item { backup: Backup::read(&directory).unwrap(), target: "sal_kody_nova".into(), overwrite: false };
+        let result = restore::run(&connection, &[item], None, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        connection.disconnect();
+        same(&content("sal_kody_nova"), &content("sal_kody"));
+        admin.query_drop(format!("SET GLOBAL max_allowed_packet = {limit}")).unwrap();
+    }
+    connection.disconnect();
+}
+
+fn content_encoding(session: &mut mysql::Conn, database: &str) -> String {
+    let statement = format!("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{database}'");
+    session.query_first(statement).unwrap().unwrap()
+}
+
+/// The connection ends in the middle of restoring. Only for a server of our own.
+fn kills(database: &Database) {
+    let _created = Created::new(database, &["sal_kody"]);
+    let mut admin = database.admin();
+    admin.query_drop("SET SESSION max_statement_time = 0").unwrap();
+    admin.query_drop("CREATE TABLE sal_kody.velka (a VARCHAR(200))").unwrap();
+    admin.query_drop("INSERT INTO sal_kody.velka SELECT REPEAT('ž', 90) FROM information_schema.COLUMNS").unwrap();
+    for _ in 0..6 {
+        admin.query_drop("INSERT INTO sal_kody.velka SELECT * FROM sal_kody.velka").unwrap();
+    }
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    let options = Options { dest: database.temp.path().join("k"), format: Format::Sql, overwrite: false, program: None };
+    let result = backup::run(&connection, &[Place::root(&connection.server.id).join("sal_kody")], &options, &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let backup = Backup::read(&options.dest.join("sal_kody")).unwrap();
+    let mut killed = false;
+    let result = restore::run(&connection, &[Item { backup, target: "sal_kody_nova".into(), overwrite: false }], None, &AtomicBool::new(false), &mut |_| {
+        if !killed {
+            let clients: Vec<u64> = admin.query("SELECT ID FROM information_schema.PROCESSLIST WHERE DB = 'sal_kody_nova'").unwrap();
+            for client in clients {
+                killed |= admin.query_drop(format!("KILL {client}")).is_ok();
+            }
+        }
+    });
+    assert!(killed && result.done == 0 && result.errors.len() == 1 && result.errors[0].error.contains("odstranil"), "{killed} {result:?}");
+    assert!(restore::existing(&connection, &["sal_kody_nova".into()]).unwrap().is_empty());
+    connection.disconnect();
+}
+
+/// The backup is from a server that knows capital letters.
+fn capitals(database: &Database) {
+    let _created = Created::new(database, &["sal_kody"]);
+    database.admin().query_drop("CREATE TABLE sal_kody.tabulka (a INT)").unwrap();
+    database.admin().query_drop("CREATE VIEW sal_kody.prvni AS SELECT 1 AS a").unwrap();
+    database.admin().query_drop("CREATE VIEW sal_kody.druhy AS SELECT 2 AS a").unwrap();
+    let connection = database.connect(Tls::Auto, None).unwrap();
+    assert_eq!(restore::existing(&connection, &["SAL_Kody".into(), "jina".into()]).unwrap(), ["SAL_Kody"]);
+    let options = Options { dest: database.temp.path().join("c"), format: Format::Sql, overwrite: false, program: None };
+    let result = backup::run(&connection, &[Place::root(&connection.server.id).join("sal_kody")], &options, &AtomicBool::new(false), &mut |_| {});
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let directory = options.dest.join("sal_kody");
+    let refused = || {
+        let item = Item { backup: Backup::read(&directory).unwrap(), target: "sal_kody_nova".into(), overwrite: false };
+        let result = restore::run(&connection, &[item], None, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.len() == 1 && result.errors[0].error.contains("velikostí písmen"), "{result:?}");
+        assert!(restore::existing(&connection, &["sal_kody_nova".into()]).unwrap().is_empty());
+    };
+    // Two views, and a view with a table.
+    let views = directory.join("_2_pohledy.sql");
+    let text = fs::read_to_string(&views).unwrap();
+    for other in ["Prvni", "TABULKA"] {
+        fs::write(&views, text.replace("`druhy`", &format!("`{other}`"))).unwrap();
+        refused();
+    }
+    fs::write(&views, text).unwrap();
+    let text = fs::read_to_string(directory.join("tabulka.sql")).unwrap();
+    fs::write(directory.join("TABULKA%2.sql"), text.replace("`tabulka`", "`Tabulka`")).unwrap();
+    let list = fs::read_to_string(directory.join("_0_databaze.sql")).unwrap();
+    let list = list.replace("--   tabulka.sql\n", "--   tabulka.sql\n--   TABULKA%2.sql\n").replace("souborů: 3", "souborů: 4");
+    fs::write(directory.join("_0_databaze.sql"), list).unwrap();
+    refused();
+    connection.disconnect();
 }
 
 /// The program of MySQL must not go to a server from the user's login file instead of ours.

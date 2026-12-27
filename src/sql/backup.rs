@@ -13,11 +13,11 @@ use crate::model::{format_bytes, OpError};
 use crate::remote::log;
 
 /// Files of a database besides the tables, in the order in which they are to be restored.
-const DATABASE: &str = "_0_databaze.sql";
-const ROUTINES: &str = "_1_procedury.sql";
-const VIEWS: &str = "_2_pohledy.sql";
-const TRIGGERS: &str = "_3_triggery.sql";
-const EVENTS: &str = "_4_udalosti.sql";
+pub const DATABASE: &str = "_0_databaze.sql";
+pub const ROUTINES: &str = "_1_procedury.sql";
+pub const VIEWS: &str = "_2_pohledy.sql";
+pub const TRIGGERS: &str = "_3_triggery.sql";
+pub const EVENTS: &str = "_4_udalosti.sql";
 /// The list of all files at the end of [`DATABASE`].
 const FILES: &str = "-- Soubory zálohy:\n";
 const FILE: &str = "--   ";
@@ -86,7 +86,7 @@ const TABLE_TRIGGERS: &str = ".triggery.sql";
 
 /// Files of an earlier backup by its [`DATABASE`]. Other files in the directory are not ours.
 /// When the list cannot be understood, it is not known what to replace.
-fn listed(path: &Path) -> Result<Vec<String>, String> {
+pub fn listed(path: &Path) -> Result<Vec<String>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -259,6 +259,48 @@ struct Job<'a> {
     progress: &'a mut dyn FnMut(&Path),
 }
 
+/// Encodings all of whose bytes have a counterpart in Unicode, so that a backup in UTF-8 has
+/// everything. Others have holes, e.g. five bytes of cp1250, and what is there becomes `?`.
+const WHOLE_ENCODINGS: [&str; 19] = [
+    "utf8mb4", "utf8mb3", "utf8", "ucs2", "utf16", "utf16le", "utf32", "latin1", "latin2", "latin5", "latin7", "cp850", "cp852", "cp866",
+    "keybcs2", "koi8r", "koi8u", "macce", "macroman",
+];
+
+/// What the program for backups writes differently without saying a word.
+struct Loss {
+    column: String,
+    /// The encoding of texts; `None` for FLOAT, of which servers show only six digits.
+    encoding: Option<String>,
+}
+
+impl Loss {
+    /// Is true for a value that is not whole in a backup.
+    fn condition(&self) -> String {
+        let column = quote(&self.column);
+        match &self.encoding {
+            Some(encoding) => {
+                format!("CAST(CONVERT(CONVERT({column} USING utf8mb4) USING {encoding}) AS BINARY) <> CAST({column} AS BINARY)")
+            }
+            // Farther than half of the distance between two neighbouring numbers of the type.
+            None => format!("{column} <> 0 AND ABS((CONCAT({column}) + 0e0) - ({column} + 0e0)) > POW(2, FLOOR(LOG2(ABS({column} + 0e0))) - 24)"),
+        }
+    }
+
+    fn describe(&self, table: &str, values: &str) -> String {
+        let column = &self.column;
+        match &self.encoding {
+            Some(encoding) => format!(
+                "tabulka „{table}“, sloupec „{column}“: hodnot se znaky, které v kódování {encoding} nemají význam, je {values}. \
+                 V záloze jsou místo nich otazníky"
+            ),
+            None => format!(
+                "tabulka „{table}“, sloupec „{column}“: hodnot typu FLOAT s více než 6 platnými číslicemi je {values}. V záloze jsou \
+                 zaokrouhlené, protože je tak server vypisuje; přesně se zálohují typy DOUBLE a DECIMAL"
+            ),
+        }
+    }
+}
+
 /// Copies databases, or tables of one database, to a directory (blocking).
 pub fn run(connection: &Connection, places: &[Place], options: &Options, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> JobResult {
     let mut result = JobResult::default();
@@ -340,6 +382,7 @@ impl Job<'_> {
         } else {
             let earlier = if self.options.overwrite { listed(&directory.join(DATABASE))? } else { Vec::new() };
             self.check_rights(database, &earlier)?;
+            self.check_letters(database, &[])?;
             let counts = self.counts(database)?;
             let mut statement = self.create_statement(database)?;
             for (what, _) in ["Procedury a funkce", "Triggery", "Události"].into_iter().zip(counts).filter(|(_, count)| *count == 0) {
@@ -349,6 +392,7 @@ impl Job<'_> {
             files.push(DATABASE.to_owned());
             if !tables.is_empty() {
                 self.dump_tables(database, &[], &tables, &views, &staging, &mut names, &mut files)?;
+                self.losses(database, &tables, errors)?;
             }
             // The definitions have line breaks of their own, so each kind is a separate file.
             // What cannot be read of them does not spoil the backup of the data.
@@ -405,6 +449,7 @@ impl Job<'_> {
         expected.extend_from_slice(&view_files);
         let mut triggers = Vec::new();
         if !is_csv {
+            self.check_letters(database, chosen)?;
             let with_triggers = self.with_triggers(database)?;
             for table in &tables {
                 let file = planned.add(table, TABLE_TRIGGERS);
@@ -432,6 +477,7 @@ impl Job<'_> {
         } else {
             if !tables.is_empty() {
                 self.dump_tables(database, &tables, &tables, &[], &staging, &mut names, &mut files)?;
+                self.losses(database, &tables, errors)?;
             }
             for (view, file) in views.iter().zip(&view_files) {
                 let request = Request { database, tables: &[view], ignored: &[], options: &["--skip-triggers"] };
@@ -468,8 +514,9 @@ impl Job<'_> {
         let create = row.into_iter().nth(1).flatten().ok_or("server neprozradil nastavení databáze")?;
         Ok(format!(
             "-- Záloha databáze {}, Salamander RS\n\
-             -- Obnova: tento soubor, potom soubory tabulek a nakonec soubory _1 až _4 podle čísel.\n\
-             -- Např. mariadb --comments --default-character-set=utf8mb4 -u uživatel -p databáze < tabulka.sql\n\
+             -- Obnova: F5 z této složky do panelu s databázovým serverem. Ručně: tento soubor,\n\
+             -- potom soubory tabulek a nakonec soubory _1 až _4 podle čísel,\n\
+             -- např. mariadb --comments --default-character-set=utf8mb4 -u uživatel -p databáze < tabulka.sql\n\
              -- (bez --comments by z procedur a triggerů zmizely komentáře).\n\
              -- Každý soubor nahradí stejnojmenné tabulky v databázi, do které se obnovuje.\n\
              {create};\nUSE {};\n",
@@ -549,6 +596,87 @@ impl Job<'_> {
         .map_err(|failure| failure.message)?;
         files.extend(named);
         Ok(())
+    }
+
+    /// The programs for backups ask for UTF-8 only when they connect. They read data right even
+    /// when the server has not listened, but they would garble names in their statements.
+    /// Without `chosen` tables it is about the whole database.
+    fn check_letters(&mut self, database: &str, chosen: &[&str]) -> Result<(), String> {
+        let Some(encoding) = self.connection.imposed_encoding()? else { return Ok(()) };
+        let here = |column: &str| super::matches(column, database);
+        let mut statement = format!("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE {}", here("TABLE_SCHEMA"));
+        if chosen.is_empty() {
+            for (table, schema, name) in
+                [("ROUTINES", "ROUTINE_SCHEMA", "ROUTINE_NAME"), ("TRIGGERS", "TRIGGER_SCHEMA", "TRIGGER_NAME"), ("EVENTS", "EVENT_SCHEMA", "EVENT_NAME")]
+            {
+                statement += &format!(" UNION ALL SELECT '', {name} FROM information_schema.{table} WHERE {}", here(schema));
+            }
+        }
+        let found = self.connection.browse(|session| rows(session, &statement))?;
+        let names = found.iter().filter(|row| chosen.is_empty() || row[0].as_deref().is_some_and(|table| chosen.contains(&table)));
+        let name = std::iter::once(database).chain(names.flatten().flatten().map(String::as_str)).find(|name| !name.is_ascii());
+        let Some(name) = name else { return Ok(()) };
+        Err(format!(
+            "server vnucuje tomuto účtu kódování {encoding} (nastavením init_connect nebo skip-character-set-client-handshake) a program \
+             pro zálohu by v něm poškodil jména s diakritikou, např. „{name}“. Zálohujte do CSV, nebo správce serveru požádejte, aby v tom \
+             nastavení uvedl utf8mb4"
+        ))
+    }
+
+    /// Finds values that are not whole in the backup and tells about them. The rest is of use.
+    fn losses(&mut self, database: &str, tables: &[&str], errors: &mut Vec<OpError>) -> Result<(), String> {
+        let statement = format!(
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE {} ORDER BY TABLE_NAME, ORDINAL_POSITION",
+            super::matches("TABLE_SCHEMA", database)
+        );
+        let mut suspects: Vec<(String, Vec<Loss>)> = Vec::new();
+        for row in self.connection.browse(|session| rows(session, &statement))? {
+            let Ok([Some(table), Some(column), Some(kind), encoding]) = <[_; 4]>::try_from(row) else { continue };
+            let encoding = encoding.filter(|name| !WHOLE_ENCODINGS.contains(&name.as_str()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+            if !tables.contains(&table.as_str()) || encoding.is_none() && !kind.eq_ignore_ascii_case("float") {
+                continue;
+            }
+            let loss = Loss { column, encoding };
+            match suspects.last_mut().filter(|(last, _)| *last == table) {
+                Some((_, losses)) => losses.push(loss),
+                None => suspects.push((table, vec![loss])),
+            }
+        }
+        if suspects.is_empty() {
+            return Ok(());
+        }
+        let mut session = self.connection.job_session()?;
+        let number = session.connection_id();
+        let (cancel, progress) = (self.cancel, &mut self.progress);
+        let connection = self.connection;
+        let stop = || cancel.load(Ordering::Relaxed);
+        connection.stoppable(number, stop, || {
+            for (table, losses) in suspects {
+                if stop() {
+                    break;
+                }
+                (progress)(Path::new(&format!("{database}.{table} — kontrola hodnot")));
+                let sums: Vec<String> = losses.iter().map(|loss| format!("COALESCE(SUM({}), 0)", loss.condition())).collect();
+                let statement = format!("SELECT {} FROM {}.{}", sums.join(", "), quote(database), quote(&table));
+                let mut note = |error: String| {
+                    let source = Path::new(database).join(&table);
+                    log::log(&connection.label(), "WARNING", &format!("záloha {}: {error}", source.to_string_lossy()));
+                    errors.push(OpError { source, target: None, error });
+                };
+                match rows(&mut session, &statement) {
+                    Ok(found) => {
+                        for (loss, count) in losses.iter().zip(found.into_iter().flatten()) {
+                            if let Some(count) = count.filter(|count| count != "0") {
+                                note(loss.describe(&table, &count));
+                            }
+                        }
+                    }
+                    Err(_) if stop() => break,
+                    Err(error) => note(format!("nepodařilo se ověřit, že jsou v záloze všechny hodnoty přesně: {}", describe(&error))),
+                }
+            }
+        });
+        self.check()
     }
 
     /// Other parts of a backup. An error is only noted; the rest of the backup is of use.

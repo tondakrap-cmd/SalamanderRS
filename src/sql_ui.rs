@@ -59,7 +59,8 @@ pub fn backup_dialog(parent: &gtk::ApplicationWindow, message: &str, dest: &Path
     focus.grab_focus();
 }
 
-/// Page of the settings; the path is the state of the action `win.dump-program`.
+/// Page of the settings; the path is the state of the action `win.dump-program`. The window
+/// has actions of the main one.
 pub fn settings_page(window: &gtk::Window, parent: &gtk::ApplicationWindow) -> gtk::Widget {
     const ACTION: &str = "dump-program";
     let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -81,9 +82,25 @@ pub fn settings_page(window: &gtk::Window, parent: &gtk::ApplicationWindow) -> g
     page.append(&row);
     let hint = note(
         "Cesta k mariadb-dump nebo mysqldump. Potřebuje ho jen záloha do SQL (F5 z databázového \
-         serveru); instaluje se s klientskými programy MariaDB nebo MySQL.",
+         serveru); instaluje se s klientskými programy MariaDB nebo MySQL. Obnova používá program \
+         mariadb nebo mysql, který bývá ve stejné složce.",
     );
     hint.set_margin_start(12);
+    page.append(&hint);
+    let heading = gtk::Label::new(None);
+    heading.set_markup("<b>Obnova ze zálohy</b>");
+    heading.set_xalign(0.0);
+    heading.set_margin_top(12);
+    page.append(&heading);
+    let protect = gtk::CheckButton::with_label("Při obnově nepřepisovat existující databázi");
+    protect.set_action_name(Some("win.protect-databases"));
+    protect.set_margin_start(12);
+    page.append(&protect);
+    let hint = note(
+        "Obnovit pak jde jen pod jménem, které na serveru ještě není. Bez této volby se program před \
+         přepsáním zeptá; tabulky ze zálohy nahradí stejnojmenné a nejde to vrátit.",
+    );
+    hint.set_margin_start(40);
     page.append(&hint);
     let weak_parent = parent.downgrade();
     entry.connect_changed(move |entry| {

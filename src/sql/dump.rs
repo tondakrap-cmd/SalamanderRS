@@ -307,19 +307,29 @@ impl Warnings {
 }
 
 /// The longest statement in the file, in bytes. A line break in data is escaped, so a line that
-/// ends with a semicolon ends a statement.
+/// ends with a semicolon ends a statement. A routine has semicolons inside, so another delimiter
+/// is set around it.
 pub fn longest_statement(path: &Path, cancel: &AtomicBool) -> io::Result<u64> {
     let mut input = BufReader::with_capacity(256 * 1024, fs::File::open(path)?);
     let (mut longest, mut current) = (0, 0);
     let mut line = Vec::new();
+    let mut delimiter = b";".to_vec();
+    let mut begins = true;
     while !cancel.load(Ordering::Relaxed) {
         line.clear();
         if (&mut input).take(LINE_PART).read_until(b'\n', &mut line)? == 0 {
             break;
         }
+        let is_beginning = std::mem::replace(&mut begins, line.ends_with(b"\n"));
+        let text = line.trim_ascii_end();
+        if let Some(next) = text.strip_prefix(b"DELIMITER ").filter(|_| is_beginning) {
+            delimiter = next.to_vec();
+            current = 0;
+            continue;
+        }
         current += line.len() as u64;
         longest = longest.max(current);
-        if line.ends_with(b";\n") || line.ends_with(b";\r\n") {
+        if begins && text.ends_with(&delimiter) {
             current = 0;
         }
     }
@@ -583,6 +593,25 @@ mod tests {
     const OUTPUT: &str = "-- MariaDB dump\n\nSET a;\n\n--\n-- Table structure for table `a``b`\n--\n\nCREATE 1;\n\
         INSERT INTO x VALUES ('-- Table structure for table `c`');\n\n--\n-- Table structure for table `c`\n--\n\n\
         CREATE 2;\n/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n\nRESTORE;\n\n-- Dump completed on 2026\n";
+
+    #[test]
+    fn length_of_statements() {
+        let temp = tempfile::tempdir().unwrap();
+        let longest = |text: &str| {
+            let path = temp.path().join("x");
+            fs::write(&path, text).unwrap();
+            longest_statement(&path, &AtomicBool::new(false)).unwrap()
+        };
+        assert_eq!(longest(""), 0);
+        assert_eq!(longest("a;\nINSERT\n(1);\nb;\r\n"), 12);
+        // The whole routine is one statement.
+        let body = "  SELECT 1;\n".repeat(1000);
+        let routine = format!("CREATE PROCEDURE a()\nBEGIN\n{body}END ;;\n");
+        assert_eq!(longest(&format!("SET a ;\nDELIMITER ;;\n{routine}DELIMITER ;\nSET b;\nSET c;\n")), routine.len() as u64);
+        assert_eq!(longest("DELIMITER ;;\nx;\ny ;;\nDELIMITER ;\na;\nb;\nc;\nd;\n"), 8);
+        let long = "x".repeat(3 << 20);
+        assert_eq!(longest(&format!("a;\n{long};\nb;\n")), long.len() as u64 + 2);
+    }
 
     #[test]
     fn output_is_divided_into_tables() {

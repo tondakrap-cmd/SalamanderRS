@@ -223,7 +223,7 @@ složka, tím větší plocha
   - na nastavení kódování serveru nezáleží, spojení si program nastavuje sám na utf8mb4. Když server
     při obnově přesto nějakou hodnotu změní, program to ohlásí a databázi nechá, jak je
   - co by selhalo, zjistí program předem a nic nezmění: neúplnou zálohu, příkaz delší než
-    `max_allowed_packet` serveru nebo tabulky lišící se jen velikostí písmen na serveru, který je
+    `max_allowed_packet` serveru nebo tabulky a pohledy lišící se jen velikostí písmen na serveru, který je
     nerozlišuje
   - obnovu dělá program `mariadb` nebo `mysql`, který bývá ve stejné složce jako `mariadb-dump`
 - dvě věci program pro zálohu zapíše jinak, než jsou v databázi, a Salamander na ně po záloze

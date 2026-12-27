@@ -81,13 +81,17 @@ fn renamed(text: &[u8], original: &str, target: &str) -> Vec<u8> {
     result
 }
 
-/// The name of the table from the beginning of its file.
-fn table_name(path: &Path) -> std::io::Result<Option<String>> {
+/// The name of the table from the beginning of its file, or names of all views from theirs.
+fn names(directory: &Path, file: &str) -> std::io::Result<Vec<String>> {
+    let is_views = file == VIEWS;
     let mut text = Vec::new();
-    fs::File::open(path)?.take(16 * 1024).read_to_end(&mut text)?;
+    fs::File::open(directory.join(file))?.take(if is_views { u64::MAX } else { 16 * 1024 }).read_to_end(&mut text)?;
     let text = String::from_utf8_lossy(&text);
-    let name = text.lines().find_map(|line| line.strip_prefix("-- Table structure for table ").or_else(|| line.strip_prefix("-- Sequence structure for ")));
-    Ok(name.map(str::to_owned))
+    let headings: &[&str] =
+        if is_views { &["-- Final view structure for view "] } else { &["-- Table structure for table ", "-- Sequence structure for "] };
+    let found = text.lines().filter_map(|line| headings.iter().find_map(|heading| line.strip_prefix(heading))).map(str::to_owned);
+    // Data in the file of a table can look like another heading.
+    Ok(found.take(if is_views { usize::MAX } else { 1 }).collect())
 }
 
 impl Backup {
@@ -302,17 +306,19 @@ impl Job<'_> {
         Ok(done)
     }
 
-    /// One of two tables whose names differ only in case would silently replace the other one.
+    /// One of two tables or views whose names differ only in case would silently replace the other one.
     fn check_names(&self, backup: &Backup) -> Result<(), String> {
         if is_case_sensitive(self.connection)? {
             return Ok(());
         }
-        let mut names = std::collections::HashMap::new();
+        let mut known = std::collections::HashMap::new();
         for file in &backup.files {
-            let name = table_name(&backup.directory.join(file)).map_err(|error| format!("{file}: {error}"))?;
-            let Some(name) = name else { continue };
-            if let Some(other) = names.insert(name.to_lowercase(), name.clone()) {
-                return Err(format!("tabulky {other} a {name} se liší jen velikostí písmen a tento server je nerozlišuje. Nic se nezměnilo"));
+            for name in names(&backup.directory, file).map_err(|error| format!("{file}: {error}"))? {
+                if let Some(other) = known.insert(name.to_lowercase(), name.clone()) {
+                    return Err(format!(
+                        "tabulky nebo pohledy {other} a {name} se liší jen velikostí písmen a tento server je nerozlišuje. Nic se nezměnilo"
+                    ));
+                }
             }
         }
         Ok(())

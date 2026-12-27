@@ -1402,21 +1402,34 @@ fn kills(database: &Database) {
 fn capitals(database: &Database) {
     let _created = Created::new(database, &["sal_kody"]);
     database.admin().query_drop("CREATE TABLE sal_kody.tabulka (a INT)").unwrap();
+    database.admin().query_drop("CREATE VIEW sal_kody.prvni AS SELECT 1 AS a").unwrap();
+    database.admin().query_drop("CREATE VIEW sal_kody.druhy AS SELECT 2 AS a").unwrap();
     let connection = database.connect(Tls::Auto, None).unwrap();
     assert_eq!(restore::existing(&connection, &["SAL_Kody".into(), "jina".into()]).unwrap(), ["SAL_Kody"]);
     let options = Options { dest: database.temp.path().join("c"), format: Format::Sql, overwrite: false, program: None };
     let result = backup::run(&connection, &[Place::root(&connection.server.id).join("sal_kody")], &options, &AtomicBool::new(false), &mut |_| {});
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let directory = options.dest.join("sal_kody");
+    let refused = || {
+        let item = Item { backup: Backup::read(&directory).unwrap(), target: "sal_kody_nova".into(), overwrite: false };
+        let result = restore::run(&connection, &[item], None, &AtomicBool::new(false), &mut |_| {});
+        assert!(result.errors.len() == 1 && result.errors[0].error.contains("velikostí písmen"), "{result:?}");
+        assert!(restore::existing(&connection, &["sal_kody_nova".into()]).unwrap().is_empty());
+    };
+    // Two views, and a view with a table.
+    let views = directory.join("_2_pohledy.sql");
+    let text = fs::read_to_string(&views).unwrap();
+    for other in ["Prvni", "TABULKA"] {
+        fs::write(&views, text.replace("`druhy`", &format!("`{other}`"))).unwrap();
+        refused();
+    }
+    fs::write(&views, text).unwrap();
     let text = fs::read_to_string(directory.join("tabulka.sql")).unwrap();
     fs::write(directory.join("TABULKA%2.sql"), text.replace("`tabulka`", "`Tabulka`")).unwrap();
     let list = fs::read_to_string(directory.join("_0_databaze.sql")).unwrap();
-    let list = list.replace("--   tabulka.sql\n", "--   tabulka.sql\n--   TABULKA%2.sql\n").replace("souborů: 2", "souborů: 3");
+    let list = list.replace("--   tabulka.sql\n", "--   tabulka.sql\n--   TABULKA%2.sql\n").replace("souborů: 3", "souborů: 4");
     fs::write(directory.join("_0_databaze.sql"), list).unwrap();
-    let item = Item { backup: Backup::read(&directory).unwrap(), target: "sal_kody_nova".into(), overwrite: false };
-    let result = restore::run(&connection, &[item], None, &AtomicBool::new(false), &mut |_| {});
-    assert!(result.errors.len() == 1 && result.errors[0].error.contains("velikostí písmen"), "{result:?}");
-    assert!(restore::existing(&connection, &["sal_kody_nova".into()]).unwrap().is_empty());
+    refused();
     connection.disconnect();
 }
 

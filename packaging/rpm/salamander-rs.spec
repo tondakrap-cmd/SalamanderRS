@@ -54,6 +54,10 @@ install -Dm0644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.md
 
 %changelog
+* Sun Dec 27 2026 Salamander RS contributors - 0.19.0-1
+- Restoring of databases from backups, also to another server
+- Warnings about values that a backup of a database does not keep exactly
+
 * Sun Dec 27 2026 Salamander RS contributors - 0.18.0-1
 - Cancelling a login to an SSH or database server ends it at once
 - Filter in the list of servers, sizes of databases, tables shown as a grid

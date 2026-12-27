@@ -266,6 +266,7 @@ pub fn build(app: &gtk::Application, open_path: Option<PathBuf>) {
     install_filter(&window, &state);
     install_update_check(&window, &state);
     install_dump_program(&window, &state);
+    install_protect_databases(&window, &state);
 
     // The window owns the shared state for its whole lifetime. Other callbacks
     // use weak references so the panel widgets do not form reference cycles.
@@ -1540,11 +1541,12 @@ Vzdálené servery (SSH/SFTP)
   F2, F7, Shift+F4, F8 — přejmenovat, složka, soubor, smazat; Ctrl+F2 — oprávnění
   Ctrl+T — terminál se SSH v aktuálním adresáři; Vzdálené → Odpojit, Log, Trezor
 
-Databáze MariaDB a MySQL (jen pro čtení)
+Databáze MariaDB a MySQL (měnit je jde jen obnovou ze zálohy)
   Ctrl+K → Nová databáze… přidá server; servery jsou i v Alt+F1/Alt+F2
   Enter — otevřít databázi; Enter nebo F3 na tabulce — prvních 1000 řádků; Alt+Enter — vlastnosti
   Alt+Shift+Enter — postupně zjistit velikost, změnu a počet řádků označených nebo všech databází
   F5 do složky v druhém panelu — záloha do SQL nebo CSV: databáze = složka, tabulka = soubor
+  F5 ze složky zálohy do panelu se serverem — obnova celé databáze, i na jiný server
   V tabulce: šipky, Home/End, Ctrl+Home/End — pohyb, Enter — celá hodnota, Ctrl+F hledat,
     F — filtr řádků, F3 / Shift+F3 další / předchozí, Ctrl+C / Ctrl+Shift+C kopírovat buňku / řádek
 
@@ -2503,7 +2505,7 @@ fn begin_sync(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
         } else if panel.cloud().is_some() {
             Err("Synchronizace s cloudem zatím není podporována.".to_owned())
         } else if panel.sql().is_some() {
-            Err("Databáze synchronizovat nejde; F5 je zálohuje do složky.".to_owned())
+            Err("Databáze synchronizovat nejde; F5 je zálohuje do složky a z ní obnoví.".to_owned())
         } else if let Some((id, path)) = panel.remote() {
             let connection = crate::remote::conn::get(&id).ok_or("Server už není připojen; připojte se znovu (Ctrl+K)")?;
             Ok(sync::Place::Remote { connection, path })

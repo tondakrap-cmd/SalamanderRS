@@ -15,7 +15,7 @@ use crate::document::Limit;
 use crate::model::{count, format_bytes};
 use crate::ops::OpKind;
 use crate::panel::Panel;
-use crate::sql::{self, backup, Place};
+use crate::sql::{self, backup, restore, Place};
 use crate::sql_ui;
 use crate::table_view;
 use crate::wait;
@@ -24,8 +24,9 @@ use crate::wait;
 const MAX_TABLE: usize = 10 * 1024 * 1024;
 
 pub(super) const SQL_UNSUPPORTED: &str =
-    "Databáze jsou zatím jen pro čtení. K dispozici je procházení, F3 nebo Enter na tabulce (prvních \
-     1000 řádků), Alt+Enter (vlastnosti), Alt+Shift+Enter (velikosti databází) a záloha do složky v druhém panelu (F5).";
+    "V databázích to nejde, měnit je lze jen obnovou ze zálohy. K dispozici je procházení, F3 nebo Enter na tabulce (prvních \
+     1000 řádků), Alt+Enter (vlastnosti), Alt+Shift+Enter (velikosti databází) a záloha do složky v druhém panelu (F5). \
+     F5 ze složky zálohy do panelu se serverem databázi obnoví.";
 
 /// What a panel with databases has under the cursor.
 fn cursor(panel: &Panel) -> Option<Place> {
@@ -142,13 +143,13 @@ pub(super) fn count_databases(window: &gtk::ApplicationWindow, state: &Rc<Window
 pub(super) fn begin_sql_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kind: OpKind) {
     let (source, target) = (state.active_panel().clone(), state.other_panel());
     let Some(place) = source.sql() else {
-        return show_error(window, "Databáze jsou zatím jen pro čtení, kopírovat do nich nejde.");
+        return begin_restore(window, state, kind);
     };
     if kind == OpKind::Move {
         return show_error(window, SQL_UNSUPPORTED);
     }
     if target.sql().is_some() {
-        return show_error(window, "Kopírování mezi databázemi zatím není podporováno. V druhém panelu otevřete složku a F5 do ní databázi zálohuje.");
+        return show_error(window, "Kopírovat rovnou mezi servery zatím nejde. Databázi nejdřív zálohujte do složky (F5) a pak ji z ní F5 obnovte na druhém serveru.");
     }
     if target.is_remote() || target.archive().is_some() {
         return show_error(window, "Databáze jde zálohovat jen do místní složky; otevřete ji v druhém panelu.");
@@ -185,6 +186,140 @@ pub(super) fn begin_sql_copy(window: &gtk::ApplicationWindow, state: &Rc<WindowS
             Box::new(move |cancel, progress: &mut dyn FnMut(&Path)| backup::run(&connection, &places, &options, cancel, progress)),
         );
     });
+}
+
+/// F5 from a directory to a server: restores backups of whole databases.
+fn begin_restore(window: &gtk::ApplicationWindow, state: &Rc<WindowState>, kind: OpKind) {
+    let (source, target) = (state.active_panel().clone(), state.other_panel());
+    let Some(place) = target.sql() else { return };
+    if kind == OpKind::Move {
+        return show_error(window, "Přesunout do databáze nic nejde. Zálohu z ní obnoví F5.");
+    }
+    if source.is_remote() || source.archive().is_some() {
+        return show_error(window, "Databázi jde obnovit jen ze zálohy v místní složce; nejdřív ji tam zkopírujte.");
+    }
+    let connection = match sql::conn::connected(&place.id) {
+        Ok(connection) => connection,
+        Err(error) => return show_error(window, &error),
+    };
+    let paths = source.selected_or_cursor();
+    if paths.is_empty() {
+        return;
+    }
+    let used_marks = source.with_used_marks();
+    let weak_state = Rc::downgrade(state);
+    let read = move || paths.iter().map(|path| restore::Backup::read(path)).collect::<Result<Vec<_>, _>>();
+    wait::then(window, "Čtu zálohu…".to_owned(), read, move |window, backups| {
+        let Some(state) = weak_state.upgrade() else { return };
+        let mut backups = match backups {
+            Ok(backups) => backups,
+            Err(error) => return show_error(window, &error),
+        };
+        let files = count(backups.iter().map(|backup| backup.files.len()).sum(), "soubor", "soubory", "souborů");
+        let size = format_bytes(backups.iter().map(|backup| backup.size).sum());
+        let rest = if state.config.borrow().protect_databases {
+            "Existující databázi program nepřepíše (Nástroje → Nastavení → Databáze)."
+        } else {
+            "Když databáze na serveru už je, program se před přepsáním zeptá."
+        };
+        let to = connection.label();
+        let title = "Obnovit databázi ze zálohy";
+        let (weak_state, weak_window) = (Rc::downgrade(&state), window.downgrade());
+        if backups.len() == 1 {
+            let backup = backups.remove(0);
+            let name = backup.database.clone();
+            let label = format!("Obnovit „{name}“ ({files}, {size})\nna server {to} pod jménem:\n\n{rest}");
+            dialogs::prompt(window, title, &label, &name, "Obnovit", move |target| {
+                let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+                let item = restore::Item { backup, target: target.trim().to_owned(), overwrite: false };
+                restore_items(&window, &state, connection, vec![item], used_marks);
+            });
+        } else {
+            let names: Vec<String> = backups.iter().take(10).map(|backup| format!("„{}“", backup.database)).collect();
+            let more = if backups.len() > names.len() { " a další" } else { "" };
+            let what = count(backups.len(), "databázi", "databáze", "databází");
+            let message = format!("Obnovit {what} ({files}, {size}) na server {to}?\n\n{}{more}\n\n{rest}", names.join(", "));
+            dialogs::confirm(window, title, &message, "Obnovit", move || {
+                let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+                let item = |backup: restore::Backup| restore::Item { target: backup.database.clone(), backup, overwrite: false };
+                restore_items(&window, &state, connection, backups.into_iter().map(item).collect(), used_marks);
+            });
+        }
+    });
+}
+
+/// Restores the backups, unless their databases exist and the user does not want to replace them.
+fn restore_items(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<WindowState>,
+    connection: Arc<sql::conn::Connection>,
+    mut items: Vec<restore::Item>,
+    used_marks: Option<Panel>,
+) {
+    if let Some(error) = items.iter().find_map(|item| restore::check_name(&item.target).err()) {
+        return show_error(window, &error);
+    }
+    let names: Vec<String> = items.iter().map(|item| item.target.clone()).collect();
+    let looking = Arc::clone(&connection);
+    let weak_state = Rc::downgrade(state);
+    wait::then(window, "Zjišťuji, co na serveru je…".to_owned(), move || restore::existing(&looking, &names), move |window, there| {
+        let Some(state) = weak_state.upgrade() else { return };
+        let there = match there {
+            Ok(there) => there,
+            Err(error) => return show_error(window, &format!("Databázi nejde obnovit: {error}")),
+        };
+        let start = move |window: &gtk::ApplicationWindow, state: &Rc<WindowState>, items: Vec<restore::Item>| {
+            let program = state.config.borrow().dump_program.clone();
+            run_job(
+                window,
+                state,
+                "Obnovuji databázi",
+                used_marks,
+                Box::new(move |cancel, progress: &mut dyn FnMut(&Path)| restore::run(&connection, &items, program.as_deref(), cancel, progress)),
+            );
+        };
+        if there.is_empty() {
+            return start(window, &state, items);
+        }
+        let names = there.iter().map(|name| format!("„{name}“")).collect::<Vec<_>>().join(", ");
+        if state.config.borrow().protect_databases {
+            return show_error(
+                window,
+                &format!(
+                    "Na serveru už je: {names}. Nic se nezměnilo.\n\nObnovte zálohu pod jiným jménem, nebo přepsání povolte v \
+                     Nástroje → Nastavení → Databáze."
+                ),
+            );
+        }
+        for item in &mut items {
+            item.overwrite = there.contains(&item.target);
+        }
+        let message = format!(
+            "Na serveru už je: {names}.\n\nTabulky ze zálohy nahradí stejnojmenné tabulky i s daty, ostatní zůstanou. \
+             Nejde to vrátit, a když se obnova přeruší, zůstane databáze obnovená jen zčásti."
+        );
+        let (weak_state, weak_window) = (Rc::downgrade(&state), window.downgrade());
+        dialogs::confirm(window, "Přepsat existující databázi?", &message, "Přepsat", move || {
+            let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) else { return };
+            start(&window, &state, items);
+        });
+    });
+}
+
+/// Whether restoring leaves databases that exist alone, as an action for the settings.
+pub(super) fn install_protect_databases(window: &gtk::ApplicationWindow, state: &Rc<WindowState>) {
+    let protect = state.config.borrow().protect_databases;
+    let action = gio::SimpleAction::new_stateful("protect-databases", None, &protect.to_variant());
+    let weak_state = Rc::downgrade(state);
+    action.connect_activate(move |action, _| {
+        let protect = !action.state().and_then(|state| state.get::<bool>()).unwrap_or(true);
+        action.set_state(&protect.to_variant());
+        if let Some(state) = weak_state.upgrade() {
+            state.config.borrow_mut().protect_databases = protect;
+            save_settings(&state);
+        }
+    });
+    window.add_action(&action);
 }
 
 /// The path to the program for backups as an action, so that the settings can change it.

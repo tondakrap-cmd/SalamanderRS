@@ -185,7 +185,7 @@ složka, tím větší plocha
   další přenosy sdílejí ověřené spojení (ControlMaster), heslo se nezadává znovu
 - neznámý klíč serveru je nutné výslovně potvrdit (zobrazí se otisk), změněný klíč ssh odmítne
 
-**Databáze MariaDB a MySQL** (Ctrl+K → *Nová databáze…*, potom i v Alt+F1 / Alt+F2), jen pro čtení
+**Databáze MariaDB a MySQL** (Ctrl+K → *Nová databáze…*, potom i v Alt+F1 / Alt+F2); měnit je jde jen obnovou ze zálohy
 - databáze jsou složky a tabulky soubory s velikostí a přibližným počtem řádků; Enter nebo F3
   na tabulce i pohledu ukáže prvních 1000 řádků, náhled (Ctrl+P) také, Alt+Enter vlastnosti a sloupce
 - Alt+Shift+Enter v seznamu databází postupně zjistí velikost, poslední změnu a počet řádků označených
@@ -200,7 +200,7 @@ složka, tím větší plocha
   Když řádek mezitím někdo změní, program to ohlásí a staré hodnoty s novými nesmíchá. Ctrl+F hledá, F nechá jen řádky, které text obsahují — z těch načtených
 - F5 do složky v druhém panelu databázi nebo vybrané tabulky zálohuje:
   - *SQL* — ke každé tabulce soubor `.sql` se strukturou i daty a zvlášť databáze (`_0_databaze.sql`),
-    procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Obnovuje se v pořadí
+    procedury (`_1_`), pohledy (`_2_`), triggery (`_3_`) a události (`_4_`). Ručně se obnovuje v pořadí
     `_0_`, tabulky, `_1_` až `_4_`, např. `mariadb --comments --default-character-set=utf8mb4 -u já -p firma < zakaznici.sql`
     Nové soubory nahradí starší zálohu až hotové a všechny najednou; když se některou část nepodaří
     přečíst, zůstane původní.
@@ -208,6 +208,29 @@ složka, tím větší plocha
     jejich seznam je na konci `_0_databaze.sql` a jiných souborů ve složce se to netýká
   - *CSV* pro Excel (středníky, desetinná čárka, UTF-8) — jen data, jako záloha nestačí. Text, který by
     Excel spustil jako vzorec (začíná např. `=` nebo `@`), dostane na začátek apostrof
+- F5 ze složky zálohy (nebo z jejího `_0_databaze.sql`) do panelu s databázovým serverem databázi
+  obnoví, i na jiný server a pod jiným jménem; označit jde i víc záloh najednou
+  - obnovuje se jen celá databáze ze zálohy do SQL. Předem se ověří, že jsou všechny soubory a mají konec
+  - existující databázi program nepřepíše. Když se volba *Při obnově nepřepisovat existující databázi*
+    v Nastavení → Databáze vypne, zeptá se a tabulky ze zálohy nahradí stejnojmenné, ostatní zůstanou
+  - když se obnova tabulek nepodaří nebo ji zrušíte, nově založená databáze se zase odstraní. Chyba
+    v procedurách, pohledech, triggerech nebo událostech se jen ohlásí a data zůstanou
+  - účet potřebuje právo databázi vytvořit a zapisovat do ní. Procedury, pohledy, triggery a události
+    mají v záloze vlastníka (`DEFINER`); jiného než sebe smí nastavit jen účet správce a bez toho
+    vlastníka na novém serveru nebudou fungovat. Obnovené události se na serveru začnou spouštět,
+    když tam plánovač běží
+  - záloha z MySQL 8 nemusí jít obnovit do MariaDB a naopak, protože se liší řazením textu
+  - na nastavení kódování serveru nezáleží, spojení si program nastavuje sám na utf8mb4. Když server
+    při obnově přesto nějakou hodnotu změní, program to ohlásí a databázi nechá, jak je
+  - co by selhalo, zjistí program předem a nic nezmění: neúplnou zálohu, příkaz delší než
+    `max_allowed_packet` serveru nebo tabulky lišící se jen velikostí písmen na serveru, který je
+    nerozlišuje
+  - obnovu dělá program `mariadb` nebo `mysql`, který bývá ve stejné složce jako `mariadb-dump`
+- dvě věci program pro zálohu zapíše jinak, než jsou v databázi, a Salamander na ně po záloze
+  upozorní: čísla `FLOAT` s více než 6 platnými číslicemi zaokrouhlí a bajty, které v kódování sloupce
+  nic neznamenají (v cp1250 jich je pět), nahradí otazníkem
+- když server vnucuje účtu jiné kódování (`init_connect`, `skip-character-set-client-handshake`)
+  a databáze má jména s diakritikou, záloha do SQL se odmítne, protože by je program pro zálohu poškodil
 - tabulky InnoDB jsou v záloze ze stejného okamžiku, jiná úložiště (MyISAM) za běhu databáze nemusí být
 - zálohu do SQL dělá `mariadb-dump` nebo `mysqldump`, který musí být na počítači (Ubuntu:
   `mariadb-client`); program ho najde, nebo se cesta zadá v Nastavení → Databáze
@@ -489,7 +512,7 @@ potřebují k tomu práva správce a bez nich nebo bez Samby se přeskočí.
 Testy databází spustí vlastní `mariadbd` (balíčky `mariadb-server-core` a `mariadb-client`), jinak
 se přeskočí. Jiný server, např. MySQL, se zkouší s proměnnou
 `SALAMANDER_TEST_DATABASE=adresa:port:uživatel:heslo`; testy na něm na chvíli založí
-databáze `sal_firma`, `sal_kopie`, `sal1firma` a několik databází a účtů s náhodným jménem. Když některá
+databáze `sal_firma`, `sal_kopie`, `sal1firma`, `sal_obnova`, `sal_kody`, `sal_kody_nova` a několik databází a účtů s náhodným jménem. Když některá
 databáze už existuje, test skončí chybou a nechá ji být; cizích účtů a spojení se nedotkne.
 
 ## Licence

@@ -1,5 +1,6 @@
-//! Connections to database servers. They stay read-only: the program sends nothing that would
-//! change data, and the server is told to refuse it, too.
+//! Connections to database servers. Their sessions are read-only: the program sends nothing that
+//! would change data, and the server is told to refuse it, too. Only restoring of a backup asks
+//! for another session.
 
 use std::collections::HashMap;
 use std::io;
@@ -152,6 +153,17 @@ fn check(cancel: &Cancel) -> Result<(), String> {
 }
 
 fn open(server: &Server, password: &Secret, encryption: Encryption, read_limit: Duration) -> Result<Conn, Error> {
+    let mut session = log_in(server, password, encryption, read_limit)?;
+    // The server can be set up to take no notice of the encoding that the client asks for in the
+    // beginning, or to change it and other things for every new session. Its mode changes even
+    // how it quotes names.
+    session.query_drop("SET NAMES utf8mb4")?;
+    session.query_drop("SET SESSION sql_mode = '', autocommit = 1")?;
+    Ok(session)
+}
+
+/// A session as the server has made it.
+fn log_in(server: &Server, password: &Secret, encryption: Encryption, read_limit: Duration) -> Result<Conn, Error> {
     let password = std::str::from_utf8(password.as_bytes()).unwrap_or_default();
     let tls = match encryption {
         Encryption::None => None,
@@ -305,6 +317,11 @@ impl Connection {
         }
     }
 
+    /// After the database was restored.
+    pub fn forget_totals(&self, database: &str) {
+        self.totals.lock().unwrap().remove(database);
+    }
+
     pub fn password(&self) -> &Secret {
         &self.password
     }
@@ -321,6 +338,22 @@ impl Connection {
     /// A session for a long operation.
     pub fn job_session(&self) -> Result<Conn, String> {
         self.session(None)
+    }
+
+    /// The encoding that the server gives to a program that asks for UTF-8, when it is another one.
+    pub fn imposed_encoding(&self) -> Result<Option<String>, String> {
+        let mut session = log_in(&self.server, &self.password, self.encryption, BROWSE_LIMIT).map_err(|error| describe(&error))?;
+        let encoding: Option<String> = session.query_first("SELECT @@character_set_client").map_err(|error| describe(&error))?;
+        // Names have only the letters that the older UTF-8 has, too.
+        Ok(encoding.filter(|name| !name.starts_with("utf8")))
+    }
+
+    /// A session that can create and delete a database.
+    pub fn writable_session(&self) -> Result<Conn, String> {
+        let mut session = open(&self.server, &self.password, self.encryption, Duration::from_secs(3600)).map_err(|error| describe(&error))?;
+        // For a statement that the server has not given up yet after its client ended.
+        session.query_drop("SET SESSION lock_wait_timeout = 60").map_err(|error| describe(&error))?;
+        Ok(session)
     }
 
     /// Runs a short operation, again in a new session when the kept one has died meanwhile.

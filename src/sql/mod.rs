@@ -1,4 +1,5 @@
-//! Databases of MariaDB and MySQL shown as directories with tables. Everything here only reads.
+//! Databases of MariaDB and MySQL shown as directories with tables. Everything here only reads,
+//! besides [`restore`].
 //!
 //! Entries use virtual paths `mysql://<server id>/database/table`, relative for the local file
 //! system like those of [`crate::remote`].
@@ -7,6 +8,7 @@ pub mod backup;
 pub mod conn;
 pub mod csv;
 pub mod dump;
+pub mod restore;
 #[cfg(test)]
 mod tests;
 
